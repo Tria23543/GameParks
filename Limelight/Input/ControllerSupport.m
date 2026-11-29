@@ -1229,6 +1229,16 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
         // Report the controller arrival to the host if we haven't done so yet
         [self reportControllerArrival:controller];
     }
+
+    // GameParks: report the on-screen controller's arrival too, so the
+    // host creates the virtual gamepad the moment the stream connects
+    // instead of waiting for the user's first touch (the OSC is not in
+    // _controllers, so the loop above never covers it). Games that look
+    // for a controller only once at launch (GTA Vice City, Cricket 07)
+    // otherwise start before the gamepad exists and never see it.
+    if (_oscEnabled && _oscController != nil) {
+        [self reportControllerArrival:_oscController];
+    }
 }
 
 -(void) cleanup
