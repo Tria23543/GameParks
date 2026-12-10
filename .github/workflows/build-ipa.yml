@@ -18,7 +18,15 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-15
+    # GitHub's macOS runner pools are short of machines (since Nov
+    # 2026): queued jobs get cancelled after ~15 min with zero steps.
+    # Queue on both pools at once; whichever gets a machine first
+    # produces the IPA.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
     steps:
       - name: Check out GameParks (with engine submodules)
         uses: actions/checkout@v4
@@ -84,7 +92,7 @@ jobs:
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
         with:
-          name: GameParks-unsigned-ipa-v${{ env.VERSION }}
+          name: GameParks-unsigned-ipa-v${{ env.VERSION }}-${{ matrix.os }}
           path: ${{ env.IPA_FILE }}
           if-no-files-found: error
           # A-108: don't keep every build forever.
