@@ -149,11 +149,15 @@ class GPBaseViewController: UIViewController, UIScrollViewDelegate {
     func presentAddByAddress() {
         let alert = UIAlertController(
             title: "Add your PC by address",
-            message: "If GameParks doesn't find your PC automatically, enter its IP address here.",
+            message: "If GameParks doesn't find your PC automatically, enter its IP address here. A cloud PC's public address or hostname works too.",
             preferredStyle: .alert)
         alert.addTextField { field in
             field.placeholder = "192.168.1.100"
-            field.keyboardType = .decimalPad
+            // URL keyboard: hostnames and address:port need letters,
+            // hyphens and a colon, which the decimal pad cannot type.
+            field.keyboardType = .URL
+            field.autocapitalizationType = .none
+            field.autocorrectionType = .no
         }
         alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
         alert.addAction(UIAlertAction(title: "Add", style: .default) { [weak self, weak alert] _ in

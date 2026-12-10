@@ -43,11 +43,17 @@ static const float POLL_RATE = 2.0f; // Poll every 2 seconds
 - (NSArray*) getHostAddressList {
     NSMutableArray *array = [[NSMutableArray alloc] initWithCapacity:3];
 
-    if (_host.localAddress != nil) {
-        [array addObject:_host.localAddress];
-    }
+    // GameParks: try the address the user actually added the PC by
+    // first. For a cloud/remote PC that is its public IP or hostname,
+    // while localAddress is the machine's private LAN address, which
+    // is unreachable from the phone and would burn a connection
+    // timeout on every poll before falling through. At home the two
+    // are the same address and the dedupe below collapses them.
     if (_host.address != nil) {
         [array addObject:_host.address];
+    }
+    if (_host.localAddress != nil) {
+        [array addObject:_host.localAddress];
     }
     if (_host.externalAddress != nil) {
         [array addObject:_host.externalAddress];

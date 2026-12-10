@@ -179,17 +179,21 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
     [self migrateOscToAutoIfNeeded];
 
     // Upstream retrieveSavedHosts, including the activeAddress fixups.
+    // GameParks: prefer the address the PC was added by over its
+    // private LAN address, so a cloud/remote PC starts on its public
+    // address instead of an unreachable private one (at home the two
+    // are the same address).
     DataManager *dataMan = [[DataManager alloc] init];
     NSMutableArray<TemporaryHost *> *loaded = [NSMutableArray array];
     for (TemporaryHost *host in [dataMan getHosts]) {
+        if (host.activeAddress == nil) {
+            host.activeAddress = host.address;
+        }
         if (host.activeAddress == nil) {
             host.activeAddress = host.localAddress;
         }
         if (host.activeAddress == nil) {
             host.activeAddress = host.externalAddress;
-        }
-        if (host.activeAddress == nil) {
-            host.activeAddress = host.address;
         }
         if (host.activeAddress == nil) {
             host.activeAddress = host.ipv6Address;
