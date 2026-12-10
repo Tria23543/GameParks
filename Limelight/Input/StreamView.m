@@ -902,6 +902,69 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
     [textField setSelectedTextRange:textRange];
 }
 
+// GameParks: clipboard paste as typed input. Moonlight has no
+// clipboard sync, so the clipboard text is sent through the input
+// channel instead. Short text that the key table covers goes as
+// real keystrokes — that works everywhere, including games'
+// password fields, which ignore text events. Longer text, or any
+// character with no key on a US layout, goes as one UTF-8 text
+// event: the same fallback onKeyboardPressed uses, instant and
+// exact for desktop apps. Sending happens inline in one block so
+// characters can never arrive out of order (sendLowLevelEvent
+// dispatches per key, which is fine for single presses but would
+// scramble a paste).
+- (void)pasteText:(NSString *)text {
+    if (text.length == 0) {
+        return;
+    }
+    NSString *normalized = [[text stringByReplacingOccurrencesOfString:@"\r\n" withString:@"\n"]
+                            stringByReplacingOccurrencesOfString:@"\r" withString:@"\n"];
+    if (normalized.length > 4096) {
+        normalized = [normalized substringToIndex:4096];
+    }
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
+        BOOL sendAsKeys = normalized.length <= 64;
+        if (sendAsKeys) {
+            for (NSUInteger i = 0; i < normalized.length; i++) {
+                unichar c = [normalized characterAtIndex:i];
+                if (c == '\n') {
+                    continue;
+                }
+                if ([KeyboardSupport translateKeyEvent:c withModifierFlags:0].keycode == 0) {
+                    sendAsKeys = NO;
+                    break;
+                }
+            }
+        }
+        if (!sendAsKeys) {
+            const char *utf8String = [normalized UTF8String];
+            LiSendUtf8TextEvent(utf8String, (int)strlen(utf8String));
+            return;
+        }
+        for (NSUInteger i = 0; i < normalized.length; i++) {
+            unichar c = [normalized characterAtIndex:i];
+            struct KeyEvent event;
+            if (c == '\n') {
+                event.keycode = 0x0D;
+                event.modifier = 0;
+                event.modifierKeycode = 0;
+            }
+            else {
+                event = [KeyboardSupport translateKeyEvent:c withModifierFlags:0];
+            }
+            if (event.modifier != 0) {
+                LiSendKeyboardEvent(event.modifierKeycode, KEY_ACTION_DOWN, event.modifier);
+            }
+            LiSendKeyboardEvent2(event.keycode, KEY_ACTION_DOWN, event.modifier, SS_KBE_FLAG_NON_NORMALIZED);
+            usleep(50 * 1000);
+            LiSendKeyboardEvent2(event.keycode, KEY_ACTION_UP, event.modifier, SS_KBE_FLAG_NON_NORMALIZED);
+            if (event.modifier != 0) {
+                LiSendKeyboardEvent(event.modifierKeycode, KEY_ACTION_UP, event.modifier);
+            }
+        }
+    });
+}
+
 - (void)specialCharPressed:(UIKeyCommand *)cmd {
     struct KeyEvent event = [KeyboardSupport translateKeyEvent:0x20 withModifierFlags:[cmd modifierFlags]];
     event.keycode = [[dictCodes valueForKey:[cmd input]] intValue];

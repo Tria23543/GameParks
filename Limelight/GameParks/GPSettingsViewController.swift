@@ -649,6 +649,7 @@ func gpSegmented(items: [String]) -> UISegmentedControl {    let segmented = GPG
     func streamPanelRequestsStreamRestart()
     func streamPanelDidChangeControllerLayout(_ layout: Int)
     func streamPanelRequestsKeyboard()
+    func streamPanelRequestsPaste()
 }
 
 /// The in-stream menu: the stream screen's hamburger button opens
@@ -791,6 +792,14 @@ final class GPStreamPanelViewController: UIViewController {
         keyboardButton.addTarget(self, action: #selector(openKeyboardTapped), for: .touchUpInside)
         keyboardButton.heightAnchor.constraint(equalToConstant: 48).isActive = true
         stack.addArrangedSubview(keyboardButton)
+
+        // Paste (v2.25): type the iPhone clipboard into the PC —
+        // Moonlight has no clipboard sync, so this sends the text
+        // as keystrokes instead.
+        let pasteButton = gpPrimaryButton("Paste clipboard")
+        pasteButton.addTarget(self, action: #selector(pasteClipboardTapped), for: .touchUpInside)
+        pasteButton.heightAnchor.constraint(equalToConstant: 48).isActive = true
+        stack.addArrangedSubview(pasteButton)
 
         // A-18, same as the Settings screens: no settings record,
         // no silent no-op saves — say so and offer only what works
@@ -939,6 +948,14 @@ final class GPStreamPanelViewController: UIViewController {
         // pattern as Apply & restart stream.
         dismiss(animated: true) { [weak self] in
             self?.delegate?.streamPanelRequestsKeyboard()
+        }
+    }
+
+    @objc private func pasteClipboardTapped() {
+        // Same pattern: the panel leaves first so she sees the
+        // text land in the stream, then the paste is typed in.
+        dismiss(animated: true) { [weak self] in
+            self?.delegate?.streamPanelRequestsPaste()
         }
     }
 

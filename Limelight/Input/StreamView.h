@@ -42,6 +42,11 @@
 // to the PC. And the on-screen controller layout: 0 = PS5,
 // 1 = Xbox, applied live.
 - (void) showKeyboard;
+// GameParks: type text into the host (clipboard paste). Short text
+// the US-layout key table covers is sent as real keystrokes, symbols
+// and shift states included; longer text, or characters with no key,
+// goes as one UTF-8 text event — the on-screen keyboard's fallback.
+- (void) pasteText:(NSString *)text;
 - (void) setOnScreenControllerLayout:(NSInteger)layout;
 - (OnScreenControlsLevel) getCurrentOscState;
 

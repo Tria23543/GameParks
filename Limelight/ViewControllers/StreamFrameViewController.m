@@ -443,6 +443,22 @@
     [_streamView showKeyboard];
 }
 
+- (void)streamPanelRequestsPaste {
+    // GameParks v2.25: type the iPhone clipboard into the host.
+    // Reading the pasteboard may show iOS's paste-permission banner
+    // the first time; that is the system asking, not an error.
+    NSString *text = [UIPasteboard generalPasteboard].string;
+    if (text.length == 0) {
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Clipboard is empty"
+                                                                       message:@"Copy something first, then tap Paste clipboard again."
+                                                                preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+        [self presentViewController:alert animated:YES completion:nil];
+        return;
+    }
+    [_streamView pasteText:text];
+}
+
 - (void)streamPanelRequestsStreamRestart {
     // The panel has already saved the new resolution/bitrate to the
     // settings store. Rebuild a stream screen for the same host/app
