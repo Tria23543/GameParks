@@ -317,6 +317,14 @@ final class GPSettingsViewController: GPBaseViewController {
         addRow.addTarget(self, action: #selector(addHostTapped), for: .touchUpInside)
         dynamicStack.addArrangedSubview(addRow)
 
+        let pinRow = GPRow()
+        pinRow.titleLabel.text = "Auto-pair PIN"
+        let savedPin = UserDefaults.standard.string(forKey: "GPAutoPairPIN")
+        pinRow.subtitle = "Fresh cloud PCs pair by themselves with this PIN"
+        pinRow.valueLabel.text = savedPin ?? "8642"
+        pinRow.addTarget(self, action: #selector(autoPairPinTapped), for: .touchUpInside)
+        dynamicStack.addArrangedSubview(pinRow)
+
         let cloudRow = GPRow(showsChevron: false)
         cloudRow.titleLabel.text = "Cloud PC"
         cloudRow.subtitle = "Not set up yet — joins as a second host when one is ready"
@@ -359,6 +367,23 @@ final class GPSettingsViewController: GPBaseViewController {
 
     @objc private func addHostTapped() {
         presentAddByAddress()
+    }
+
+    @objc private func autoPairPinTapped() {
+        let alert = UIAlertController(title: "Auto-pair PIN",
+                                      message: "Four digits. The cloud PC setup script must use the same PIN. Leave empty for a random PIN and manual pairing.",
+                                      preferredStyle: .alert)
+        alert.addTextField { field in
+            field.keyboardType = .numberPad
+            field.text = UserDefaults.standard.string(forKey: "GPAutoPairPIN") ?? "8642"
+        }
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        alert.addAction(UIAlertAction(title: "Save", style: .default) { _ in
+            let value = alert.textFields?.first?.text ?? ""
+            UserDefaults.standard.set(value, forKey: "GPAutoPairPIN")
+            self.rebuildContent()
+        })
+        present(alert, animated: true)
     }
 
     @objc private func cloudTapped() {
