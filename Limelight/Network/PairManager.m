@@ -232,18 +232,6 @@
 }
 
 - (NSString*) generatePIN {
-    // GameParks auto-pairing: a fixed PIN lets the host setup script
-    // submit it automatically, so pairing a fresh cloud PC needs no
-    // typing. Settings -> Hosts -> Auto-pair PIN changes it; clearing
-    // it restores a random PIN (manual pairing).
-    NSString* fixed = [[NSUserDefaults standardUserDefaults] stringForKey:@"GPAutoPairPIN"];
-    if (fixed == nil) {
-        fixed = @"8642";
-    }
-    if (fixed.length == 4 &&
-        [fixed rangeOfCharacterFromSet:[[NSCharacterSet decimalDigitCharacterSet] invertedSet]].location == NSNotFound) {
-        return fixed;
-    }
     NSString* PIN = [NSString stringWithFormat:@"%d%d%d%d",
                      arc4random_uniform(10), arc4random_uniform(10),
                      arc4random_uniform(10), arc4random_uniform(10)];
