@@ -42,7 +42,7 @@ enum GPSettingsStore {
     static func save(width: Int? = nil, height: Int? = nil, fps: Int? = nil,
                      bitrateKbps: Int? = nil, codec: UInt32? = nil,
                      audioChannels: Int? = nil, onscreenControls: Int? = nil,
-                     statsOverlay: Bool? = nil) {
+                     statsOverlay: Bool? = nil, optimizeGames: Bool? = nil) {
         guard let cur = current() else {
             // A-18: never no-op silently — log and notify.
             NSLog("GPSettingsStore.save: no settings record; save dropped")
@@ -56,7 +56,7 @@ enum GPSettingsStore {
             width: width ?? cur.width?.intValue ?? 1920,
             audioConfig: audioChannels ?? cur.audioConfig?.intValue ?? 2,
             onscreenControls: onscreenControls ?? cur.onscreenControls?.intValue ?? 1,
-            optimizeGames: cur.optimizeGames,
+            optimizeGames: optimizeGames ?? cur.optimizeGames,
             multiController: cur.multiController,
             swapABXYButtons: cur.swapABXYButtons,
             audioOnPC: cur.playAudioOnPC,
@@ -286,6 +286,16 @@ final class GPSettingsViewController: GPBaseViewController {
         statsRow.isOn = cur?.statsOverlay ?? true
         statsRow.onToggle = { isOn in GPSettingsStore.save(statsOverlay: isOn) }
         dynamicStack.addArrangedSubview(statsRow)
+
+        // v2.27: Optimize game settings (sops) — when on, the host
+        // matches its display/game settings to the stream on every
+        // launch; when off, the host is left unchanged.
+        let optimizeRow = GPSwitchRow()
+        optimizeRow.titleLabel.text = "Optimize game settings"
+        optimizeRow.subtitle = "Host matches stream resolution"
+        optimizeRow.isOn = cur?.optimizeGames ?? false
+        optimizeRow.onToggle = { isOn in GPSettingsStore.save(optimizeGames: isOn) }
+        dynamicStack.addArrangedSubview(optimizeRow)
 
         // Hosts
         dynamicStack.addArrangedSubview(gpSectionHeader("Hosts"))
