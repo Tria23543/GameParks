@@ -82,7 +82,8 @@
     NSDate* _rsTapStartDate;
     BOOL _lsTapDragged;
     BOOL _rsTapDragged;
-    NSUInteger _gpPulseGeneration;
+    NSUInteger _gpPulseGenerationL;
+    NSUInteger _gpPulseGenerationR;
 }
 
 static const float EDGE_WIDTH = .05;
@@ -283,7 +284,9 @@ static float L3_Y;
 }
 
 - (void) updateControls {
-    _gpPulseGeneration++;
+    _gpPulseGenerationL++;
+    _gpPulseGenerationR++;
+    [_controllerSupport clearButtonFlag:_controller flags:LS_CLK_FLAG | RS_CLK_FLAG];
     // v2.28: pressed-state dimming never carries across a layout
     // or level change.
     for (CALayer* layer in @[_aButton, _bButton, _xButton, _yButton,
@@ -863,16 +866,18 @@ static float L3_Y;
     stick.borderColor = [UIColor colorWithRed:60.f/255 green:220.f/255 blue:90.f/255 alpha:1.f].CGColor;
     stick.borderWidth = 3.0f;
     stick.transform = CATransform3DMakeScale(0.92f, 0.92f, 1.0f);
-    NSUInteger generation = ++_gpPulseGeneration;
+    NSUInteger generation = left ? ++_gpPulseGenerationL : ++_gpPulseGenerationR;
     ControllerSupport* support = _controllerSupport;
     Controller* controller = _controller;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
-        if (generation != _gpPulseGeneration) {
-            return;
-        }
+        // Always clear our own flag; only the visual restore is
+        // skipped when a newer pulse/layout superseded this one.
         [support clearButtonFlag:controller flags:flag];
         [support updateFinished:controller];
+        if (generation != (left ? _gpPulseGenerationL : _gpPulseGenerationR)) {
+            return;
+        }
         stick.contents = (id) [UIImage imageNamed:(left ? @"GpFrostStickL" : @"GpFrostStickR")].CGImage;
         stick.borderWidth = 0.0f;
         stick.transform = CATransform3DIdentity;
@@ -897,7 +902,11 @@ static float L3_Y;
 }
 
 - (BOOL) gpHandleFrostedClusterTouch:(UITouch*)touch location:(CGPoint)loc {
-    if (hypotf(loc.x - BUTTON_CENTER_X, loc.y - BUTTON_CENTER_Y) < 76) {
+    if (!_visible) {
+        return NO;
+    }
+    if (_frostAbxyBg.superlayer != nil &&
+        hypotf(loc.x - BUTTON_CENTER_X, loc.y - BUTTON_CENTER_Y) < 76) {
         CALayer* layer = [self gpNearestLayer:@[_aButton, _bButton, _xButton, _yButton] point:loc];
         int flag = (layer == _aButton) ? A_FLAG : (layer == _bButton) ? B_FLAG :
                    (layer == _xButton) ? X_FLAG : Y_FLAG;
@@ -909,7 +918,8 @@ static float L3_Y;
         else _yTouch = touch;
         return YES;
     }
-    if (hypotf(loc.x - D_PAD_CENTER_X, loc.y - D_PAD_CENTER_Y) < 68) {
+    if (_frostDpadBg.superlayer != nil &&
+        hypotf(loc.x - D_PAD_CENTER_X, loc.y - D_PAD_CENTER_Y) < 68) {
         CALayer* layer = [self gpNearestLayer:@[_upButton, _downButton, _leftButton, _rightButton] point:loc];
         int flag = (layer == _upButton) ? UP_FLAG : (layer == _downButton) ? DOWN_FLAG :
                    (layer == _leftButton) ? LEFT_FLAG : RIGHT_FLAG;
