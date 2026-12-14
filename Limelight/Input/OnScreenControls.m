@@ -71,6 +71,17 @@
     BOOL _swapABXY;
     // GameParks v2.18: 0 = PS5 arrangement, 1 = Xbox arrangement.
     NSInteger _controllerLayout;
+    // GameParks v2.28 frosted Xbox design: decorative layers and
+    // stick-centre tap tracking (quick tap = LS/RS press).
+    CALayer* _frostDpadBg;
+    CALayer* _frostAbxyBg;
+    CALayer* _frostGuide;
+    CGPoint _lsTapStartPoint;
+    CGPoint _rsTapStartPoint;
+    NSDate* _lsTapStartDate;
+    NSDate* _rsTapStartDate;
+    BOOL _lsTapDragged;
+    BOOL _rsTapDragged;
 }
 
 static const float EDGE_WIDTH = .05;
@@ -145,6 +156,9 @@ static float L3_Y;
     _rightStickBackground = [CALayer layer];
     _leftStick = [CALayer layer];
     _rightStick = [CALayer layer];
+    _frostDpadBg = [CALayer layer];
+    _frostAbxyBg = [CALayer layer];
+    _frostGuide = [CALayer layer];
     
     return self;
 }
@@ -225,36 +239,62 @@ static float L3_Y;
 // together at the bottom centre. Touch-down hit-tests the drawn
 // layers in button-before-stick order and the stick tracking
 // reads these same centres, so input follows on its own.
+// GameParks v2.28: the frosted-glass design applies to the Xbox
+// Full layout only; PS5 and the Auto/Simple levels are untouched.
+- (BOOL) gpFrosted {
+    return _controllerLayout == 1 && _level == OnScreenControlsLevelFull;
+}
+
 - (void) setupXboxControls
 {
     [self setupComplexControls];
 
-    L2_X = _controlArea.size.width * .06 + _controlArea.origin.x;
-    L2_Y = _controlArea.size.height * .10 + _controlArea.origin.y;
-    L1_X = _controlArea.size.width * .06 + _controlArea.origin.x;
-    L1_Y = _controlArea.size.height * .26 + _controlArea.origin.y;
-    R2_X = _controlArea.size.width * .94 + _controlArea.origin.x;
-    R2_Y = _controlArea.size.height * .10 + _controlArea.origin.y;
-    R1_X = _controlArea.size.width * .94 + _controlArea.origin.x;
-    R1_Y = _controlArea.size.height * .26 + _controlArea.origin.y;
+    // v2.28 frosted design (approved mockup): LB above LT and RB
+    // above RT as wide angled pills in the top corners.
+    L1_X = _controlArea.size.width * .07 + _controlArea.origin.x;
+    L1_Y = _controlArea.size.height * .17 + _controlArea.origin.y;
+    L2_X = L1_X;
+    L2_Y = _controlArea.size.height * .30 + _controlArea.origin.y;
+    R1_X = _controlArea.size.width * .93 + _controlArea.origin.x;
+    R1_Y = L1_Y;
+    R2_X = R1_X;
+    R2_Y = L2_Y;
 
-    LS_CENTER_X = _controlArea.size.width * .18 + _controlArea.origin.x;
-    LS_CENTER_Y = _controlArea.size.height * .57 + _controlArea.origin.y;
-    D_PAD_CENTER_X = _controlArea.size.width * .10 + _controlArea.origin.x;
-    D_PAD_CENTER_Y = _controlArea.size.height * .80 + _controlArea.origin.y;
+    // Large L stick left-middle, frosted D-pad pad below-right.
+    LS_CENTER_X = _controlArea.size.width * .16 + _controlArea.origin.x;
+    LS_CENTER_Y = _controlArea.size.height * .56 + _controlArea.origin.y;
+    D_PAD_CENTER_X = _controlArea.size.width * .285 + _controlArea.origin.x;
+    D_PAD_CENTER_Y = _controlArea.size.height * .78 + _controlArea.origin.y;
 
-    RS_CENTER_X = _controlArea.size.width * .72 + _controlArea.origin.x;
-    RS_CENTER_Y = _controlArea.size.height * .66 + _controlArea.origin.y;
-    BUTTON_CENTER_X = _controlArea.size.width * .885 + _controlArea.origin.x;
-    BUTTON_CENTER_Y = _controlArea.size.height * .62 + _controlArea.origin.y;
+    // ABXY inside one frosted circle right-middle, R stick
+    // below-left of it.
+    BUTTON_CENTER_X = _controlArea.size.width * .845 + _controlArea.origin.x;
+    BUTTON_CENTER_Y = _controlArea.size.height * .53 + _controlArea.origin.y;
+    RS_CENTER_X = _controlArea.size.width * .715 + _controlArea.origin.x;
+    RS_CENTER_Y = _controlArea.size.height * .78 + _controlArea.origin.y;
 
-    SELECT_X = _controlArea.size.width * .44 + _controlArea.origin.x;
-    SELECT_Y = _controlArea.size.height * .905 + _controlArea.origin.y;
-    START_X = _controlArea.size.width * .56 + _controlArea.origin.x;
-    START_Y = _controlArea.size.height * .905 + _controlArea.origin.y;
+    // BACK / guide / START across the top centre, below the
+    // stats strip.
+    SELECT_X = _controlArea.size.width * .435 + _controlArea.origin.x;
+    SELECT_Y = _controlArea.size.height * .20 + _controlArea.origin.y;
+    START_X = _controlArea.size.width * .565 + _controlArea.origin.x;
+    START_Y = SELECT_Y;
 }
 
 - (void) updateControls {
+    // v2.28: pressed-state dimming never carries across a layout
+    // or level change.
+    for (CALayer* layer in @[_aButton, _bButton, _xButton, _yButton,
+                             _upButton, _downButton, _leftButton, _rightButton,
+                             _startButton, _selectButton, _l1Button, _r1Button,
+                             _l2Button, _r2Button]) {
+        layer.opacity = 1.0f;
+    }
+    if (![self gpFrosted]) {
+        [_frostDpadBg removeFromSuperlayer];
+        [_frostAbxyBg removeFromSuperlayer];
+        [_frostGuide removeFromSuperlayer];
+    }
     switch (_level) {
         case OnScreenControlsLevelOff:
             [self hideButtons];
@@ -332,17 +372,30 @@ static float L3_Y;
             // clear of the sticks themselves, the D-pad, and the
             // Select/Start (PS5) or View/Menu (Xbox) pills.
             if (_controllerLayout == 1) {
-                L3_X = _controlArea.size.width * .24 + _controlArea.origin.x;
-                R3_X = _controlArea.size.width * .76 + _controlArea.origin.x;
-                L3_Y = _controlArea.size.height * .90 + _controlArea.origin.y;
-                R3_Y = L3_Y;
+                // v2.28: no separate LS/RS buttons in the frosted
+                // design — a quick tap on a stick centre presses
+                // LS/RS instead. Clear any latched state carried
+                // over from the PS5 layout.
+                [self hideL3R3];
+                if (l3Set) {
+                    [_controllerSupport clearButtonFlag:_controller flags:LS_CLK_FLAG];
+                    l3Set = NO;
+                    _l3Button.borderWidth = 0.0f;
+                }
+                if (r3Set) {
+                    [_controllerSupport clearButtonFlag:_controller flags:RS_CLK_FLAG];
+                    r3Set = NO;
+                    _r3Button.borderWidth = 0.0f;
+                }
             } else {
                 L3_X = _controlArea.size.width * .24 + _controlArea.origin.x;
                 R3_X = _controlArea.size.width * .76 + _controlArea.origin.x;
                 L3_Y = _controlArea.size.height * .92 + _controlArea.origin.y;
                 R3_Y = L3_Y;
             }
-            [self drawStickPressButtons];
+            if (_controllerLayout != 1) {
+                [self drawStickPressButtons];
+            }
             break;
         default:
             Log(LOG_W, @"Unknown on-screen controls level: %d", (int)_level);
@@ -476,6 +529,10 @@ static float L3_Y;
 }
 
 - (void) drawButtons {
+    if ([self gpFrosted]) {
+        [self drawFrostedButtons];
+        return;
+    }
     // GameParks v2.20 colour artwork: the Xbox layout uses the
     // coloured ABXY set; the PS5 layout uses the coloured PlayStation
     // symbols (Cross in the A position, Circle for B, Square for X,
@@ -537,7 +594,69 @@ static float L3_Y;
     [_view.layer addSublayer:_leftButton];
 }
 
+// GameParks v2.28 frosted Xbox artwork. Same layers and flags as
+// the stock layout — only frames and images change, so touch
+// handling follows on its own. Decorative background circles are
+// added first so the buttons draw and hit-test above them.
+- (void) gpPlaceLayer:(CALayer*)layer image:(UIImage*)image centerX:(float)cx centerY:(float)cy {
+    layer.frame = CGRectMake(cx - image.size.width / 2, cy - image.size.height / 2,
+                             image.size.width, image.size.height);
+    layer.contents = (id) image.CGImage;
+    layer.opacity = 1.0f;
+    [_view.layer addSublayer:layer];
+}
+
+- (void) drawFrostedButtons {
+    [self gpPlaceLayer:_frostDpadBg image:[UIImage imageNamed:@"GpFrostDpadBg"]
+               centerX:D_PAD_CENTER_X centerY:D_PAD_CENTER_Y];
+    [self gpPlaceLayer:_frostAbxyBg image:[UIImage imageNamed:@"GpFrostAbxyBg"]
+               centerX:BUTTON_CENTER_X centerY:BUTTON_CENTER_Y];
+
+    // ABXY diamond inside the frosted circle (swap honoured the
+    // same way as the stock layout).
+    float dist = 38;
+    CGRect aFrame = CGRectMake(BUTTON_CENTER_X - 25, BUTTON_CENTER_Y + dist - 25, 50, 50);
+    CGRect bFrame = CGRectMake(BUTTON_CENTER_X + dist - 25, BUTTON_CENTER_Y - 25, 50, 50);
+    CGRect xFrame = CGRectMake(BUTTON_CENTER_X - dist - 25, BUTTON_CENTER_Y - 25, 50, 50);
+    CGRect yFrame = CGRectMake(BUTTON_CENTER_X - 25, BUTTON_CENTER_Y - dist - 25, 50, 50);
+    _aButton.frame = _swapABXY ? bFrame : aFrame;
+    _aButton.contents = (id) [UIImage imageNamed:@"GpFrostA"].CGImage;
+    _aButton.opacity = 1.0f;
+    [_view.layer addSublayer:_aButton];
+    _bButton.frame = _swapABXY ? aFrame : bFrame;
+    _bButton.contents = (id) [UIImage imageNamed:@"GpFrostB"].CGImage;
+    _bButton.opacity = 1.0f;
+    [_view.layer addSublayer:_bButton];
+    _xButton.frame = _swapABXY ? yFrame : xFrame;
+    _xButton.contents = (id) [UIImage imageNamed:@"GpFrostX"].CGImage;
+    _xButton.opacity = 1.0f;
+    [_view.layer addSublayer:_xButton];
+    _yButton.frame = _swapABXY ? xFrame : yFrame;
+    _yButton.contents = (id) [UIImage imageNamed:@"GpFrostY"].CGImage;
+    _yButton.opacity = 1.0f;
+    [_view.layer addSublayer:_yButton];
+
+    // D-pad arrows on the frosted cross.
+    [self gpPlaceLayer:_upButton image:[UIImage imageNamed:@"GpFrostUp"]
+               centerX:D_PAD_CENTER_X centerY:D_PAD_CENTER_Y - 38];
+    [self gpPlaceLayer:_downButton image:[UIImage imageNamed:@"GpFrostDown"]
+               centerX:D_PAD_CENTER_X centerY:D_PAD_CENTER_Y + 38];
+    [self gpPlaceLayer:_leftButton image:[UIImage imageNamed:@"GpFrostLeft"]
+               centerX:D_PAD_CENTER_X - 38 centerY:D_PAD_CENTER_Y];
+    [self gpPlaceLayer:_rightButton image:[UIImage imageNamed:@"GpFrostRight"]
+               centerX:D_PAD_CENTER_X + 38 centerY:D_PAD_CENTER_Y];
+}
+
 - (void) drawStartSelect {
+    if ([self gpFrosted]) {
+        [self gpPlaceLayer:_selectButton image:[UIImage imageNamed:@"GpFrostBack"]
+                   centerX:SELECT_X centerY:SELECT_Y];
+        [self gpPlaceLayer:_frostGuide image:[UIImage imageNamed:@"GpFrostGuide"]
+                   centerX:(SELECT_X + START_X) / 2 centerY:SELECT_Y - 4];
+        [self gpPlaceLayer:_startButton image:[UIImage imageNamed:@"GpFrostStart"]
+                   centerX:START_X centerY:START_Y];
+        return;
+    }
     // GameParks v2.20: in the Xbox layout these are View and Menu,
     // like a real Xbox controller; the PS5 layout keeps Start/Select.
     BOOL xboxLayout = (_controllerLayout == 1);
@@ -555,6 +674,11 @@ static float L3_Y;
 }
 
 - (void) drawBumpers {
+    if ([self gpFrosted]) {
+        [self gpPlaceLayer:_l1Button image:[UIImage imageNamed:@"GpFrostLB"] centerX:L1_X centerY:L1_Y];
+        [self gpPlaceLayer:_r1Button image:[UIImage imageNamed:@"GpFrostRB"] centerX:R1_X centerY:R1_Y];
+        return;
+    }
     // GameParks v2.19: the Xbox layout names its shoulders the
     // Xbox way — same circle artwork, same sizes, LT/LB/RB/RT
     // imagesets alongside the originals.
@@ -572,6 +696,11 @@ static float L3_Y;
 }
 
 - (void) drawTriggers {
+    if ([self gpFrosted]) {
+        [self gpPlaceLayer:_l2Button image:[UIImage imageNamed:@"GpFrostLT"] centerX:L2_X centerY:L2_Y];
+        [self gpPlaceLayer:_r2Button image:[UIImage imageNamed:@"GpFrostRT"] centerX:R2_X centerY:R2_Y];
+        return;
+    }
     // create L2 button (LT in the Xbox layout, as in drawBumpers)
     UIImage* l2ButtonImage = [UIImage imageNamed:(_controllerLayout == 1 ? @"LT" : @"L2")];
     _l2Button.frame = CGRectMake(L2_X - l2ButtonImage.size.width / 2, L2_Y - l2ButtonImage.size.height / 2, l2ButtonImage.size.width, l2ButtonImage.size.height);
@@ -586,6 +715,26 @@ static float L3_Y;
 }
 
 - (void) drawSticks {
+    if ([self gpFrosted]) {
+        UIImage* outer = [UIImage imageNamed:@"GpFrostStickOuter"];
+        [self gpPlaceLayer:_leftStickBackground image:outer centerX:LS_CENTER_X centerY:LS_CENTER_Y];
+        [self gpPlaceLayer:_rightStickBackground image:outer centerX:RS_CENTER_X centerY:RS_CENTER_Y];
+        UIImage* leftInner = [UIImage imageNamed:@"GpFrostStickL"];
+        [self gpPlaceLayer:_leftStick image:leftInner centerX:LS_CENTER_X centerY:LS_CENTER_Y];
+        UIImage* rightInner = [UIImage imageNamed:@"GpFrostStickR"];
+        [self gpPlaceLayer:_rightStick image:rightInner centerX:RS_CENTER_X centerY:RS_CENTER_Y];
+        _leftStick.cornerRadius = leftInner.size.width / 2;
+        _rightStick.cornerRadius = rightInner.size.width / 2;
+        _leftStick.borderWidth = 0.0f;
+        _rightStick.borderWidth = 0.0f;
+        STICK_INNER_SIZE = rightInner.size.width;
+        STICK_OUTER_SIZE = outer.size.width;
+        return;
+    }
+    _leftStick.cornerRadius = 0.0f;
+    _rightStick.cornerRadius = 0.0f;
+    _leftStick.borderWidth = 0.0f;
+    _rightStick.borderWidth = 0.0f;
     // create left analog stick
     UIImage* leftStickBgImage = [UIImage imageNamed:@"StickOuter"];
     _leftStickBackground.frame = CGRectMake(LS_CENTER_X - leftStickBgImage.size.width / 2, LS_CENTER_Y - leftStickBgImage.size.height / 2, leftStickBgImage.size.width, leftStickBgImage.size.height);
@@ -650,6 +799,8 @@ static float L3_Y;
 }
 
 - (void) hideButtons {
+    [_frostDpadBg removeFromSuperlayer];
+    [_frostAbxyBg removeFromSuperlayer];
     [_aButton removeFromSuperlayer];
     [_bButton removeFromSuperlayer];
     [_xButton removeFromSuperlayer];
@@ -661,6 +812,7 @@ static float L3_Y;
 }
 
 - (void) hideStartSelect {
+    [_frostGuide removeFromSuperlayer];
     [_startButton removeFromSuperlayer];
     [_selectButton removeFromSuperlayer];
 }
@@ -687,6 +839,36 @@ static float L3_Y;
     [_r3Button removeFromSuperlayer];
 }
 
+// v2.28: frosted pressed feedback — dim while held.
+- (void) gpSetPressed:(CALayer*)layer pressed:(BOOL)pressed {
+    if ([self gpFrosted]) {
+        layer.opacity = pressed ? 0.55f : 1.0f;
+    }
+}
+
+// v2.28: stick-centre quick tap = momentary LS/RS press with a
+// visual sink (green ring, LS/RS label) while it pulses.
+- (void) gpPulseStickClick:(BOOL)left {
+    CALayer* stick = left ? _leftStick : _rightStick;
+    int flag = left ? LS_CLK_FLAG : RS_CLK_FLAG;
+    [_controllerSupport setButtonFlag:_controller flags:flag];
+    [_controllerSupport updateFinished:_controller];
+    stick.contents = (id) [UIImage imageNamed:(left ? @"GpFrostStickLS" : @"GpFrostStickRS")].CGImage;
+    stick.borderColor = [UIColor colorWithRed:60.f/255 green:220.f/255 blue:90.f/255 alpha:1.f].CGColor;
+    stick.borderWidth = 3.0f;
+    stick.transform = CATransform3DMakeScale(0.92f, 0.92f, 1.0f);
+    ControllerSupport* support = _controllerSupport;
+    Controller* controller = _controller;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        [support clearButtonFlag:controller flags:flag];
+        [support updateFinished:controller];
+        stick.contents = (id) [UIImage imageNamed:(left ? @"GpFrostStickL" : @"GpFrostStickR")].CGImage;
+        stick.borderWidth = 0.0f;
+        stick.transform = CATransform3DIdentity;
+    });
+}
+
 - (BOOL) handleTouchMovedEvent:touches {
     BOOL updated = false;
     BOOL buttonTouch = false;
@@ -704,6 +886,9 @@ static float L3_Y;
         float xLoc = touchLocation.x;
         float yLoc = touchLocation.y;
         if (touch == _lsTouch) {
+            if (hypotf(xLoc - _lsTapStartPoint.x, yLoc - _lsTapStartPoint.y) > 12) {
+                _lsTapDragged = YES;
+            }
             if (xLoc > lsMaxX) xLoc = lsMaxX;
             if (xLoc < lsMinX) xLoc = lsMinX;
             if (yLoc > lsMaxY) yLoc = lsMaxY;
@@ -721,6 +906,9 @@ static float L3_Y;
             
             updated = true;
         } else if (touch == _rsTouch) {
+            if (hypotf(xLoc - _rsTapStartPoint.x, yLoc - _rsTapStartPoint.y) > 12) {
+                _rsTapDragged = YES;
+            }
             if (xLoc > rsMaxX) xLoc = rsMaxX;
             if (xLoc < rsMinX) xLoc = rsMinX;
             if (yLoc > rsMaxY) yLoc = rsMaxY;
@@ -742,16 +930,24 @@ static float L3_Y;
                                           flags:UP_FLAG | DOWN_FLAG | LEFT_FLAG | RIGHT_FLAG];
             
             // Allow the user to slide their finger to another d-pad button
+            [self gpSetPressed:_upButton pressed:NO];
+            [self gpSetPressed:_downButton pressed:NO];
+            [self gpSetPressed:_leftButton pressed:NO];
+            [self gpSetPressed:_rightButton pressed:NO];
             if ([_upButton.presentationLayer hitTest:touchLocation]) {
+                [self gpSetPressed:_upButton pressed:YES];
                 [_controllerSupport setButtonFlag:_controller flags:UP_FLAG];
                 updated = true;
             } else if ([_downButton.presentationLayer hitTest:touchLocation]) {
+                [self gpSetPressed:_downButton pressed:YES];
                 [_controllerSupport setButtonFlag:_controller flags:DOWN_FLAG];
                 updated = true;
             } else if ([_leftButton.presentationLayer hitTest:touchLocation]) {
+                [self gpSetPressed:_leftButton pressed:YES];
                 [_controllerSupport setButtonFlag:_controller flags:LEFT_FLAG];
                 updated = true;
             } else if ([_rightButton.presentationLayer hitTest:touchLocation]) {
+                [self gpSetPressed:_rightButton pressed:YES];
                 [_controllerSupport setButtonFlag:_controller flags:RIGHT_FLAG];
                 updated = true;
             }
@@ -800,58 +996,72 @@ static float L3_Y;
         
         if (_aButton.superlayer != nil && [_aButton.presentationLayer hitTest:touchLocation]) {
             [_controllerSupport setButtonFlag:_controller flags:A_FLAG];
+            [self gpSetPressed:_aButton pressed:YES];
             _aTouch = touch;
             updated = true;
         } else if (_bButton.superlayer != nil && [_bButton.presentationLayer hitTest:touchLocation]) {
             [_controllerSupport setButtonFlag:_controller flags:B_FLAG];
+            [self gpSetPressed:_bButton pressed:YES];
             _bTouch = touch;
             updated = true;
         } else if (_xButton.superlayer != nil && [_xButton.presentationLayer hitTest:touchLocation]) {
             [_controllerSupport setButtonFlag:_controller flags:X_FLAG];
+            [self gpSetPressed:_xButton pressed:YES];
             _xTouch = touch;
             updated = true;
         } else if (_yButton.superlayer != nil && [_yButton.presentationLayer hitTest:touchLocation]) {
             [_controllerSupport setButtonFlag:_controller flags:Y_FLAG];
+            [self gpSetPressed:_yButton pressed:YES];
             _yTouch = touch;
             updated = true;
         } else if (_upButton.superlayer != nil && [_upButton.presentationLayer hitTest:touchLocation]) {
             [_controllerSupport setButtonFlag:_controller flags:UP_FLAG];
+            [self gpSetPressed:_upButton pressed:YES];
             _dpadTouch = touch;
             updated = true;
         } else if (_downButton.superlayer != nil && [_downButton.presentationLayer hitTest:touchLocation]) {
             [_controllerSupport setButtonFlag:_controller flags:DOWN_FLAG];
+            [self gpSetPressed:_downButton pressed:YES];
             _dpadTouch = touch;
             updated = true;
         } else if (_leftButton.superlayer != nil && [_leftButton.presentationLayer hitTest:touchLocation]) {
             [_controllerSupport setButtonFlag:_controller flags:LEFT_FLAG];
+            [self gpSetPressed:_leftButton pressed:YES];
             _dpadTouch = touch;
             updated = true;
         } else if (_rightButton.superlayer != nil && [_rightButton.presentationLayer hitTest:touchLocation]) {
             [_controllerSupport setButtonFlag:_controller flags:RIGHT_FLAG];
+            [self gpSetPressed:_rightButton pressed:YES];
             _dpadTouch = touch;
             updated = true;
         } else if (_startButton.superlayer != nil && [_startButton.presentationLayer hitTest:touchLocation]) {
             [_controllerSupport setButtonFlag:_controller flags:PLAY_FLAG];
+            [self gpSetPressed:_startButton pressed:YES];
             _startTouch = touch;
             updated = true;
         } else if (_selectButton.superlayer != nil && [_selectButton.presentationLayer hitTest:touchLocation]) {
             [_controllerSupport setButtonFlag:_controller flags:BACK_FLAG];
+            [self gpSetPressed:_selectButton pressed:YES];
             _selectTouch = touch;
             updated = true;
         } else if (_l1Button.superlayer != nil && [_l1Button.presentationLayer hitTest:touchLocation]) {
             [_controllerSupport setButtonFlag:_controller flags:LB_FLAG];
+            [self gpSetPressed:_l1Button pressed:YES];
             _l1Touch = touch;
             updated = true;
         } else if (_r1Button.superlayer != nil && [_r1Button.presentationLayer hitTest:touchLocation]) {
             [_controllerSupport setButtonFlag:_controller flags:RB_FLAG];
+            [self gpSetPressed:_r1Button pressed:YES];
             _r1Touch = touch;
             updated = true;
         } else if (_l2Button.superlayer != nil && [_l2Button.presentationLayer hitTest:touchLocation]) {
             [_controllerSupport updateLeftTrigger:_controller left:0xFF];
+            [self gpSetPressed:_l2Button pressed:YES];
             _l2Touch = touch;
             updated = true;
         } else if (_r2Button.superlayer != nil && [_r2Button.presentationLayer hitTest:touchLocation]) {
             [_controllerSupport updateRightTrigger:_controller right:0xFF];
+            [self gpSetPressed:_r2Button pressed:YES];
             _r2Touch = touch;
             updated = true;
         } else if (_l3Button.superlayer != nil && [_l3Button.presentationLayer hitTest:touchLocation]) {
@@ -876,8 +1086,12 @@ static float L3_Y;
             r3Set = !r3Set;
             _r3Touch = touch;
             updated = true;
-        } else if (_leftStick.superlayer != nil && [_leftStick.presentationLayer hitTest:touchLocation]) {
-            if (l3TouchStart != nil) {
+        } else if (_leftStick.superlayer != nil && ([_leftStick.presentationLayer hitTest:touchLocation] ||
+                   ([self gpFrosted] && [_leftStickBackground.presentationLayer hitTest:touchLocation]))) {
+            _lsTapStartPoint = touchLocation;
+            _lsTapStartDate = [NSDate date];
+            _lsTapDragged = NO;
+            if (l3TouchStart != nil && ![self gpFrosted]) {
                 // Find elapsed time and convert to milliseconds
                 // Use (-) modifier to conversion since receiver is earlier than now
                 double l3TouchTime = [l3TouchStart timeIntervalSinceNow] * -1000.0;
@@ -888,8 +1102,12 @@ static float L3_Y;
             }
             _lsTouch = touch;
             stickTouch = true;
-        } else if (_rightStick.superlayer != nil && [_rightStick.presentationLayer hitTest:touchLocation]) {
-            if (r3TouchStart != nil) {
+        } else if (_rightStick.superlayer != nil && ([_rightStick.presentationLayer hitTest:touchLocation] ||
+                   ([self gpFrosted] && [_rightStickBackground.presentationLayer hitTest:touchLocation]))) {
+            _rsTapStartPoint = touchLocation;
+            _rsTapStartDate = [NSDate date];
+            _rsTapDragged = NO;
+            if (r3TouchStart != nil && ![self gpFrosted]) {
                 // Find elapsed time and convert to milliseconds
                 // Use (-) modifier to conversion since receiver is earlier than now
                 double r3TouchTime = [r3TouchStart timeIntervalSinceNow] * -1000.0;
@@ -917,47 +1135,61 @@ static float L3_Y;
     BOOL touched = false;
     for (UITouch* touch in touches) {
         if (touch == _aTouch) {
+            [self gpSetPressed:_aButton pressed:NO];
             [_controllerSupport clearButtonFlag:_controller flags:A_FLAG];
             _aTouch = nil;
             updated = true;
         } else if (touch == _bTouch) {
+            [self gpSetPressed:_bButton pressed:NO];
             [_controllerSupport clearButtonFlag:_controller flags:B_FLAG];
             _bTouch = nil;
             updated = true;
         } else if (touch == _xTouch) {
+            [self gpSetPressed:_xButton pressed:NO];
             [_controllerSupport clearButtonFlag:_controller flags:X_FLAG];
             _xTouch = nil;
             updated = true;
         } else if (touch == _yTouch) {
+            [self gpSetPressed:_yButton pressed:NO];
             [_controllerSupport clearButtonFlag:_controller flags:Y_FLAG];
             _yTouch = nil;
             updated = true;
         } else if (touch == _dpadTouch) {
+            [self gpSetPressed:_upButton pressed:NO];
+            [self gpSetPressed:_downButton pressed:NO];
+            [self gpSetPressed:_leftButton pressed:NO];
+            [self gpSetPressed:_rightButton pressed:NO];
             [_controllerSupport clearButtonFlag:_controller
                                           flags:UP_FLAG | DOWN_FLAG | LEFT_FLAG | RIGHT_FLAG];
             _dpadTouch = nil;
             updated = true;
         } else if (touch == _startTouch) {
+            [self gpSetPressed:_startButton pressed:NO];
             [_controllerSupport clearButtonFlag:_controller flags:PLAY_FLAG];
             _startTouch = nil;
             updated = true;
         } else if (touch == _selectTouch) {
+            [self gpSetPressed:_selectButton pressed:NO];
             [_controllerSupport clearButtonFlag:_controller flags:BACK_FLAG];
             _selectTouch = nil;
             updated = true;
         } else if (touch == _l1Touch) {
+            [self gpSetPressed:_l1Button pressed:NO];
             [_controllerSupport clearButtonFlag:_controller flags:LB_FLAG];
             _l1Touch = nil;
             updated = true;
         } else if (touch == _r1Touch) {
+            [self gpSetPressed:_r1Button pressed:NO];
             [_controllerSupport clearButtonFlag:_controller flags:RB_FLAG];
             _r1Touch = nil;
             updated = true;
         } else if (touch == _l2Touch) {
+            [self gpSetPressed:_l2Button pressed:NO];
             [_controllerSupport updateLeftTrigger:_controller left:0];
             _l2Touch = nil;
             updated = true;
         } else if (touch == _r2Touch) {
+            [self gpSetPressed:_r2Button pressed:NO];
             [_controllerSupport updateRightTrigger:_controller right:0];
             _r2Touch = nil;
             updated = true;
@@ -966,6 +1198,14 @@ static float L3_Y;
             [_controllerSupport updateLeftStick:_controller x:0 y:0];
             [_controllerSupport clearButtonFlag:_controller flags:LS_CLK_FLAG];
             l3TouchStart = [NSDate date];
+            // v2.28: quick tap near the stick centre (no drag,
+            // under 250 ms) pulses LS; a drag never fires it.
+            if ([self gpFrosted] && !_lsTapDragged && _lsTapStartDate != nil &&
+                [_lsTapStartDate timeIntervalSinceNow] * -1000.0 < 250 &&
+                hypotf(_lsTapStartPoint.x - LS_CENTER_X, _lsTapStartPoint.y - LS_CENTER_Y) < STICK_INNER_SIZE * 0.45f) {
+                [self gpPulseStickClick:YES];
+            }
+            _lsTapStartDate = nil;
             _lsTouch = nil;
             updated = true;
         } else if (touch == _rsTouch) {
@@ -973,6 +1213,12 @@ static float L3_Y;
             [_controllerSupport updateRightStick:_controller x:0 y:0];
             [_controllerSupport clearButtonFlag:_controller flags:RS_CLK_FLAG];
             r3TouchStart = [NSDate date];
+            if ([self gpFrosted] && !_rsTapDragged && _rsTapStartDate != nil &&
+                [_rsTapStartDate timeIntervalSinceNow] * -1000.0 < 250 &&
+                hypotf(_rsTapStartPoint.x - RS_CENTER_X, _rsTapStartPoint.y - RS_CENTER_Y) < STICK_INNER_SIZE * 0.45f) {
+                [self gpPulseStickClick:NO];
+            }
+            _rsTapStartDate = nil;
             _rsTouch = nil;
             updated = true;
         }
