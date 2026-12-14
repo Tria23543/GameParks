@@ -82,6 +82,7 @@
     NSDate* _rsTapStartDate;
     BOOL _lsTapDragged;
     BOOL _rsTapDragged;
+    NSUInteger _gpPulseGeneration;
 }
 
 static const float EDGE_WIDTH = .05;
@@ -275,13 +276,14 @@ static float L3_Y;
 
     // BACK / guide / START across the top centre, below the
     // stats strip.
-    SELECT_X = _controlArea.size.width * .435 + _controlArea.origin.x;
-    SELECT_Y = _controlArea.size.height * .20 + _controlArea.origin.y;
-    START_X = _controlArea.size.width * .565 + _controlArea.origin.x;
+    SELECT_X = _controlArea.size.width * .42 + _controlArea.origin.x;
+    SELECT_Y = _controlArea.size.height * .25 + _controlArea.origin.y;
+    START_X = _controlArea.size.width * .58 + _controlArea.origin.x;
     START_Y = SELECT_Y;
 }
 
 - (void) updateControls {
+    _gpPulseGeneration++;
     // v2.28: pressed-state dimming never carries across a layout
     // or level change.
     for (CALayer* layer in @[_aButton, _bButton, _xButton, _yButton,
@@ -603,6 +605,7 @@ static float L3_Y;
                              image.size.width, image.size.height);
     layer.contents = (id) image.CGImage;
     layer.opacity = 1.0f;
+    layer.transform = CATransform3DIdentity;
     [_view.layer addSublayer:layer];
 }
 
@@ -842,7 +845,10 @@ static float L3_Y;
 // v2.28: frosted pressed feedback — dim while held.
 - (void) gpSetPressed:(CALayer*)layer pressed:(BOOL)pressed {
     if ([self gpFrosted]) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
         layer.opacity = pressed ? 0.55f : 1.0f;
+        [CATransaction commit];
     }
 }
 
@@ -857,16 +863,62 @@ static float L3_Y;
     stick.borderColor = [UIColor colorWithRed:60.f/255 green:220.f/255 blue:90.f/255 alpha:1.f].CGColor;
     stick.borderWidth = 3.0f;
     stick.transform = CATransform3DMakeScale(0.92f, 0.92f, 1.0f);
+    NSUInteger generation = ++_gpPulseGeneration;
     ControllerSupport* support = _controllerSupport;
     Controller* controller = _controller;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
+        if (generation != _gpPulseGeneration) {
+            return;
+        }
         [support clearButtonFlag:controller flags:flag];
         [support updateFinished:controller];
         stick.contents = (id) [UIImage imageNamed:(left ? @"GpFrostStickL" : @"GpFrostStickR")].CGImage;
         stick.borderWidth = 0.0f;
         stick.transform = CATransform3DIdentity;
     });
+}
+
+// v2.28: frosted clusters hit-test by nearest centre inside the
+// background circle — no diagonal overlap ambiguity, no dead
+// hole in the middle.
+- (CALayer*) gpNearestLayer:(NSArray*)layers point:(CGPoint)point {
+    CALayer* best = nil;
+    float bestDist = FLT_MAX;
+    for (CALayer* layer in layers) {
+        float d = hypotf(point.x - CGRectGetMidX(layer.frame),
+                         point.y - CGRectGetMidY(layer.frame));
+        if (d < bestDist) {
+            bestDist = d;
+            best = layer;
+        }
+    }
+    return best;
+}
+
+- (BOOL) gpHandleFrostedClusterTouch:(UITouch*)touch location:(CGPoint)loc {
+    if (hypotf(loc.x - BUTTON_CENTER_X, loc.y - BUTTON_CENTER_Y) < 76) {
+        CALayer* layer = [self gpNearestLayer:@[_aButton, _bButton, _xButton, _yButton] point:loc];
+        int flag = (layer == _aButton) ? A_FLAG : (layer == _bButton) ? B_FLAG :
+                   (layer == _xButton) ? X_FLAG : Y_FLAG;
+        [_controllerSupport setButtonFlag:_controller flags:flag];
+        [self gpSetPressed:layer pressed:YES];
+        if (layer == _aButton) _aTouch = touch;
+        else if (layer == _bButton) _bTouch = touch;
+        else if (layer == _xButton) _xTouch = touch;
+        else _yTouch = touch;
+        return YES;
+    }
+    if (hypotf(loc.x - D_PAD_CENTER_X, loc.y - D_PAD_CENTER_Y) < 68) {
+        CALayer* layer = [self gpNearestLayer:@[_upButton, _downButton, _leftButton, _rightButton] point:loc];
+        int flag = (layer == _upButton) ? UP_FLAG : (layer == _downButton) ? DOWN_FLAG :
+                   (layer == _leftButton) ? LEFT_FLAG : RIGHT_FLAG;
+        [_controllerSupport setButtonFlag:_controller flags:flag];
+        [self gpSetPressed:layer pressed:YES];
+        _dpadTouch = touch;
+        return YES;
+    }
+    return NO;
 }
 
 - (BOOL) handleTouchMovedEvent:touches {
@@ -928,25 +980,33 @@ static float L3_Y;
         } else if (touch == _dpadTouch) {
             [_controllerSupport clearButtonFlag:_controller
                                           flags:UP_FLAG | DOWN_FLAG | LEFT_FLAG | RIGHT_FLAG];
+            updated = true;
             
             // Allow the user to slide their finger to another d-pad button
             [self gpSetPressed:_upButton pressed:NO];
             [self gpSetPressed:_downButton pressed:NO];
             [self gpSetPressed:_leftButton pressed:NO];
             [self gpSetPressed:_rightButton pressed:NO];
-            if ([_upButton.presentationLayer hitTest:touchLocation]) {
+            CALayer* dpadLayer = nil;
+            if ([self gpFrosted]) {
+                if (hypotf(touchLocation.x - D_PAD_CENTER_X, touchLocation.y - D_PAD_CENTER_Y) < 68) {
+                    dpadLayer = [self gpNearestLayer:@[_upButton, _downButton, _leftButton, _rightButton]
+                                               point:touchLocation];
+                }
+            }
+            if (dpadLayer == _upButton || (![self gpFrosted] && [_upButton.presentationLayer hitTest:touchLocation])) {
                 [self gpSetPressed:_upButton pressed:YES];
                 [_controllerSupport setButtonFlag:_controller flags:UP_FLAG];
                 updated = true;
-            } else if ([_downButton.presentationLayer hitTest:touchLocation]) {
+            } else if (dpadLayer == _downButton || (![self gpFrosted] && [_downButton.presentationLayer hitTest:touchLocation])) {
                 [self gpSetPressed:_downButton pressed:YES];
                 [_controllerSupport setButtonFlag:_controller flags:DOWN_FLAG];
                 updated = true;
-            } else if ([_leftButton.presentationLayer hitTest:touchLocation]) {
+            } else if (dpadLayer == _leftButton || (![self gpFrosted] && [_leftButton.presentationLayer hitTest:touchLocation])) {
                 [self gpSetPressed:_leftButton pressed:YES];
                 [_controllerSupport setButtonFlag:_controller flags:LEFT_FLAG];
                 updated = true;
-            } else if ([_rightButton.presentationLayer hitTest:touchLocation]) {
+            } else if (dpadLayer == _rightButton || (![self gpFrosted] && [_rightButton.presentationLayer hitTest:touchLocation])) {
                 [self gpSetPressed:_rightButton pressed:YES];
                 [_controllerSupport setButtonFlag:_controller flags:RIGHT_FLAG];
                 updated = true;
@@ -994,7 +1054,9 @@ static float L3_Y;
     for (UITouch* touch in touches) {
         CGPoint touchLocation = [touch locationInView:_view];
         
-        if (_aButton.superlayer != nil && [_aButton.presentationLayer hitTest:touchLocation]) {
+        if ([self gpFrosted] && [self gpHandleFrostedClusterTouch:touch location:touchLocation]) {
+            updated = true;
+        } else if (_aButton.superlayer != nil && [_aButton.presentationLayer hitTest:touchLocation]) {
             [_controllerSupport setButtonFlag:_controller flags:A_FLAG];
             [self gpSetPressed:_aButton pressed:YES];
             _aTouch = touch;
@@ -1087,7 +1149,7 @@ static float L3_Y;
             _r3Touch = touch;
             updated = true;
         } else if (_leftStick.superlayer != nil && ([_leftStick.presentationLayer hitTest:touchLocation] ||
-                   ([self gpFrosted] && [_leftStickBackground.presentationLayer hitTest:touchLocation]))) {
+                   ([self gpFrosted] && hypotf(touchLocation.x - LS_CENTER_X, touchLocation.y - LS_CENTER_Y) < STICK_OUTER_SIZE / 2))) {
             _lsTapStartPoint = touchLocation;
             _lsTapStartDate = [NSDate date];
             _lsTapDragged = NO;
@@ -1103,7 +1165,7 @@ static float L3_Y;
             _lsTouch = touch;
             stickTouch = true;
         } else if (_rightStick.superlayer != nil && ([_rightStick.presentationLayer hitTest:touchLocation] ||
-                   ([self gpFrosted] && [_rightStickBackground.presentationLayer hitTest:touchLocation]))) {
+                   ([self gpFrosted] && hypotf(touchLocation.x - RS_CENTER_X, touchLocation.y - RS_CENTER_Y) < STICK_OUTER_SIZE / 2))) {
             _rsTapStartPoint = touchLocation;
             _rsTapStartDate = [NSDate date];
             _rsTapDragged = NO;
@@ -1242,7 +1304,28 @@ static float L3_Y;
     return updated || touched;
 }
 
+- (BOOL)handleTouchCancelledEvent:(NSSet*)touches {
+    _lsTapStartDate = nil;
+    _rsTapStartDate = nil;
+    return [self handleTouchUpEvent:touches];
+}
+
 - (BOOL) isInDeadZone:(UITouch*) touch {
+    if ([self gpFrosted]) {
+        // v2.28: dead zones hug the drawn clusters only, so
+        // empty screen area still reaches mouse/touch handling.
+        CGPoint loc = [touch locationInView:_view];
+        for (CALayer* layer in @[_frostDpadBg, _frostAbxyBg, _frostGuide,
+                                 _leftStickBackground, _rightStickBackground,
+                                 _l1Button, _l2Button, _r1Button, _r2Button,
+                                 _selectButton, _startButton]) {
+            if (layer.superlayer != nil &&
+                CGRectContainsPoint(CGRectInset(layer.frame, -DEAD_ZONE_PADDING, -DEAD_ZONE_PADDING), loc)) {
+                return true;
+            }
+        }
+        return false;
+    }
     // Dynamically evaluate deadzones based on the controls
     // on screen at the time
     if (_leftButton.superlayer != nil && [self isDpadDeadZone:touch]) {

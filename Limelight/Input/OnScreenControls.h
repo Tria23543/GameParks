@@ -28,6 +28,8 @@ typedef NS_ENUM(NSInteger, OnScreenControlsLevel) {
 - (id) initWithView:(UIView*)view controllerSup:(ControllerSupport*)controllerSupport streamConfig:(StreamConfiguration*)streamConfig;
 - (BOOL) handleTouchDownEvent:(NSSet*)touches;
 - (BOOL) handleTouchUpEvent:(NSSet*)touches;
+// GameParks v2.28: release path for cancelled touches (no tap pulse).
+- (BOOL) handleTouchCancelledEvent:(NSSet*)touches;
 - (BOOL) handleTouchMovedEvent:(NSSet*)touches;
 - (void) setLevel:(OnScreenControlsLevel)level;
 - (OnScreenControlsLevel) getLevel;
