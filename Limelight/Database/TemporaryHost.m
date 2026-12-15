@@ -10,6 +10,40 @@
 #import "TemporaryHost.h"
 #import "TemporaryApp.h"
 
+// Repair one stored address field on load. Returns the
+// usable form, or nil with *junkOut=YES when a non-empty
+// stored value is unusable (so the caller marks the field
+// cleared and the repair persists on the next save instead
+// of the junk resurrecting every launch). Bare IPv6 gains
+// brackets+default port (older clients); a zone on a
+// non-link-local address is stripped.
+static NSString *GPRepairedStoredAddress(NSString *value, BOOL *junkOut) {
+    *junkOut = NO;
+    if (value.length == 0) {
+        return nil;
+    }
+    NSString *trimmed = [value stringByTrimmingCharactersInSet:
+        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (trimmed.length == 0
+        || [trimmed isEqualToString:@"(null):47989"]
+        || [trimmed isEqualToString:@":47989"]
+        || [trimmed isEqualToString:@"(null)"]) {
+        *junkOut = YES;
+        return nil;
+    }
+    if ([Utils addressPortStringToAddress:trimmed] != nil) {
+        return [Utils gpAddressPortStringByStrippingNonLinkLocalZone:trimmed];
+    }
+    // Bare IPv6 literal (no brackets/port), possibly zoned.
+    NSString *rebuilt =
+        [Utils addressAndPortToAddressPortString:trimmed port:47989];
+    if (rebuilt != nil && [trimmed containsString:@":"]) {
+        return rebuilt;
+    }
+    *junkOut = YES;
+    return nil;
+}
+
 @implementation TemporaryHost
 
 - (id) init {
@@ -24,28 +58,27 @@
 - (id) initFromHost:(Host*)host {
     self = [self init];
     
-    self.address = host.address;
-    self.externalAddress = host.externalAddress;
-    self.localAddress = host.localAddress;
-    self.ipv6Address = host.ipv6Address;
+    // Repair every stored address field, not just IPv6:
+    // junk local/external/address values were polled
+    // forever and, being nil after any in-memory scrub,
+    // were never persisted as cleared (propagate treated
+    // nil as unknown), so they resurrected each launch.
+    NSMutableSet<NSString*> *cleared = [NSMutableSet set];
+    BOOL junk = NO;
+    self.address = GPRepairedStoredAddress(host.address, &junk);
+    if (junk) [cleared addObject:@"address"];
+    self.externalAddress = GPRepairedStoredAddress(host.externalAddress, &junk);
+    if (junk) [cleared addObject:@"externalAddress"];
+    self.localAddress = GPRepairedStoredAddress(host.localAddress, &junk);
+    if (junk) [cleared addObject:@"localAddress"];
+    self.ipv6Address = GPRepairedStoredAddress(host.ipv6Address, &junk);
+    if (junk) [cleared addObject:@"ipv6Address"];
+    self.gpClearedAddressFields = cleared.count > 0 ? [cleared copy] : nil;
     self.mac = host.mac;
     self.name = host.name ?: @""; // Review-11 B-L3: name is non-null to Swift
     self.uuid = host.uuid;
     self.serverCodecModeSupport = host.serverCodecModeSupport;
     self.serverCert = host.serverCert;
-    
-    // Older clients stored a non-URL-escaped IPv6 string. Try to detect that and fix it up.
-    // Review-11 B-L4: only a non-empty value — nil fell into
-    // this branch (![nil containsString:] is YES) and became
-    // the literal "(null):47989", which was then persisted
-    // and polled forever. Scrub that stored form too.
-    if ([self.ipv6Address isEqualToString:@"(null):47989"]
-        || [self.ipv6Address isEqualToString:@":47989"]) {
-        self.ipv6Address = nil;
-    }
-    else if (self.ipv6Address.length > 0 && ![self.ipv6Address containsString:@"["]) {
-        self.ipv6Address = [Utils addressAndPortToAddressPortString:self.ipv6Address port:47989];
-    }
     
     // Ensure we don't use a stale cached pair state if we haven't pinned the cert yet.
     // Review-13 B-M1: an EMPTY cert is no cert — paired without
@@ -88,17 +121,36 @@
     // Avoid overwriting existing data with nil if
     // we don't have everything populated in the temporary
     // host.
-    if (self.address != nil) {
-        parentHost.address = self.address;
+    // Non-empty overwrites (zone-stripped for non-link-local);
+    // empty-string or an explicitly cleared field persists
+    // the clear; plain nil is unknown and preserves stored.
+    if (self.address.length > 0) {
+        parentHost.address =
+            [Utils gpAddressPortStringByStrippingNonLinkLocalZone:self.address];
+    } else if (self.address != nil
+               || [self.gpClearedAddressFields containsObject:@"address"]) {
+        parentHost.address = nil;
     }
-    if (self.externalAddress != nil) {
-        parentHost.externalAddress = self.externalAddress;
+    if (self.externalAddress.length > 0) {
+        parentHost.externalAddress =
+            [Utils gpAddressPortStringByStrippingNonLinkLocalZone:self.externalAddress];
+    } else if (self.externalAddress != nil
+               || [self.gpClearedAddressFields containsObject:@"externalAddress"]) {
+        parentHost.externalAddress = nil;
     }
-    if (self.localAddress != nil) {
-        parentHost.localAddress = self.localAddress;
+    if (self.localAddress.length > 0) {
+        parentHost.localAddress =
+            [Utils gpAddressPortStringByStrippingNonLinkLocalZone:self.localAddress];
+    } else if (self.localAddress != nil
+               || [self.gpClearedAddressFields containsObject:@"localAddress"]) {
+        parentHost.localAddress = nil;
     }
-    if (self.ipv6Address != nil) {
-        parentHost.ipv6Address = self.ipv6Address;
+    if (self.ipv6Address.length > 0) {
+        parentHost.ipv6Address =
+            [Utils gpAddressPortStringByStrippingNonLinkLocalZone:self.ipv6Address];
+    } else if (self.ipv6Address != nil
+               || [self.gpClearedAddressFields containsObject:@"ipv6Address"]) {
+        parentHost.ipv6Address = nil;
     }
     if (self.mac != nil) {
         parentHost.mac = self.mac;

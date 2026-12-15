@@ -12,9 +12,46 @@
 #include <netinet/in.h>
 #include <netdb.h>
 #include <net/if.h> // Review-23 B1 zone canonicalisation
+#include <limits.h>
 
 @implementation Utils
 NSString *const deviceName = @"roth";
+
+// ASCII-only digit/zone parsing. decimalDigitCharacterSet
+// also matches non-ASCII digits (which integerValue reads
+// as 0 or another value), and integerValue/intValue on a
+// long numeric zone overflows/truncates — "%4294967297"
+// aliased scope 1. A numeric zone is a uint32 interface
+// index: 1...UINT_MAX, parsed with an overflow check.
+static BOOL GPIsASCIIDigits(NSString *string) {
+    if (string.length == 0) return NO;
+    for (NSUInteger i = 0; i < string.length; i++) {
+        unichar c = [string characterAtIndex:i];
+        if (c < '0' || c > '9') return NO;
+    }
+    return YES;
+}
+static BOOL GPParseZoneScopeId(NSString *zone, unsigned int *scopeIdOut) {
+    if (!GPIsASCIIDigits(zone)) return NO;
+    unsigned long long value = 0;
+    for (NSUInteger i = 0; i < zone.length; i++) {
+        value = value * 10 + ([zone characterAtIndex:i] - '0');
+        if (value > UINT_MAX) return NO; // overflow: no aliasing
+    }
+    if (value == 0) return NO; // %0 names no interface
+    if (scopeIdOut != NULL) *scopeIdOut = (unsigned int)value;
+    return YES;
+}
+static BOOL GPIsValidZoneName(NSString *zone) {
+    if (zone.length == 0 || zone.length > 16
+        || [zone rangeOfCharacterFromSet:
+            [[NSCharacterSet characterSetWithCharactersInString:
+                @"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"] invertedSet]].location != NSNotFound) {
+        return NO;
+    }
+    // All-digit zones must be a real scope id, not overflow.
+    return !GPIsASCIIDigits(zone) || GPParseZoneScopeId(zone, NULL);
+}
 
 + (NSData*) randomBytes:(NSInteger)length {
     char* bytes = malloc(length);
@@ -197,11 +234,8 @@ NSString *const deviceName = @"roth";
     NSRange zone = [literal rangeOfString:@"%"];
     if (zone.location != NSNotFound) {
         NSString *zoneName = [literal substringFromIndex:zone.location + 1];
-        if (zoneName.length == 0 || zoneName.length > 16
-            || [zoneName rangeOfCharacterFromSet:
-                [[NSCharacterSet characterSetWithCharactersInString:
-                    @"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"] invertedSet]].location != NSNotFound) {
-            return FALSE;
+        if (!GPIsValidZoneName(zoneName)) {
+            return FALSE; // incl. numeric-zone overflow / %0
         }
         literal = [literal substringToIndex:zone.location];
     }
@@ -218,10 +252,11 @@ NSString *const deviceName = @"roth";
     // the range check's shadow) parsed as a port — a
     // signed port is not an address anyone dials, and it
     // canonicalised differently from the same unsigned
-    // port everywhere identity was compared.
-    if ([portString rangeOfCharacterFromSet:
-            [[NSCharacterSet decimalDigitCharacterSet] invertedSet]].location
-            != NSNotFound) {
+    // port everywhere identity was compared. ASCII digits
+    // only: decimalDigitCharacterSet also matches e.g.
+    // Arabic-Indic/fullwidth digits, which are not a port
+    // any URL/socket parser accepts.
+    if (!GPIsASCIIDigits(portString)) {
         return FALSE;
     }
     NSInteger port = [portString integerValue];
@@ -346,7 +381,11 @@ NSString *const deviceName = @"roth";
     BOOL hasScope = NO;
     NSRange zone = [literal rangeOfString:@"%"];
     if (zone.location != NSNotFound) {
-        hasScope = zone.location + 1 < literal.length;
+        NSString *zoneName = [literal substringFromIndex:zone.location + 1];
+        if (!GPIsValidZoneName(zoneName)) {
+            return -1; // %0 / overflowing / junk zone: no scope
+        }
+        hasScope = YES;
         literal = [literal substringToIndex:zone.location];
     }
     struct in6_addr v6;
@@ -395,12 +434,22 @@ NSString *const deviceName = @"roth";
         if (zone.length == 0 || !IN6_IS_ADDR_LINKLOCAL(&v6)) {
             return canonical;
         }
-        BOOL numericZone = [zone rangeOfCharacterFromSet:
-            [[NSCharacterSet decimalDigitCharacterSet] invertedSet]].location
-            == NSNotFound;
         unsigned int scopeId = 0;
+        BOOL numericZone = GPIsASCIIDigits(zone);
         if (numericZone) {
-            scopeId = (unsigned int)[zone integerValue];
+            // Overflow/%0 must not truncate into another
+            // scope's identity ("%4294967297" == scope 1).
+            // Keep the zero-stripped digits as a distinct
+            // identity instead; address parsing rejects it.
+            if (!GPParseZoneScopeId(zone, &scopeId)) {
+                NSString *stripped = zone;
+                while (stripped.length > 1
+                       && [stripped hasPrefix:@"0"]) {
+                    stripped = [stripped substringFromIndex:1];
+                }
+                return [NSString stringWithFormat:@"%@%%%@",
+                        canonical, stripped];
+            }
         } else {
             scopeId = if_nametoindex([zone UTF8String]);
         }
@@ -411,6 +460,30 @@ NSString *const deviceName = @"roth";
                 canonical, canonicalZone];
     }
     return nil; // hostname/junk: no canonical IP identity
+}
+
++ (NSString*) gpAddressPortStringByStrippingNonLinkLocalZone:(NSString*)addressPort {
+    if (addressPort.length == 0) return addressPort;
+    NSRange addressRange, portRange;
+    if (![self parseAddressPortString:addressPort
+                              address:&addressRange port:&portRange]) {
+        return addressPort; // junk/hostname handling is the caller's
+    }
+    NSString *address = [addressPort substringWithRange:addressRange];
+    NSRange zone = [address rangeOfString:@"%"];
+    if (zone.location == NSNotFound) return addressPort;
+    NSString *literal = [address substringToIndex:zone.location];
+    struct in6_addr v6;
+    if (inet_pton(AF_INET6, [literal UTF8String], &v6) != 1
+        || IN6_IS_ADDR_LINKLOCAL(&v6)) {
+        return addressPort; // only link-local keeps its zone
+    }
+    if (portRange.location == NSNotFound) {
+        return [addressPort hasPrefix:@"["]
+            ? [NSString stringWithFormat:@"[%@]", literal] : literal;
+    }
+    return [NSString stringWithFormat:@"[%@]:%@",
+            literal, [addressPort substringWithRange:portRange]];
 }
 
 + (NSString*) addressPortStringToAddress:(NSString*)addressPort {
@@ -455,6 +528,20 @@ NSString *const deviceName = @"roth";
     // not stored (no "(null):port", no scheme/path junk).
     if ([address hasPrefix:@"["] && [address hasSuffix:@"]"]) {
         address = [address substringWithRange:NSMakeRange(1, address.length - 2)];
+    }
+    // Never store a zone on a non-link-local address: it
+    // names no interface there, yet URL/Wake paths treated
+    // it as a scope and could dial/send on the wrong one.
+    {
+        NSRange zone = [address rangeOfString:@"%"];
+        if (zone.location != NSNotFound) {
+            NSString *literal = [address substringToIndex:zone.location];
+            struct in6_addr v6;
+            if (inet_pton(AF_INET6, [literal UTF8String], &v6) == 1
+                && !IN6_IS_ADDR_LINKLOCAL(&v6)) {
+                address = literal;
+            }
+        }
     }
     NSString *probe = [address containsString:@":"]
         ? [NSString stringWithFormat:@"[%@]:%u", address, port]

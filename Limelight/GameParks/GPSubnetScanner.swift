@@ -89,16 +89,24 @@ import Foundation
         // ports ONCE. Probes read the mutable property per
         // address (a mid-scan write changed the sweep), and
         // uint16Value truncated 70000 to a wrong port.
-        var snapshotPorts: [UInt16] = [Self.gameStreamPort]
+        // Deterministic port order: candidatePorts arrives
+        // from an NSMutableSet (allObjects order is
+        // arbitrary), so which custom ports survived the
+        // cap — and which was probed/validated first —
+        // varied run to run. Standard port first, then
+        // custom ports ascending, cap applied after sorting.
+        var customPorts = Set<UInt16>()
         for candidate in candidatePorts {
             let value = candidate.intValue
             if value >= 1 && value <= 65535 {
                 let port = UInt16(value)
-                if !snapshotPorts.contains(port) && snapshotPorts.count < 16 {
-                    snapshotPorts.append(port)
+                if port != Self.gameStreamPort {
+                    customPorts.insert(port)
                 }
             }
         }
+        let snapshotPorts: [UInt16] = [Self.gameStreamPort]
+            + customPorts.sorted().prefix(15)
         guard let addresses = Self.localSubnetAddresses() else {
             // No Wi-Fi subnet is NOT the same as "no PCs found" —
             // report it distinctly so the caller does not throttle
@@ -218,10 +226,12 @@ import Foundation
         guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return nil }
         defer { freeifaddrs(ifaddr) }
 
-        // Consider every IPv4 entry on en0 and prefer a private,
-        // non-link-local one: the first entry can be a 169.254.x.x
-        // link-local address (DHCP failure), which would sweep the
-        // wrong subnet and silently find nothing.
+        // Private-only: consider only RFC1918 IPv4 entries
+        // on en0. Ranking public/link-local/CGNAT entries as
+        // fallbacks swept whatever subnet the phone happened
+        // to be on — probing strangers on a public-address
+        // Wi-Fi, or a 169.254 DHCP-failure subnet. No private
+        // address means no sweep.
         var best: (addr: UInt32, mask: UInt32)?
         var cursor: UnsafeMutablePointer<ifaddrs>? = first
         while let current = cursor {
@@ -241,10 +251,11 @@ import Foundation
                     $0.pointee.sin_addr.s_addr
                 })
             }
-            // GP v2.5 (A-58): rank candidates — RFC1918 beats any
-            // other non-link-local address, which beats link-local —
-            // instead of "first non-link-local wins".
-            if best == nil || addressRank(addr) > addressRank(best!.addr) {
+            guard isRFC1918(addr) else { continue }
+            // Deterministic pick if en0 somehow carries
+            // several private addresses: lowest address wins,
+            // not getifaddrs enumeration order.
+            if best == nil || addr < best!.addr {
                 best = (addr, mask)
             }
         }
@@ -266,28 +277,20 @@ import Foundation
         var result: [String] = []
         var candidate = network + 1
         while candidate < broadcast {
-            if candidate != chosen.addr {
+            // Belt-and-braces: never probe outside RFC1918,
+            // even if a weird mask straddles the boundary.
+            if candidate != chosen.addr && isRFC1918(candidate) {
                 result.append(ipString(candidate))
             }
             candidate += 1
         }
-        return result
-    }
-
-    private static func isLinkLocal(_ addr: UInt32) -> Bool {
-        return (addr & 0xFFFF0000) == 0xA9FE0000 // 169.254.0.0/16
+        return result.isEmpty ? nil : result
     }
 
     private static func isRFC1918(_ addr: UInt32) -> Bool {
         return (addr & 0xFF000000) == 0x0A000000        // 10.0.0.0/8
             || (addr & 0xFFF00000) == 0xAC100000        // 172.16.0.0/12
             || (addr & 0xFFFF0000) == 0xC0A80000        // 192.168.0.0/16
-    }
-
-    private static func addressRank(_ addr: UInt32) -> Int {
-        if isRFC1918(addr) { return 2 }
-        if isLinkLocal(addr) { return 0 }
-        return 1
     }
 
     private static func ipString(_ value: UInt32) -> String {

@@ -54,6 +54,18 @@ final class GPStats {
         return min(max(value, 0), 100 * 365.25 * 24 * 3600)
     }
 
+    /// App keys now carry the app name (GPCatalog.appKey:
+    /// "v2|host|id|name") so a reused Sunshine app id
+    /// cannot inherit another game's playtime. Stored
+    /// legacy keys (host|id, no name) migrate by
+    /// appending the app name every stats record already
+    /// stores alongside its key — exact, unlike
+    /// favourites, whose legacy keys carry no name.
+    /// Idempotent: a v2 key passes through unchanged.
+    static func migratedAppKey(_ key: String, appName: String) -> String {
+        return key.hasPrefix("v2|") ? key : "v2|" + key + "|" + appName
+    }
+
     static let shared = GPStats()
 
     private let storageKey = "GPSessionsV2"
@@ -202,7 +214,11 @@ final class GPStats {
     private func appendRecord(_ rawRecord: GPSessionRecord,
                               clearingActiveSession: Bool = false) {
         let record = GPSessionRecord(
-            appKey: String(rawRecord.appKey.prefix(256)),
+            // Stored keys are always the name-bearing v2
+            // format, whatever format the caller (or a
+            // reconciled persisted session) handed in.
+            appKey: String(Self.migratedAppKey(rawRecord.appKey,
+                                               appName: rawRecord.appName).prefix(256)),
             appName: String(rawRecord.appName.prefix(256)),
             start: rawRecord.start,
             duration: Self.clampDuration(rawRecord.duration),
@@ -435,10 +451,22 @@ final class GPStats {
                 // dictionary, like the other seeds: no double-count
                 // on repeated init) and persist them.
                 var seededLastPlayed = false
+                var migratedKeys = false
                 for entry in perGame.prefix(500) { // Review-14 B-F15
-                    if let key = entry["key"] as? String,
+                    if let storedKey = entry["key"] as? String,
                        let name = entry["name"] as? String,
                        let gameSeconds = entry["seconds"] as? Double {
+                        // Migrate the per-game key to the
+                        // name-bearing format using the name
+                        // stored with it; records were
+                        // migrated the same way in load(), so
+                        // the last-played seeding below
+                        // matches on the migrated key.
+                        let key = String(Self.migratedAppKey(storedKey,
+                                                             appName: name).prefix(256))
+                        if key != storedKey {
+                            migratedKeys = true
+                        }
                         var lastPlayed: Date?
                         if let lastPlayedTs = entry["lastPlayed"] as? Double {
                             lastPlayed = Date(timeIntervalSince1970: lastPlayedTs)
@@ -453,13 +481,25 @@ final class GPStats {
                            Self.clampTimestamp(ts) == nil {
                             lastPlayed = nil
                         }
-                        lifetimePerGame[String(key.prefix(256))] =
-                            (name: String(name.prefix(256)),
-                             seconds: Self.clampAggregateSeconds(gameSeconds),
-                             lastPlayed: lastPlayed)
+                        // A legacy entry and an already-v2
+                        // entry for the same game migrate to
+                        // the same key: merge, never let the
+                        // later one overwrite the earlier
+                        // one's seconds or last-played date.
+                        var gameEntry = lifetimePerGame[key]
+                            ?? (name: String(name.prefix(256)), seconds: 0, lastPlayed: nil)
+                        gameEntry.name = String(name.prefix(256))
+                        gameEntry.seconds = Self.clampAggregateSeconds(
+                            gameEntry.seconds + Self.clampAggregateSeconds(gameSeconds))
+                        if let lastPlayed = lastPlayed {
+                            gameEntry.lastPlayed = gameEntry.lastPlayed.map {
+                                max($0, lastPlayed)
+                            } ?? lastPlayed
+                        }
+                        lifetimePerGame[key] = gameEntry
                     }
                 }
-                if seededLastPlayed {
+                if seededLastPlayed || migratedKeys {
                     saveAggregates()
                 }
             } else {
@@ -515,8 +555,28 @@ final class GPStats {
     }
 
     private static func load() -> [GPSessionRecord] {
-        guard let raw = UserDefaults.standard.array(forKey: "GPSessionsV2") as? [[String: Any]] else {
+        guard var raw = UserDefaults.standard.array(forKey: "GPSessionsV2") as? [[String: Any]] else {
             return []
+        }
+        // Migrate legacy (nameless) app keys in place,
+        // using each record's stored app name, and persist
+        // the rewrite so the stored records themselves
+        // carry the v2 format from here on. Entries too
+        // malformed to parse are left exactly as found.
+        var migrated = false
+        for index in raw.indices {
+            if let key = raw[index]["key"] as? String, !key.isEmpty,
+               let name = raw[index]["name"] as? String {
+                let migratedKey = migratedAppKey(key, appName: name)
+                if migratedKey != key {
+                    raw[index]["key"] = migratedKey
+                    migrated = true
+                }
+            }
+        }
+        if migrated {
+            UserDefaults.standard.set(raw, forKey: "GPSessionsV2")
+            UserDefaults.standard.synchronize()
         }
         return Array(raw.prefix(500)).compactMap { dict in // Review-14 B-F15
             guard let key = dict["key"] as? String,
@@ -529,7 +589,7 @@ final class GPStats {
             guard let validStart = clampTimestamp(start), !key.isEmpty else { return nil }
             let validDuration = clampDuration(duration)
             guard validDuration > 0 else { return nil }
-            return GPSessionRecord(appKey: String(key.prefix(256)),
+            return GPSessionRecord(appKey: String(migratedAppKey(key, appName: name).prefix(256)),
                                    appName: String(name.prefix(256)),
                                    start: Date(timeIntervalSince1970: validStart),
                                    duration: validDuration,

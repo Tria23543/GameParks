@@ -57,6 +57,7 @@ static const float POLL_RATE = 2.0f; // Poll every 2 seconds
     snapshot.localAddress = _host.localAddress;
     snapshot.ipv6Address = _host.ipv6Address;
     snapshot.gpLocalAddressCandidates = _host.gpLocalAddressCandidates; // Review-20 B1
+    snapshot.gpClearedAddressFields = _host.gpClearedAddressFields;
     snapshot.mac = _host.mac;
     snapshot.serverCodecModeSupport = _host.serverCodecModeSupport;
     snapshot.name = _host.name;
@@ -121,24 +122,24 @@ static const float POLL_RATE = 2.0f; // Poll every 2 seconds
     // is unreachable from the phone and would burn a connection
     // timeout on every poll before falling through. At home the two
     // are the same address and the dedupe below collapses them.
-    if (_host.address != nil) {
-        [array addObject:_host.address];
+    if (_host.address.length > 0) {
+        [array addObject:[Utils gpAddressPortStringByStrippingNonLinkLocalZone:_host.address]];
     }
-    if (_host.localAddress != nil) {
-        [array addObject:_host.localAddress];
+    if (_host.localAddress.length > 0) {
+        [array addObject:[Utils gpAddressPortStringByStrippingNonLinkLocalZone:_host.localAddress]];
     }
     // Review-20 B1: ranked mDNS candidates next (dedupe
     // below collapses the localAddress repeat).
     for (NSString *candidate in _host.gpLocalAddressCandidates) {
         if (candidate.length > 0) {
-            [array addObject:candidate];
+            [array addObject:[Utils gpAddressPortStringByStrippingNonLinkLocalZone:candidate]];
         }
     }
-    if (_host.externalAddress != nil) {
-        [array addObject:_host.externalAddress];
+    if (_host.externalAddress.length > 0) {
+        [array addObject:[Utils gpAddressPortStringByStrippingNonLinkLocalZone:_host.externalAddress]];
     }
-    if (_host.ipv6Address != nil) {
-        [array addObject:_host.ipv6Address];
+    if (_host.ipv6Address.length > 0) {
+        [array addObject:[Utils gpAddressPortStringByStrippingNonLinkLocalZone:_host.ipv6Address]];
     }
     
     // Remove duplicate addresses from the list, preserving

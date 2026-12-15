@@ -28,7 +28,29 @@ enum GPCatalog {
 
     // MARK: - App identity
 
+    /// The identity favourites and playtime are keyed by.
+    /// The app NAME is part of the key, not just host +
+    /// app id (the same rule the box-art key already
+    /// followed): if Sunshine renumbers its app ids or
+    /// reuses an id for a different game, the new game
+    /// must not inherit the old one's favourite flag or
+    /// playtime. The "v2|" prefix marks the name-bearing
+    /// format so stored legacy keys (host|id, no name)
+    /// are recognisable for migration — see the
+    /// favourites section below and GPStats, whose
+    /// records carry the app name alongside the key and
+    /// migrate exactly. A legacy key is migrated by
+    /// appending "|"+name, which is exactly this format
+    /// in every case (id present: v2|host|id|name; id
+    /// absent: the legacy key already ended in the name,
+    /// so v2|host|name|name).
     static func appKey(host: TemporaryHost, app: TemporaryApp) -> String {
+        return "v2|" + legacyAppKey(host: host, app: app) + "|" + (app.name ?? "")
+    }
+
+    /// The pre-name key format, kept only so stored
+    /// favourites can be recognised and migrated.
+    private static func legacyAppKey(host: TemporaryHost, app: TemporaryApp) -> String {
         // Review-4 B-L1: a nil/empty host UUID must not make
         // every such host share one key (favourites/playtime
         // bleeding across PCs) — fall back to the host's
@@ -277,7 +299,22 @@ enum GPCatalog {
         cache.totalCostLimit = 48 * 1024 * 1024
         return cache
     }()
-    private static let boxArtDecodeQueue = DispatchQueue(label: "com.gameparks.boxart", qos: .userInitiated, attributes: .concurrent)
+    /// Bounded decode concurrency: a whole library's
+    /// tiles rebuilding at once used to queue one decode
+    /// per app on an unbounded concurrent queue, each
+    /// holding a probe context plus a rendered copy of
+    /// up to ~10 MP — transient memory scaled with the
+    /// library size. Four at a time (the same bound the
+    /// host-art retrievers run under) caps it; the rest
+    /// wait in the queue, still de-duplicated by
+    /// boxArtRequested.
+    private static let boxArtDecodeQueue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.name = "com.gameparks.boxart"
+        queue.qualityOfService = .userInitiated
+        queue.maxConcurrentOperationCount = 4
+        return queue
+    }()
     /// Keys whose decode is currently in flight (main-thread
     /// confined: coverImage is only ever called from screen
     /// rebuilds). A key is inserted when its decode starts and
@@ -290,6 +327,23 @@ enum GPCatalog {
     /// file's date no longer matches, the entry is stale — the
     /// host-side cover was replaced — and is dropped for a re-decode.
     private static var boxArtFileDates: [NSString: Date] = [:]
+
+    /// Prunes the date bookkeeping to entries whose image
+    /// is still cached. Dates otherwise outlived every
+    /// NSCache eviction, removed host and renamed app,
+    /// growing for the life of the process. Called from
+    /// decode completions — the only place entries are
+    /// added — and only once the dictionary is past a
+    /// generous cap, so the common path pays nothing;
+    /// entries for live cache images are kept (they are
+    /// the bookkeeping, not a leak) and become prunable
+    /// when the cache evicts them.
+    private static func pruneBoxArtFileDates() {
+        guard boxArtFileDates.count > 128 else { return }
+        boxArtFileDates = boxArtFileDates.filter {
+            boxArtCache.object(forKey: $0.key) != nil
+        }
+    }
 
     /// The decoded host box art for an app, or nil if it isn't
     /// decoded yet. The PNG itself is fetched from the host by
@@ -353,7 +407,7 @@ enum GPCatalog {
               !boxArtRequested.contains(key) else { return nil }
         boxArtRequested.insert(key)
         let decodedDate = fileDate
-        boxArtDecodeQueue.async {
+        boxArtDecodeQueue.addOperation {
             var decoded: UIImage?
             var cost = 0
             var decodeFailed = false
@@ -481,7 +535,15 @@ enum GPCatalog {
                 // outcome: the key leaves the set so a failure (or a
                 // later cache eviction) can be retried on a rebuild.
                 boxArtRequested.remove(key)
-                guard let decoded = decoded else { return }
+                guard let decoded = decoded else {
+                    // No image is cached for this key, so no
+                    // date may stay bound to it — a leftover
+                    // date from an earlier generation would
+                    // be compared against whatever file
+                    // lands next.
+                    boxArtFileDates.removeValue(forKey: key)
+                    return
+                }
                 boxArtCache.setObject(decoded, forKey: key, cost: cost)
                 // GP v2.7 (C-11): record ONLY the date captured
                 // before the decode. The v2.6 re-stat fallback bound
@@ -491,9 +553,15 @@ enum GPCatalog {
                 // With no recorded date, the B-11 trust branch
                 // serves this entry for the generation and a later
                 // readable mtime comparison still re-checks it.
+                // A dateless success also drops any date an
+                // earlier generation left for this key, for
+                // the same C-11 reason.
                 if let decodedDate = decodedDate {
                     boxArtFileDates[key] = decodedDate
+                } else {
+                    boxArtFileDates.removeValue(forKey: key)
                 }
+                pruneBoxArtFileDates()
                 NotificationCenter.default.post(name: .GPAppListChanged, object: host)
             }
         }
@@ -518,16 +586,38 @@ enum GPCatalog {
     private static let favouritesKey = "GPFavouriteAppKeys"
 
     static func isFavourite(host: TemporaryHost, app: TemporaryApp) -> Bool {
-        return favouriteKeys().contains(appKey(host: host, app: app))
+        var keys = favouriteKeys()
+        let key = appKey(host: host, app: app)
+        if keys.contains(key) {
+            return true
+        }
+        // Migration: a stored legacy key (host|id, no app
+        // name) for this app is rewritten to the
+        // name-bearing key on first sight, so an existing
+        // favourite survives the format change and a
+        // later id reuse cannot inherit it. The legacy
+        // key carries no name, so the app currently
+        // holding that id is the one that claims it —
+        // no worse than the bleed the old format already
+        // had, and bounded to this one rewrite.
+        let legacyKey = legacyAppKey(host: host, app: app)
+        guard keys.contains(legacyKey) else { return false }
+        keys.remove(legacyKey)
+        keys.insert(key)
+        UserDefaults.standard.set(Array(keys), forKey: favouritesKey)
+        return true
     }
 
     static func setFavourite(_ favourite: Bool, host: TemporaryHost, app: TemporaryApp) {
         var keys = favouriteKeys()
         let key = appKey(host: host, app: app)
+        // Both formats go: unfavouriting must also retire
+        // a not-yet-migrated legacy key, or isFavourite
+        // would migrate it straight back.
+        keys.remove(key)
+        keys.remove(legacyAppKey(host: host, app: app))
         if favourite {
             keys.insert(key)
-        } else {
-            keys.remove(key)
         }
         UserDefaults.standard.set(Array(keys), forKey: favouritesKey)
     }

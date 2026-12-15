@@ -467,6 +467,17 @@ static void gpSendModifierKeys(char modifier, int action) {
     return (float)MIN(MAX(pressure, 0.0), 1.0);
 }
 
+// Review-24: a pen position moves the host cursor just as
+// surely as a relative move does (Review-23 L1), but the
+// indirect-pointer dedupe still compared against the spot
+// it last sent — returning the pointer to that exact spot
+// after pen work was suppressed and the click landed
+// wherever the pen left the cursor. Every pen event sent
+// with a position invalidates the dedupe.
+- (void)gpInvalidateIndirectDedupeForPenPosition {
+    _gpLastMouseValid = NO;
+}
+
 // Review-11 A-L5: force sends even if the host pen flag has
 // since cleared — used for phases after Began of a touch
 // already classified as stylus, so its UP/CANCEL always lands.
@@ -536,6 +547,7 @@ static void gpSendModifierKeys(char modifier, int action) {
                        0.0f, 0.0f,
                        [self getRotationFromAzimuthAngle:[event azimuthAngleInView:self]],
                        [self getTiltFromAltitudeAngle:event.altitudeAngle]);
+        [self gpInvalidateIndirectDedupeForPenPosition]; // Review-24
     } else if (type == LI_TOUCH_EVENT_DOWN) {
         [_gpStylusDownPending removeObject:event];
         _gpPendingHoverValid = NO; // Review-22 A2
@@ -553,6 +565,9 @@ static void gpSendModifierKeys(char modifier, int action) {
                           0.0f, 0.0f,
                           [self getRotationFromAzimuthAngle:[event azimuthAngleInView:self]],
                           [self getTiltFromAltitudeAngle:event.altitudeAngle]);
+    if (gpPenResult != LI_ERR_UNSUPPORTED) {
+        [self gpInvalidateIndirectDedupeForPenPosition]; // Review-24
+    }
     // Review-11 A-L5: a forced (post-Began) phase stays stylus
     // whatever the host now says — reclassifying it here is
     // exactly the wedge this prevents.
@@ -594,6 +609,9 @@ static void gpSendModifierKeys(char modifier, int action) {
                        0.0f, 0.0f,
                        [self getRotationFromAzimuthAngle:[event azimuthAngleInView:self]],
                        [self getTiltFromAltitudeAngle:event.altitudeAngle]);
+        // Review-24: after the pre-replay cursor sync, so
+        // the dedupe it seeded is already stale.
+        [self gpInvalidateIndirectDedupeForPenPosition];
     }
 }
 
@@ -662,6 +680,7 @@ static void gpSendModifierKeys(char modifier, int action) {
         }
         LiSendPenEvent(type, LI_TOOL_TYPE_PEN, 0, location.x / videoSize.width, location.y / videoSize.height,
                        distance, 0.0f, 0.0f, rotationAngle, tiltAngle);
+        [self gpInvalidateIndirectDedupeForPenPosition]; // Review-24
     } else if (type == LI_TOUCH_EVENT_HOVER
                && _gpStylusDownPending.count == 0
                && _gpStylusTouches.count == 0) {
@@ -736,6 +755,7 @@ static void gpSendModifierKeys(char modifier, int action) {
                            location.y / videoSize.height,
                            _gpPendingHoverDistance, 0.0f, 0.0f,
                            _gpPendingHoverRotation, _gpPendingHoverTilt);
+            [self gpInvalidateIndirectDedupeForPenPosition]; // Review-24
         }
     }
 }
@@ -979,6 +999,14 @@ static void gpSendModifierKeys(char modifier, int action) {
 }
 
 - (void)toolbarButtonClicked:(UIButton *)sender {
+    // Review-24: a superseded view's toolbar must not press
+    // (or release) toggles into the new stream's session —
+    // its held toggles were already dropped at the new
+    // claim, and a late tap here re-created them as phantom
+    // keys under a source no visible button owns.
+    if (![GPInputGate gpIsOwner:_gpControllerSupport]) {
+        return;
+    }
     BOOL isToggleable = [objc_getAssociatedObject(sender, "isToggleable") boolValue];
     BOOL isOn = [objc_getAssociatedObject(sender, "isOn") boolValue];
     if (isToggleable){
@@ -1481,8 +1509,17 @@ static void gpSendModifierKeys(char modifier, int action) {
     // the toolbar Done path (focus loss, dismissal) — the flag
     // must not stay set or the next keyboard open is swallowed.
     isInputingText = false;
-    [GPInputGate gpReleaseKeySource:
-        [NSString stringWithFormat:@"toolbar:%p", self]]; // Review-14 A-F7
+    // Review-24: owner only (a superseded view ending
+    // editing dropped modifiers the new stream was using),
+    // and deferred until every mouse button is up —
+    // closing the keyboard mid-Ctrl+click used to drop
+    // Ctrl before the mouse-up it was modifying. The gate
+    // flushes the parked release on the last mouse-up; a
+    // toggle re-engaged first cancels it.
+    if ([GPInputGate gpIsOwner:_gpControllerSupport]) {
+        [GPInputGate gpReleaseKeySourceWhenMouseIdle:
+            [NSString stringWithFormat:@"toolbar:%p", self]];
+    }
     [keysDown removeAllObjects];
 }
 
@@ -1739,6 +1776,15 @@ static void gpSendModifierKeys(char modifier, int action) {
 }
 
 - (void)connectedStateDidChangeWithIdentifier:(NSUUID * _Nonnull)identifier isConnected:(BOOL)isConnected {
+    // Review-24: superseded view — its X1Mouse is still
+    // scanning until teardown, but the device-stable x1:
+    // gate sources belong to the new stream now. Seeding
+    // from them or releasing them here stole the new
+    // stream's held buttons. (Teardown nils the delegate;
+    // this covers the gap before it runs.)
+    if (![GPInputGate gpIsOwner:_gpControllerSupport]) {
+        return;
+    }
     NSLog(@"Citrix X1 mouse state change: %@ -> %s",
           identifier, isConnected ? "connected" : "disconnected");
     if (isConnected) {
@@ -1775,11 +1821,17 @@ static void gpSendModifierKeys(char modifier, int action) {
 }
 
 - (void)gpReleaseX1ButtonsForIdentifier:(NSUUID*)identifier {
+    if (![GPInputGate gpIsOwner:_gpControllerSupport]) {
+        return; // Review-24: see connectedStateDidChange
+    }
     [GPInputGate gpReleaseMouseSource:
         [NSString stringWithFormat:@"x1:%@", identifier.UUIDString]];
 }
 
 - (void)gpReleaseX1Buttons {
+    if (![GPInputGate gpIsOwner:_gpControllerSupport]) {
+        return; // Review-24: see connectedStateDidChange
+    }
     [GPInputGate gpReleaseMouseSourcesWithPrefix:@"x1:"];
 }
 
@@ -1798,6 +1850,10 @@ static void gpSendModifierKeys(char modifier, int action) {
     // detaches its own X1 delegate (stop then releases to nil).
     BOOL gpIsCurrentOwner = [GPInputGate gpIsOwner:_gpControllerSupport];
     if (gpIsCurrentOwner) {
+        // Review-24: cleanup unwinds a parked toolbar
+        // release in press order; the mouse releases here
+        // must not flush it early.
+        [GPInputGate gpClearPendingKeyReleasesForOwner:_gpControllerSupport];
         [GPInputGate gpReleaseMouseSource:@"indirect"];
         lastMouseButtonMask = 0;
         [self gpReleaseX1Buttons];
@@ -1825,19 +1881,27 @@ static void gpSendModifierKeys(char modifier, int action) {
 
 - (void)dealloc {
     [interactionTimer invalidate]; // Review-13 A6
-    // Review-23 L2 fallback: if cleanup never ran, do not
-    // leave this view's toolbar keys held in the gate to
-    // replay into the next stream. After a normal
-    // teardown+cleanup the source is already empty.
-    [GPInputGate gpReleaseKeySource:
-        [NSString stringWithFormat:@"toolbar:%p", self]];
-    [keysDown removeAllObjects];
+    // Review-24: mouse before keys, as everywhere else —
+    // this fallback released the toolbar modifiers first
+    // and the X1 buttons they were modifying second.
     if ([GPInputGate gpIsOwner:_gpControllerSupport]) {
         [self gpReleaseX1Buttons]; // Review-14 A-F2
     }
+    // Review-23 L2 fallback: if cleanup never ran, do not
+    // leave this view's toolbar keys held in the gate to
+    // replay into the next stream. After a normal
+    // teardown+cleanup (or a superseding claim, Review-24)
+    // the source is already empty.
+    [GPInputGate gpReleaseKeySource:
+        [NSString stringWithFormat:@"toolbar:%p", self]];
+    [keysDown removeAllObjects];
 }
 
 - (void)mouseDidMoveWithIdentifier:(NSUUID * _Nonnull)identifier deltaX:(int16_t)deltaX deltaY:(int16_t)deltaY {
+    // Review-24: superseded view's X1 must not move the
+    // new stream's cursor (established alone is the new
+    // session's gate, not this view's).
+    if (![GPInputGate gpIsOwner:_gpControllerSupport]) return;
     if (![GPInputGate gpIsEstablished]) return; // Review-14 A-F1
     accumulatedMouseDeltaX += deltaX / X1_MOUSE_SPEED_DIVISOR;
     accumulatedMouseDeltaY += deltaY / X1_MOUSE_SPEED_DIVISOR;
@@ -1870,6 +1934,7 @@ static void gpSendModifierKeys(char modifier, int action) {
 }
 
 - (void)mouseDownWithIdentifier:(NSUUID * _Nonnull)identifier button:(enum X1MouseButton)button {
+    if (![GPInputGate gpIsOwner:_gpControllerSupport]) return; // Review-24
     int hostButton = [self buttonFromX1ButtonCode:button];
     if (hostButton < 0) {
         return; // Review-13 A5: never send button -1
@@ -1879,6 +1944,7 @@ static void gpSendModifierKeys(char modifier, int action) {
 }
 
 - (void)mouseUpWithIdentifier:(NSUUID * _Nonnull)identifier button:(enum X1MouseButton)button {
+    if (![GPInputGate gpIsOwner:_gpControllerSupport]) return; // Review-24
     int hostButton = [self buttonFromX1ButtonCode:button];
     if (hostButton < 0) {
         return; // Review-13 A5
@@ -1888,6 +1954,7 @@ static void gpSendModifierKeys(char modifier, int action) {
 }
 
 - (void)wheelDidScrollWithIdentifier:(NSUUID * _Nonnull)identifier deltaZ:(int8_t)deltaZ {
+    if (![GPInputGate gpIsOwner:_gpControllerSupport]) return; // Review-24
     if ([GPInputGate gpIsEstablished]) LiSendScrollEvent(deltaZ); // Review-14 A-F1
 }
 

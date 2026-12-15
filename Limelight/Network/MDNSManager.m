@@ -138,8 +138,11 @@ static NSString* NV_SERVICE_TYPE = @"_nvstream._tcp";
             return nil;
         }
         inet_ntop(addr->sa_family, &sin6->sin6_addr, addrStr, sizeof(addrStr));
-        if (sin6->sin6_scope_id != 0) {
-            // Link-local addresses with scope IDs are special
+        if (sin6->sin6_scope_id != 0
+            && IN6_IS_ADDR_LINKLOCAL(&sin6->sin6_addr)) {
+            // Only link-local keeps its zone; a scope id on a
+            // global/ULA record names no interface for that
+            // address and must not be stored/dialed as one.
             return [NSString stringWithFormat: @"[%s%%%u]:%u", addrStr, sin6->sin6_scope_id, port];
         }
         else {
@@ -296,6 +299,14 @@ static NSString* NV_SERVICE_TYPE = @"_nvstream._tcp";
     }
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         NSArray<NSData*>* addresses = [service addresses];
+        // Raw cap BEFORE dedupe: dedupe-first (below) must
+        // not iterate an unbounded record list from a
+        // hostile/broken responder. 256 raw records still
+        // leaves ample room for dedupe to surface distinct
+        // candidates before the 32-record cap.
+        if (addresses.count > 256) {
+            addresses = [addresses subarrayWithRange:NSMakeRange(0, 256)];
+        }
         // Review-23 B1: dedupe BEFORE the cap, by canonical
         // identity (zone-canonical, port ignored). The cap
         // used to run first and candidate dedupe was exact

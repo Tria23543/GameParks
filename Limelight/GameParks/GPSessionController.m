@@ -613,7 +613,10 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
             [candidatePorts addObject:@(known.httpsPort + 5)];
         }
     }
-    _scanner.candidatePorts = [candidatePorts allObjects];
+    // Deterministic order (set enumeration is arbitrary);
+    // the scanner also sorts, this keeps the hand-off stable.
+    _scanner.candidatePorts = [[candidatePorts allObjects]
+        sortedArrayUsingSelector:@selector(compare:)];
     __weak typeof(self) weakSelf = self;
     [_scanner scanWithDiscoveryManager:_discMan onHost:^(TemporaryHost *host) {
         [weakSelf adoptScannedHost:host];
@@ -979,6 +982,27 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
     [self armPairingWatchdogForGeneration:generation];
 }
 
+/// Pairing stops discovery outright (startPairingWithHost:), so
+/// every pairing exit owes discovery a restart — but only where
+/// discovery is supposed to be running at all. An exit that lands
+/// while the app is backgrounded/inactive (appWillResignActive
+/// stopped discovery; appDidBecomeActive restarts it on return,
+/// pairing no longer being in progress) or while a stream is
+/// active (noteStreamStarted stopped it; noteStreamEnded restarts
+/// it) must not resurrect polling in the background or under the
+/// stream. All pairing exits — watchdog, cancel, success,
+/// failure, already-paired, and removeHost cancelling the
+/// attempt — restart through here.
+- (void)restartDiscoveryAfterPairingExit {
+    if (_streamActive) {
+        return;
+    }
+    if ([UIApplication sharedApplication].applicationState != UIApplicationStateActive) {
+        return;
+    }
+    [_discMan startDiscovery];
+}
+
 /// GP v2.7 (C-15): arms the A-54 pairing watchdog for one attempt.
 /// With no PIN delivered yet it fires 120 s out, exactly as
 /// before — a PairManager that never delivers a PIN and never
@@ -1029,7 +1053,7 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
         self->_pairingInProgress = NO;
         self->_pairingHost = nil;
         self->_pairingPINWindowEnd = nil;
-        [self->_discMan startDiscovery];
+        [self restartDiscoveryAfterPairingExit];
         if (self.onPairingResult) {
             self.onPairingResult(NO, @"Pairing timed out. Try again.");
         }
@@ -1054,7 +1078,7 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
     _pairingInProgress = NO;
     _pairingHost = nil;
     _pairingPINWindowEnd = nil; // GP v2.7 (C-15)
-    [_discMan startDiscovery];
+    [self restartDiscoveryAfterPairingExit];
 }
 
 - (void)startPairing:(NSString *)PIN {
@@ -1106,7 +1130,7 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
             self->_pairingInProgress = NO;
             self->_pairingHost = nil;
             self->_pairingPINWindowEnd = nil;
-            [self->_discMan startDiscovery];
+            [self restartDiscoveryAfterPairingExit];
             if (self.onPairingResult) {
                 self.onPairingResult(NO, @"Pairing didn't finish — the PC sent no certificate. Try pairing again.");
             }
@@ -1124,7 +1148,7 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
         self->_pairingInProgress = NO;
         self->_pairingHost = nil;
         self->_pairingPINWindowEnd = nil; // GP v2.7 (C-15)
-        [self->_discMan startDiscovery];
+        [self restartDiscoveryAfterPairingExit];
         if (self.onPairingResult) {
             self.onPairingResult(YES, nil);
         }
@@ -1153,7 +1177,7 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
         self->_pairingHost = nil;
         self->_pairingPINWindowEnd = nil; // GP v2.7 (C-15)
         self->_pairingCancelled = NO;
-        [self->_discMan startDiscovery];
+        [self restartDiscoveryAfterPairingExit];
         // A failure arriving after the user cancelled is expected
         // (discovery resuming disrupts the attempt) — swallow it.
         if (!cancelled && self.onPairingResult) {
@@ -1186,7 +1210,7 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
             // pairs again instead of streaming unverified.
             host.pairState = PairStateUnpaired;
             self->_pairingCancelled = NO;
-            [self->_discMan startDiscovery];
+            [self restartDiscoveryAfterPairingExit];
             if (self.onPairingResult) {
                 self.onPairingResult(NO, @"This phone has no saved certificate for your PC, so it needs to pair again. Tap Pair and enter the new PIN.");
             }
@@ -1199,7 +1223,7 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
         // directly, not only via the app-list post below.
         self->_pairingCancelled = NO;
         // Discovery was stopped before the pairing attempt began.
-        [self->_discMan startDiscovery];
+        [self restartDiscoveryAfterPairingExit];
         if (self.onPairingResult) {
             self.onPairingResult(YES, nil);
         }
@@ -1498,6 +1522,12 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
         [_currentPairManager cancel];
         _currentPairManager = nil;
         _pairingInProgress = NO;
+        // Removing the pairing host is a pairing exit like
+        // any other: pairing stopped discovery outright, so
+        // restart it (guarded — not in the background, not
+        // under a stream) or discovery stayed stopped until
+        // the next foreground/stream transition.
+        [self restartDiscoveryAfterPairingExit];
     }
     // Invalidate any in-flight activation/fetch for this host (A-55).
     [self bumpGenerationForHostKey:[self hostKeyForHost:host]];

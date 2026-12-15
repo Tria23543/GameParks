@@ -256,7 +256,8 @@
     TemporaryHost* host = nil;
     if ([serverInfoResponse isStatusOk]) {
         host = [[TemporaryHost alloc] init];
-        host.activeAddress = host.address = hostAddress;
+        host.activeAddress = host.address =
+            [Utils gpAddressPortStringByStrippingNonLinkLocalZone:hostAddress];
         host.state = StateOnline;
         [serverInfoResponse populateHost:host];
         if (host.uuid.length == 0) {
@@ -580,19 +581,24 @@
         // with empty fields used to blank the known addresses,
         // the active address and the online state.
         if (host.address.length > 0) {
-            existingHost.address = host.address;
+            existingHost.address =
+                [Utils gpAddressPortStringByStrippingNonLinkLocalZone:host.address];
         }
         if (host.localAddress.length > 0) {
-            existingHost.localAddress = host.localAddress;
+            existingHost.localAddress =
+                [Utils gpAddressPortStringByStrippingNonLinkLocalZone:host.localAddress];
         }
         if (host.ipv6Address.length > 0) {
-            existingHost.ipv6Address = host.ipv6Address;
+            existingHost.ipv6Address =
+                [Utils gpAddressPortStringByStrippingNonLinkLocalZone:host.ipv6Address];
         }
         if (host.externalAddress.length > 0) {
-            existingHost.externalAddress = host.externalAddress;
+            existingHost.externalAddress =
+                [Utils gpAddressPortStringByStrippingNonLinkLocalZone:host.externalAddress];
         }
         if (host.activeAddress.length > 0) {
-            existingHost.activeAddress = host.activeAddress;
+            existingHost.activeAddress =
+                [Utils gpAddressPortStringByStrippingNonLinkLocalZone:host.activeAddress];
         }
         if (host.gpLocalAddressCandidates.count > 0) {
             existingHost.gpLocalAddressCandidates = host.gpLocalAddressCandidates; // Review-20 B1
@@ -623,6 +629,12 @@
             if (provenLocal && !listed) {
                 existingHost.gpLocalAddressCandidates = nil;
             }
+        }
+        if (host.gpClearedAddressFields.count > 0) {
+            NSMutableSet<NSString*> *cleared = [NSMutableSet
+                setWithSet:existingHost.gpClearedAddressFields ?: [NSSet set]];
+            [cleared unionSet:host.gpClearedAddressFields];
+            existingHost.gpClearedAddressFields = [cleared copy];
         }
         if (host.state != StateUnknown) {
             existingHost.state = host.state;

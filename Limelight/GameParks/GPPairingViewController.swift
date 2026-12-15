@@ -198,20 +198,32 @@ final class GPPairingViewController: UIViewController {
     /// — only the PIN did. An activation that ended
     /// without a PIN, an error or a paired host (unknown
     /// state, coalesced retry exhausted, host removed)
-    /// spun forever. 90 s outlasts the slowest legitimate
-    /// path (coalesced activation + server-info round
-    /// trips); showResult's failure path retires any
-    /// still-pending coalesced retry.
+    /// spun forever. The bound must outlast the slowest
+    /// legitimate path: a coalesced pairing activation
+    /// retries for up to 120 s (240 x 0.5 s in the
+    /// session) before it can even run, and that final
+    /// activation then waits up to 15 s for the host
+    /// state plus the HTTPS/HTTP server-info round trips
+    /// (~10 s) before pairing claims and the PIN lands.
+    /// 180 s covers that whole chain with margin for
+    /// main-queue scheduling slip in the retry chain.
+    /// On timeout the live attempt (if pairing has
+    /// claimed by then but no PIN arrived) is cancelled
+    /// too — showResult's ordinary failure path only
+    /// retires a still-pending coalesced retry, which
+    /// would leave a claimed attempt running behind the
+    /// failure card.
     private func armSpinnerTimeout() {
         spinnerTimeoutWorkItem?.cancel()
         let workItem = DispatchWorkItem { [weak self] in
             guard let self = self, !self.finished,
                   self.pinLabel.isHidden else { return }
             self.showResult(success: false,
-                            message: "Couldn't reach this PC to start pairing. Check it is on and Sunshine is running, then try again.")
+                            message: "Couldn't reach this PC to start pairing. Check it is on and Sunshine is running, then try again.",
+                            cancelLiveAttempt: true)
         }
         spinnerTimeoutWorkItem = workItem
-        DispatchQueue.main.asyncAfter(deadline: .now() + 90, execute: workItem)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 180, execute: workItem)
     }
 
     @objc private func hostsChanged() {
@@ -240,18 +252,58 @@ final class GPPairingViewController: UIViewController {
     @objc private func hostInfoError(_ note: Notification) {
         guard !finished,
               let errorHost = note.object as? TemporaryHost,
-              errorHost === host || (!(host.uuid?.isEmpty ?? true) && errorHost.uuid == host.uuid),
-              let message = note.userInfo?[GPHostInfoErrorMessageKey] as? String else {
+              let message = note.userInfo?[GPHostInfoErrorMessageKey] as? String,
+              matchesSnapshot(errorHost) else {
             return
         }
+        // Adopt the instance the error actually names, so
+        // the result card (and any later re-resolution)
+        // speaks about the session's current host object,
+        // not the stale one this sheet was handed.
+        host = errorHost
         showResult(success: false, message: message)
+    }
+
+    /// Whether an error's host is this sheet's PC, judged
+    /// against the identity snapshot captured at init —
+    /// not the live `host` object, whose UUID a
+    /// server-side rewrite (or a list replacement that
+    /// swapped the instance before this sheet
+    /// re-resolved) may already have moved on from, so
+    /// the old live-UUID comparison silently dropped
+    /// genuine errors and the spinner ran to its
+    /// timeout. Identity and a snapshot-UUID match are
+    /// conclusive; otherwise the shared D-17 rule
+    /// resolves the snapshot over the session's hosts
+    /// plus the error's host, and only an unambiguous
+    /// resolution to that very host counts (duplicate
+    /// names still tie-break on MAC/address, never on
+    /// first-in-list).
+    private func matchesSnapshot(_ candidate: TemporaryHost) -> Bool {
+        if candidate === host {
+            return true
+        }
+        if !hostUUID.isEmpty, candidate.uuid == hostUUID {
+            return true
+        }
+        var pool = GPSessionController.shared().hosts
+        if !pool.contains(where: { $0 === candidate }) {
+            pool.append(candidate)
+        }
+        return gpResolveHost(in: pool, uuid: hostUUID,
+                             name: hostName, mac: hostMAC,
+                             addresses: hostAddresses) === candidate
     }
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         // Kick the flow off only once we're on screen, so the PIN
         // (delivered synchronously by the engine) has somewhere to go.
-        guard !didStartPairing else { return }
+        // A terminal card can already be up by first appearance
+        // (hostsChanged found the PC paired, or a host-info error
+        // landed, while the sheet was being presented): a finished
+        // sheet must not start pairing behind its own result.
+        guard !didStartPairing, !finished else { return }
         didStartPairing = true
         // D-12: a blocked sheet (C-17) never acquired the callback
         // slots, so it must not start a pairing attempt either —
@@ -293,6 +345,10 @@ final class GPPairingViewController: UIViewController {
     }
 
     @objc private func tryAgainTapped() {
+        // A finished sheet never restarts pairing (the
+        // button is hidden then, but the invariant is
+        // the same one viewDidAppear checks).
+        guard !finished else { return }
         // D-12: a blocked sheet must not cancel or re-pair the
         // owner's session-global attempt — it only dismisses.
         guard ownsPairingCallbacks else {
@@ -328,7 +384,8 @@ final class GPPairingViewController: UIViewController {
         session.pairSelectedHost()
     }
 
-    private func showResult(success: Bool, message: String?) {
+    private func showResult(success: Bool, message: String?,
+                            cancelLiveAttempt: Bool = false) {
         guard !finished else { return }
         finished = true
         // Review-8: a failure shown while a coalesced pairing
@@ -336,10 +393,15 @@ final class GPPairingViewController: UIViewController {
         // before pairing ever claimed) must retire that retry, or
         // it starts pairing behind this failure card. Cancelling
         // sets the flag the retry guard checks; Try again's fresh
-        // request clears it. Only when no attempt is actually in
-        // progress — a live attempt's own result already landed.
+        // request clears it. Ordinarily only when no attempt is
+        // actually in progress — a live attempt's own result
+        // already landed. The spinner timeout is the exception
+        // (cancelLiveAttempt): it fires precisely when a claimed
+        // attempt has produced no PIN, so that attempt is
+        // cancelled as well instead of running on behind the
+        // failure card until the session watchdog.
         if !success, ownsPairingCallbacks,
-           !GPSessionController.shared().pairingInProgress {
+           cancelLiveAttempt || !GPSessionController.shared().pairingInProgress {
             GPSessionController.shared().cancelPairing()
         }
         pinTimeoutWorkItem?.cancel()

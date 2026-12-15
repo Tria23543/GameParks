@@ -14,6 +14,7 @@
 #import <arpa/inet.h>
 #import <netdb.h>
 #import <net/if.h> // Review-14 B-F14 zone scope
+#include <limits.h>
 
 @implementation WakeOnLanManager
 
@@ -39,9 +40,32 @@ static const int dynamicPorts[numDynamicPorts] = {
 }
 
 + (BOOL) isValidMacAddress:(NSString*)mac {
-    NSString *hex = [[mac stringByReplacingOccurrencesOfString:@":" withString:@""]
-                     stringByReplacingOccurrencesOfString:@"-" withString:@""];
-    hex = [hex stringByReplacingOccurrencesOfString:@"." withString:@""];
+    // Canonical forms only: bare 12 hex, six 2-hex groups
+    // with one consistent ':'/'-' separator, or Cisco
+    // dotted 4.4.4. Stripping every separator anywhere let
+    // junk like "a:b:c:d:e:f:0:1:2:3:4:5", mixed separators
+    // and separator-padded strings validate as a MAC —
+    // including as legacy-adoption identity evidence.
+    NSString *value = [mac stringByTrimmingCharactersInSet:
+        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSString *hex = nil;
+    if (value.length == 12) {
+        hex = value;
+    } else if (value.length == 17) {
+        unichar sep = [value characterAtIndex:2];
+        if (sep != ':' && sep != '-') return NO;
+        for (NSUInteger i = 2; i < 17; i += 3) {
+            if ([value characterAtIndex:i] != sep) return NO;
+        }
+        hex = [value stringByReplacingOccurrencesOfString:
+            [NSString stringWithCharacters:&sep length:1] withString:@""];
+    } else if (value.length == 14) {
+        if ([value characterAtIndex:4] != '.'
+            || [value characterAtIndex:9] != '.') return NO;
+        hex = [value stringByReplacingOccurrencesOfString:@"." withString:@""];
+    } else {
+        return NO;
+    }
     if (hex.length != 12) {
         return NO;
     }
@@ -117,9 +141,30 @@ static const int dynamicPorts[numDynamicPorts] = {
         if (zone.location != NSNotFound) {
             NSString *zoneName = [literal substringFromIndex:zone.location + 1];
             literal = [literal substringToIndex:zone.location];
-            scopeId = (unsigned int)[zoneName intValue];
-            if (scopeId == 0 && zoneName.length > 0) {
+            // Strict scope parse: intValue truncated an
+            // overflowing numeric zone into another
+            // interface's index and accepted "12junk".
+            BOOL allDigits = zoneName.length > 0;
+            unsigned long long parsed = 0;
+            for (NSUInteger i = 0; i < zoneName.length; i++) {
+                unichar c = [zoneName characterAtIndex:i];
+                if (c < '0' || c > '9') { allDigits = NO; break; }
+                parsed = parsed * 10 + (c - '0');
+                if (parsed > UINT_MAX) { allDigits = NO; parsed = 0; break; }
+            }
+            if (allDigits) {
+                scopeId = (unsigned int)parsed; // %0 stays 0: unusable below
+            } else if (zoneName.length > 0) {
                 scopeId = if_nametoindex([zoneName UTF8String]);
+            }
+        }
+        // A zone on a non-link-local address is not a scope:
+        // ignore it for dedupe and for the send below.
+        {
+            struct in6_addr probe;
+            if (inet_pton(AF_INET6, [literal UTF8String], &probe) == 1
+                && !IN6_IS_ADDR_LINKLOCAL(&probe)) {
+                scopeId = 0;
             }
         }
         // Review-22 B2/B4: canonical dedupe — the same IP
@@ -226,7 +271,9 @@ static const int dynamicPorts[numDynamicPorts] = {
 + (NSData*) macStringToBytes:(NSString*)mac {
     // Review-11 B-L5: strip every separator the validator
     // accepts, so the payload bytes match the validated MAC.
-    NSString* macString = [[mac stringByReplacingOccurrencesOfString:@":" withString:@""]
+    NSString* macString = [[[mac stringByTrimmingCharactersInSet:
+        [NSCharacterSet whitespaceAndNewlineCharacterSet]]
+        stringByReplacingOccurrencesOfString:@":" withString:@""]
                            stringByReplacingOccurrencesOfString:@"-" withString:@""];
     macString = [macString stringByReplacingOccurrencesOfString:@"." withString:@""];
     Log(LOG_D, @"MAC: %@", macString);

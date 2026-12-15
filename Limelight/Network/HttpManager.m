@@ -39,6 +39,7 @@
 @property (nonatomic, copy) NSString *httpStatusMessage;
 @property (nonatomic, strong) dispatch_semaphore_t done;
 @property (nonatomic, weak) HttpManager *manager;
+@property (nonatomic) NSUInteger redirectCount;
 @end
 
 @implementation GPHttpTaskDelegate
@@ -50,6 +51,47 @@
         _done = dispatch_semaphore_create(0);
     }
     return self;
+}
+// Redirects: same-origin only, capped. Default following
+// sent the full request URL — pairing salt/secret, rikey —
+// to whatever host a (compromised/misconfigured) server
+// redirected to, and could downgrade HTTPS to HTTP or
+// leave the pinned-cert origin entirely. A rejected
+// redirect is an error, not a 3xx body parsed as success.
+- (void)URLSession:(NSURLSession *)session
+              task:(NSURLSessionTask *)task
+willPerformHTTPRedirection:(NSHTTPURLResponse *)response
+        newRequest:(NSURLRequest *)request
+ completionHandler:(void (^)(NSURLRequest * _Nullable))completionHandler {
+    NSURL *original = task.originalRequest.URL;
+    NSURL *target = request.URL;
+    NSInteger originalPort = original.port != nil
+        ? original.port.integerValue
+        : ([original.scheme isEqualToString:@"https"] ? 443 : 80);
+    NSInteger targetPort = target.port != nil
+        ? target.port.integerValue
+        : ([target.scheme isEqualToString:@"https"] ? 443 : 80);
+    BOOL sameOrigin = original != nil && target != nil
+        && original.host.length > 0 && target.host.length > 0
+        && original.scheme.length > 0 && target.scheme.length > 0
+        && [original.scheme caseInsensitiveCompare:target.scheme ?: @""]
+               == NSOrderedSame
+        && [original.host caseInsensitiveCompare:target.host ?: @""]
+               == NSOrderedSame
+        && originalPort == targetPort
+        && target.user.length == 0 && target.password.length == 0;
+    self.redirectCount += 1;
+    if (!sameOrigin || self.redirectCount > 5) {
+        Log(LOG_W, @"Rejecting %@ redirect to %@://%@",
+            sameOrigin ? @"excess" : @"cross-origin",
+            target.scheme, target.host);
+        self.error = [NSError errorWithDomain:NSURLErrorDomain
+                                         code:NSURLErrorBadServerResponse
+                                     userInfo:nil];
+        completionHandler(nil);
+        return;
+    }
+    completionHandler(request);
 }
 - (void)URLSession:(NSURLSession *)session
           dataTask:(NSURLSessionDataTask *)dataTask
@@ -217,6 +259,8 @@ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
     _deviceName = deviceName;
     _serverCert = serverCert;
     
+    hostAddressPortString =
+        [Utils gpAddressPortStringByStrippingNonLinkLocalZone:hostAddressPortString];
     NSString* address = [Utils addressPortStringToAddress:hostAddressPortString];
     unsigned short port = [Utils addressPortStringToPort:hostAddressPortString];
 

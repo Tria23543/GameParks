@@ -89,6 +89,93 @@ class X1Mouse: NSObject {
     // connected-but-dead mouse whose seeded held buttons
     // never released and which never reconnected.
     var discoveryRetries: [String: Int] = [:]
+    // Review-24: complete-discovery tracking. Review-23
+    // reset the reconnect backoff when the FIRST known
+    // report characteristic was identified — before notify
+    // was even requested, let alone confirmed, and while
+    // the other report characteristic could still fail.
+    // A mouse whose second report (or notify) kept failing
+    // therefore reconnect-looped at the 1 s floor forever,
+    // and a notify failure / a report characteristic with
+    // no notify property / an unidentifiable report left a
+    // connected-but-dead mouse that never reported and
+    // never reconnected. Backoff now resets only when
+    // every discovered report characteristic is identified
+    // and every known one is notify-confirmed; notify and
+    // no-report failures disconnect into the backoff, and
+    // a watchdog fails a discovery that never completes.
+    var servicesAwaitingCharacteristics: [UUID: Set<ObjectIdentifier>] = [:]
+    var expectedReportCharacteristics: [UUID: Set<ObjectIdentifier>] = [:]
+    var identifiedReports: [UUID: [ObjectIdentifier: UInt16]] = [:]
+    var notifyEnabledReports: [UUID: Set<ObjectIdentifier>] = [:]
+    var readbackIssued: Set<UUID> = []
+    var discoveryComplete: Set<UUID> = []
+    var discoveryWatchdogs: [UUID: DispatchWorkItem] = [:]
+
+    func resetDiscoveryState(for identifier: UUID) {
+        discoveryWatchdogs[identifier]?.cancel()
+        discoveryWatchdogs[identifier] = nil
+        servicesAwaitingCharacteristics[identifier] = nil
+        expectedReportCharacteristics[identifier] = nil
+        identifiedReports[identifier] = nil
+        notifyEnabledReports[identifier] = nil
+        readbackIssued.remove(identifier)
+        discoveryComplete.remove(identifier)
+    }
+    func resetAllDiscoveryState() {
+        for work in discoveryWatchdogs.values { work.cancel() }
+        discoveryWatchdogs.removeAll()
+        servicesAwaitingCharacteristics.removeAll()
+        expectedReportCharacteristics.removeAll()
+        identifiedReports.removeAll()
+        notifyEnabledReports.removeAll()
+        readbackIssued.removeAll()
+        discoveryComplete.removeAll()
+    }
+    func scheduleDiscoveryWatchdog(_ peripheral: CBPeripheral) {
+        discoveryWatchdogs[peripheral.identifier]?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self, !self.stopped,
+                  peripheral.state == .connected,
+                  !self.discoveryComplete.contains(peripheral.identifier)
+            else { return }
+            // Discovery stalled (a callback never arrived):
+            // disconnect into the backoff instead of sitting
+            // connected and dead.
+            self.failDiscovery(peripheral)
+        }
+        discoveryWatchdogs[peripheral.identifier] = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10, execute: work)
+    }
+    func checkDiscoveryComplete(_ peripheral: CBPeripheral) {
+        let identifier = peripheral.identifier
+        guard !stopped, !discoveryComplete.contains(identifier),
+              servicesAwaitingCharacteristics[identifier]?.isEmpty ?? true,
+              let expected = expectedReportCharacteristics[identifier],
+              !expected.isEmpty,
+              let identified = identifiedReports[identifier],
+              expected.isSubset(of: Set(identified.keys))
+        else { return }
+        let known = identified.filter {
+            $0.value == X1Mouse.xyReport
+                || $0.value == X1Mouse.wheelAndButtonsReport
+        }
+        guard !known.isEmpty else {
+            // No usable report at all (every report
+            // characteristic unidentifiable): fail into the
+            // backoff rather than staying connected-dead.
+            failDiscovery(peripheral)
+            return
+        }
+        let notifyEnabled = notifyEnabledReports[identifier] ?? []
+        guard Set(known.keys).isSubset(of: notifyEnabled) else { return }
+        discoveryComplete.insert(identifier)
+        discoveryWatchdogs[identifier]?.cancel()
+        discoveryWatchdogs[identifier] = nil
+        // Discovery actually succeeded, end to end — only
+        // now does the reconnect backoff reset.
+        reconnectAttempts[identifier] = nil
+    }
 
     // Review-23 L4: retry a failed discovery step twice,
     // then disconnect so the normal disconnect path
@@ -125,6 +212,7 @@ class X1Mouse: NSObject {
             // off instead of looping every second.
             centralManager?.cancelPeripheralConnection(peripheral)
         } else {
+            resetDiscoveryState(for: peripheral.identifier)
             releaseHeldButtons(for: peripheral)
             readbackPending.removeValue(forKey: peripheral.identifier)
             delegate?.connectedStateDidChange(identifier: peripheral.identifier,
@@ -188,6 +276,7 @@ class X1Mouse: NSObject {
         lastButtonsStateByPeripheral.removeAll()
         readbackPending.removeAll() // Review-20 A2
         discoveryRetries.removeAll() // Review-23 L4
+        resetAllDiscoveryState() // Review-24
         delegate = nil
         centralManager = nil
     }
@@ -210,6 +299,7 @@ extension X1Mouse: CBCentralManagerDelegate {
             lastButtonsStateByPeripheral.removeAll()
             readbackPending.removeAll() // Review-20 A2
             discoveryRetries.removeAll() // Review-23 L4
+            resetAllDiscoveryState() // Review-24
             cancelReconnects()
 
         case .poweredOn:
@@ -220,7 +310,9 @@ extension X1Mouse: CBCentralManagerDelegate {
 
                 centralManager?.connect(peripheral)
 
-                x1Array.append(peripheral)
+                if !x1Array.contains(peripheral) {
+                    x1Array.append(peripheral)
+                }
             }
 
             centralManager?.scanForPeripherals(withServices: [X1Mouse.X1Service], options: nil)
@@ -244,11 +336,14 @@ extension X1Mouse: CBCentralManagerDelegate {
         // Review-23 L4: reconnectAttempts is NOT reset here
         // any more — a connect whose discovery then fails
         // reset the backoff every cycle and reconnect-looped
-        // at 1 s forever. It resets when a known report
-        // characteristic is notify-enabled (discovery
-        // actually succeeded).
+        // at 1 s forever.
+        // Review-24: it resets only on COMPLETE discovery
+        // (checkDiscoveryComplete) — every report
+        // characteristic identified and notify-confirmed.
         reconnectWorkItems[peripheral.identifier]?.cancel()
         reconnectWorkItems[peripheral.identifier] = nil
+        resetDiscoveryState(for: peripheral.identifier)
+        scheduleDiscoveryWatchdog(peripheral)
         delegate?.connectedStateDidChange(identifier: peripheral.identifier, isConnected: true)
 
         peripheral.discoverServices(nil)
@@ -262,6 +357,7 @@ extension X1Mouse: CBCentralManagerDelegate {
         discoveryRetries = discoveryRetries.filter {
             !$0.key.hasPrefix("\(peripheral.identifier)|")
         } // Review-23 L4
+        resetDiscoveryState(for: peripheral.identifier) // Review-24
         delegate?.connectedStateDidChange(identifier: peripheral.identifier, isConnected: false)
 
         scheduleReconnect(peripheral) // Review-14 A-F9
@@ -289,6 +385,8 @@ extension X1Mouse: CBPeripheralDelegate {
         clearDiscoveryRetries(peripheral, stage: "services",
                               object: peripheral)
         for service in x1Services {
+            servicesAwaitingCharacteristics[peripheral.identifier, default: []]
+                .insert(ObjectIdentifier(service))
             peripheral.discoverCharacteristics(nil, for: service)
         }
     }
@@ -309,6 +407,13 @@ extension X1Mouse: CBPeripheralDelegate {
         }
         clearDiscoveryRetries(peripheral, stage: "characteristics",
                               object: service)
+        servicesAwaitingCharacteristics[peripheral.identifier]?
+            .remove(ObjectIdentifier(service))
+        for characteristic in characteristics
+        where characteristic.uuid == X1Mouse.characteristicReport {
+            expectedReportCharacteristics[peripheral.identifier, default: []]
+                .insert(ObjectIdentifier(characteristic))
+        }
 
         for characteristic in characteristics {
             switch characteristic.uuid {
@@ -371,48 +476,88 @@ extension X1Mouse: CBPeripheralDelegate {
                               object: descriptor)
 
         let reportId = (UInt16(value[0]) << 8) | (UInt16(value[1]))
+        identifiedReports[peripheral.identifier, default: [:]]
+            [ObjectIdentifier(characteristic)] = reportId
 
         switch reportId {
         case X1Mouse.xyReport,
              X1Mouse.wheelAndButtonsReport:
-            // Review-23 L4: discovery succeeded — the
-            // reconnect backoff resets here, not at connect.
-            reconnectAttempts[peripheral.identifier] = nil
+            // Review-24: identified is not discovered. The
+            // backoff resets in checkDiscoveryComplete, once
+            // every report characteristic is identified and
+            // notify-confirmed; the read-back likewise waits
+            // for the notify confirmation
+            // (didUpdateNotificationStateFor). A known
+            // report characteristic without the notify
+            // property can never report — fail into the
+            // backoff instead of sitting connected-dead.
+            guard characteristic.properties.contains(.notify) else {
+                failDiscovery(peripheral)
+                return
+            }
             peripheral.setNotifyValue(true, for: characteristic)
 
-            if characteristic.properties.contains(.notify) {
+        default:
+            // Unidentifiable report: recorded above, so
+            // completeness can tell "extra report beside a
+            // known one" (fine) from "no usable report at
+            // all" (failDiscovery in checkDiscoveryComplete).
+            checkDiscoveryComplete(peripheral)
+        }
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
+        // Review-24: notify confirmation is part of
+        // discovery. A failed enable used to be invisible
+        // (no delegate method at all): connected, identified,
+        // backoff reset — and no report ever arrived.
+        guard !stopped, peripheral.state == .connected,
+              expectedReportCharacteristics[peripheral.identifier]?
+                .contains(ObjectIdentifier(characteristic)) ?? false
+        else { return }
+        guard error == nil, characteristic.isNotifying else {
+            if shouldRetryDiscovery(peripheral, stage: "notify",
+                                    object: characteristic) {
                 peripheral.setNotifyValue(true, for: characteristic)
             }
-
-            // Review-19 A3: reconcile the seeded button state
-            // (Review-18) against the mouse's CURRENT state.
-            // A button held across a restart swap and released
-            // before notify was enabled produces no report at
-            // all, so the seed alone never diffs and the gate
-            // replays the press forever. Reading the report
-            // characteristic once, right after enabling
-            // notify, delivers the current buttons through
-            // didUpdateValueFor: — released buttons diff
-            // against the seed and send mouseUp; still-held
-            // buttons diff to nothing (no duplicate press).
-            if reportId == X1Mouse.wheelAndButtonsReport,
-               characteristic.properties.contains(.read) {
-                // Review-20 A2: mark before reading so the
-                // delivered report's wheel/xy are suppressed
-                // (buttons still diff). CoreBluetooth does
-                // not distinguish a read response from a
-                // notification in didUpdateValueFor:, so the
-                // first wheel/buttons report after this is
-                // treated as the read-back; a genuine report
-                // racing ahead of it loses one wheel/xy
-                // delta, never a button transition.
-                readbackPending[peripheral.identifier] = ObjectIdentifier(characteristic)
-                peripheral.readValue(for: characteristic)
-            }
-
-        default:
-            break
+            return
         }
+        clearDiscoveryRetries(peripheral, stage: "notify",
+                              object: characteristic)
+        notifyEnabledReports[peripheral.identifier, default: []]
+            .insert(ObjectIdentifier(characteristic))
+
+        // Review-19 A3: reconcile the seeded button state
+        // (Review-18) against the mouse's CURRENT state.
+        // A button held across a restart swap and released
+        // before notify was enabled produces no report at
+        // all, so the seed alone never diffs and the gate
+        // replays the press forever. Reading the report
+        // characteristic once, right after notify is
+        // CONFIRMED (Review-24: previously merely requested),
+        // delivers the current buttons through
+        // didUpdateValueFor: — released buttons diff
+        // against the seed and send mouseUp; still-held
+        // buttons diff to nothing (no duplicate press).
+        if identifiedReports[peripheral.identifier]?
+               [ObjectIdentifier(characteristic)]
+               == X1Mouse.wheelAndButtonsReport,
+           characteristic.properties.contains(.read),
+           !readbackIssued.contains(peripheral.identifier) {
+            // Review-20 A2: mark before reading so the
+            // delivered report's wheel/xy are suppressed
+            // (buttons still diff). CoreBluetooth does
+            // not distinguish a read response from a
+            // notification in didUpdateValueFor:, so the
+            // first wheel/buttons report after this is
+            // treated as the read-back; a genuine report
+            // racing ahead of it loses one wheel/xy
+            // delta, never a button transition.
+            readbackIssued.insert(peripheral.identifier)
+            readbackPending[peripheral.identifier] = ObjectIdentifier(characteristic)
+            peripheral.readValue(for: characteristic)
+        }
+        checkDiscoveryComplete(peripheral)
     }
 
     func extendSign(value: UInt16, totalBits: Int) -> Int16 {

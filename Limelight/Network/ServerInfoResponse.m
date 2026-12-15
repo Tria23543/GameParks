@@ -57,7 +57,9 @@ static NSMutableArray<NSString*> *GPPrunedLocalCandidates(
         TemporaryHost *host, NSMutableSet<NSString*> **seenKeysOut) {
     NSMutableArray<NSString*> *ranked = [NSMutableArray array];
     NSMutableSet<NSString*> *seenKeys = [NSMutableSet set];
-    for (NSString *candidate in host.gpLocalAddressCandidates) {
+    for (NSString *rawCandidate in host.gpLocalAddressCandidates) {
+        NSString *candidate =
+            [Utils gpAddressPortStringByStrippingNonLinkLocalZone:rawCandidate];
         if ([Utils gpLocalRankForAddressPortString:candidate] < 0) {
             continue; // stale/unusable
         }
@@ -301,13 +303,28 @@ static NSMutableArray<NSString*> *GPPrunedLocalCandidates(
         BOOL localWasPrunedCandidate = localKey != nil
             && [originalCandidateKeys containsObject:localKey]
             && ![seenKeys containsObject:localKey];
+        // Junk local repair: a stored localAddress that does
+        // not even parse, or parses to an unusable IP, was
+        // kept forever when it was not itself a pruned
+        // candidate. A parseable hostname is left alone.
+        BOOL localIsJunk = host.localAddress.length > 0
+            && ([Utils addressPortStringToAddress:host.localAddress] == nil
+                || (localKey != nil
+                    && [Utils gpLocalRankForAddressPortString:host.localAddress] < 0));
         if (!provenLocal && ranked.count > 0
             && (host.localAddress.length == 0
-                || localWasPrunedCandidate)) {
+                || localWasPrunedCandidate || localIsJunk)) {
             host.localAddress = ranked.firstObject;
         } else if (!provenLocal && ranked.count == 0
-                   && localWasPrunedCandidate) {
+                   && (localWasPrunedCandidate || localIsJunk)) {
             host.localAddress = nil;
+            // Persist the clear: nil alone reads as unknown
+            // to propagateChangesToParent: and the junk
+            // resurrects from the store on next launch.
+            NSMutableSet<NSString*> *cleared =
+                [NSMutableSet setWithSet:host.gpClearedAddressFields ?: [NSSet set]];
+            [cleared addObject:@"localAddress"];
+            host.gpClearedAddressFields = [cleared copy];
         }
     }
     
@@ -345,6 +362,14 @@ static NSMutableArray<NSString*> *GPPrunedLocalCandidates(
         NSString *rebuilt = [Utils addressAndPortToAddressPortString:[Utils addressPortStringToAddress:host.externalAddress] port:(unsigned short)externalHttpPort];
         if (rebuilt != nil) {
             host.externalAddress = rebuilt;
+        } else if ([Utils addressPortStringToAddress:host.externalAddress] == nil) {
+            // Junk stored external address: clear and persist
+            // the clear instead of polling it forever.
+            host.externalAddress = nil;
+            NSMutableSet<NSString*> *cleared =
+                [NSMutableSet setWithSet:host.gpClearedAddressFields ?: [NSSet set]];
+            [cleared addObject:@"externalAddress"];
+            host.gpClearedAddressFields = [cleared copy];
         }
     }
     

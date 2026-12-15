@@ -48,6 +48,10 @@ FOUNDATION_EXPORT NSString *const deviceName;
 // (plus zone, when present), port ignored. Nil for hostnames
 // and junk, so callers fall back to string comparison there.
 + (NSString*) gpCanonicalAddressKeyForAddressPortString:(NSString*)addressPort;
+// A zone only names an interface for link-local IPv6. Strip
+// it from any other stored address[:port] (preserving the
+// presence/absence of a port); other strings pass through.
++ (NSString*) gpAddressPortStringByStrippingNonLinkLocalZone:(NSString*)addressPort;
 
 #if !TARGET_OS_TV
 + (void) launchUrl:(NSString*)urlString;

@@ -61,6 +61,10 @@ static NSMutableArray<NSNumber *> *gpKeyOrder;
 static NSMutableDictionary<NSString *, NSValue *> *gpToolbarOwnersBySource;
 // Review-23 L1: see gpNoteRelativeCursorMove in the header.
 static NSUInteger gpRelativeCursorMoveGeneration;
+// Review-24: key sources whose release is parked until
+// every mouse button is up (see
+// gpReleaseKeySourceWhenMouseIdle: in the header).
+static NSMutableSet<NSString *> *gpPendingKeyReleaseSources;
 
 + (void)gpEnsureStorage {
     if (gpMouseMasksBySource == nil) {
@@ -70,11 +74,46 @@ static NSUInteger gpRelativeCursorMoveGeneration;
         gpSentKeys = [NSMutableSet set];
         gpKeyOrder = [NSMutableArray array];
         gpToolbarOwnersBySource = [NSMutableDictionary dictionary];
+        gpPendingKeyReleaseSources = [NSMutableSet set];
+    }
+}
+// Review-24: drop one key source's held keys without
+// sending (superseded toolbar toggles at claim time, when
+// the gate is between sessions). A key another source also
+// holds keeps its spec/order — only this source's hold goes.
+// Caller holds the gate lock.
++ (void)gpDropKeySourceLocked:(NSString *)source {
+    [gpPendingKeyReleaseSources removeObject:source];
+    NSSet<NSNumber *> *held = [gpKeysBySource[source] copy];
+    [gpKeysBySource removeObjectForKey:source];
+    for (NSNumber *identity in held) {
+        if ([self gpKeyCountLocked:identity] == 0) {
+            [gpKeySpecs removeObjectForKey:identity];
+            [gpSentKeys removeObject:identity];
+            [gpKeyOrder removeObject:identity];
+        }
     }
 }
 + (void)gpClaimOwner:(id)owner {
     @synchronized ([GPInputGate class]) {
         [self gpEnsureStorage];
+        // Review-24: toolbar toggles are view-bound UI state
+        // (the new view's buttons start off), unlike the
+        // device-stable indirect/X1/physical sources that
+        // deliberately survive a restart swap. A superseded
+        // stream's held toolbar modifiers used to replay
+        // into the new session as phantom keys no visible
+        // toggle could release, until the old cleanup (or
+        // the old view's dealloc / editing-end) dropped
+        // them mid-click. Drop them here, between sessions,
+        // before anything can replay.
+        for (NSString *source in [gpToolbarOwnersBySource allKeys]) {
+            if ([gpToolbarOwnersBySource[source] pointerValue]
+                    != (__bridge void *)owner) {
+                [gpToolbarOwnersBySource removeObjectForKey:source];
+                [self gpDropKeySourceLocked:source];
+            }
+        }
         gpGateOwner = owner;
         gpGateEstablished = NO;
         gpGateGeneration += 1;
@@ -119,6 +158,30 @@ static NSUInteger gpRelativeCursorMoveGeneration;
         }
     }
 }
++ (BOOL)gpAnyMouseHeldLocked {
+    for (NSNumber *mask in [gpMouseMasksBySource allValues]) {
+        if ([mask unsignedIntegerValue] != 0) {
+            return YES;
+        }
+    }
+    return NO;
+}
+// Review-24: parked key-source releases (toolbar toggles
+// reset while a click was held) flush once the last mouse
+// button is up — mouse-up first, then the modifier.
+// Caller holds the gate lock; the releases re-enter it
+// (@synchronized is recursive) exactly as the sends above.
++ (void)gpFlushPendingKeyReleasesLocked {
+    if ([self gpAnyMouseHeldLocked]
+        || gpPendingKeyReleaseSources.count == 0) {
+        return;
+    }
+    NSArray<NSString *> *sources = [gpPendingKeyReleaseSources allObjects];
+    [gpPendingKeyReleaseSources removeAllObjects];
+    for (NSString *source in sources) {
+        [self gpReleaseKeySource:source];
+    }
+}
 + (NSUInteger)gpMouseCountLocked:(int)button {
     NSUInteger count = 0;
     for (NSNumber *mask in [gpMouseMasksBySource allValues]) {
@@ -153,6 +216,10 @@ static NSUInteger gpRelativeCursorMoveGeneration;
             if (after == 0) {
                 gpSentMouseMask &= ~(1u << button); // Review-15 A2
             }
+            // Review-24: a parked toolbar release still
+            // flushes (as a silent clear) when the last
+            // button lifts between sessions.
+            [self gpFlushPendingKeyReleasesLocked];
             return; // replayed on establishment if still held
         }
         if (before == 0 && after > 0) {
@@ -164,6 +231,7 @@ static NSUInteger gpRelativeCursorMoveGeneration;
             }
             gpSentMouseMask &= ~(1u << button);
         }
+        [self gpFlushPendingKeyReleasesLocked]; // Review-24
     }
 }
 + (NSUInteger)gpMouseMaskForSource:(NSString *)source {
@@ -230,6 +298,11 @@ static NSUInteger gpRelativeCursorMoveGeneration;
             gpKeysBySource[source] = keys;
         }
         if (down) {
+            // Review-24: pressing again (keyboard reopened,
+            // toggle re-engaged) cancels a parked release of
+            // this source, or the mouse going idle would
+            // drop a key the visible toggle shows held.
+            [gpPendingKeyReleaseSources removeObject:source];
             if (before == 0) {
                 [gpKeyOrder addObject:identity]; // Review-22 A4
                 gpKeySpecs[identity] = @{@"keycode": @(keycode),
@@ -281,6 +354,7 @@ static NSUInteger gpRelativeCursorMoveGeneration;
     NSArray<NSNumber *> *keys;
     @synchronized ([GPInputGate class]) {
         [self gpEnsureStorage];
+        [gpPendingKeyReleaseSources removeObject:source ?: @""];
         // Review-22 A4: unwind in reverse press order (main
         // key up before its modifiers), not set order.
         NSSet<NSNumber *> *held = gpKeysBySource[source ?: @""];
@@ -297,21 +371,80 @@ static NSUInteger gpRelativeCursorMoveGeneration;
             nonNormalized:NO source:source];
     }
 }
++ (void)gpReleaseKeySources:(NSArray<NSString *> *)sources {
+    // Review-24: one unwind across sources in global
+    // reverse press order. Releasing source-by-source
+    // (physical, then toolbar) dropped a modifier pressed
+    // first before a key pressed second whenever the two
+    // came from different sources.
+    NSArray<NSArray *> *plan; // @[identity, source] pairs
+    @synchronized ([GPInputGate class]) {
+        [self gpEnsureStorage];
+        NSSet<NSString *> *wanted = [NSSet setWithArray:sources ?: @[]];
+        for (NSString *source in wanted) {
+            [gpPendingKeyReleaseSources removeObject:source];
+        }
+        NSMutableArray<NSArray *> *pairs = [NSMutableArray array];
+        for (NSNumber *identity in [gpKeyOrder reverseObjectEnumerator]) {
+            for (NSString *source in wanted) {
+                if ([gpKeysBySource[source] containsObject:identity]) {
+                    [pairs addObject:@[identity, source]];
+                }
+            }
+        }
+        plan = pairs;
+    }
+    for (NSArray *pair in plan) {
+        [self gpKey:(short)[pair[0] intValue] down:NO modifier:0
+            nonNormalized:NO source:pair[1]];
+    }
+}
++ (void)gpReleaseKeySourceWhenMouseIdle:(NSString *)source {
+    if (source.length == 0) {
+        return;
+    }
+    @synchronized ([GPInputGate class]) {
+        [self gpEnsureStorage];
+        if (![self gpAnyMouseHeldLocked]) {
+            [self gpReleaseKeySource:source];
+            return;
+        }
+        // Review-24: park it — gpMouseButton: flushes when
+        // the last button lifts. The keys stay held (and
+        // replayable) until then, exactly like a toggle
+        // the user has not switched off yet.
+        [gpPendingKeyReleaseSources addObject:source];
+    }
+}
++ (void)gpClearPendingKeyReleasesForOwner:(id)owner {
+    @synchronized ([GPInputGate class]) {
+        [self gpEnsureStorage];
+        if (owner != nil && gpGateOwner == owner) {
+            [gpPendingKeyReleaseSources removeAllObjects];
+        }
+    }
+}
 + (void)gpRegisterToolbarKeySource:(NSString *)source owner:(id)owner {
     if (source.length == 0 || owner == nil) {
         return;
     }
     @synchronized ([GPInputGate class]) {
         [self gpEnsureStorage];
+        // Review-24: a superseded stream registering late
+        // (its setup racing the new claim) must not
+        // resurrect a toolbar source the claim just
+        // dropped — its toggles are owner-guarded off.
+        if (gpGateOwner != owner) {
+            return;
+        }
         gpToolbarOwnersBySource[source] =
             [NSValue valueWithPointer:(__bridge void *)owner];
     }
 }
-+ (void)gpReleaseToolbarKeysForOwner:(id)owner {
++ (NSArray<NSString *> *)gpToolbarKeySourcesForOwner:(id)owner {
     if (owner == nil) {
-        return;
+        return @[];
     }
-    NSArray<NSString *> *sources;
     @synchronized ([GPInputGate class]) {
         [self gpEnsureStorage];
         NSMutableArray<NSString *> *owned = [NSMutableArray array];
@@ -322,11 +455,11 @@ static NSUInteger gpRelativeCursorMoveGeneration;
                 [gpToolbarOwnersBySource removeObjectForKey:source];
             }
         }
-        sources = owned;
+        return owned;
     }
-    for (NSString *source in sources) {
-        [self gpReleaseKeySource:source];
-    }
+}
++ (void)gpReleaseToolbarKeysForOwner:(id)owner {
+    [self gpReleaseKeySources:[self gpToolbarKeySourcesForOwner:owner]];
 }
 + (void)gpNoteRelativeCursorMove {
     @synchronized ([GPInputGate class]) {
@@ -1695,9 +1828,23 @@ static NSUInteger gpRelativeCursorMoveGeneration;
     // Auto resolving to Off (keyboard/mouse, or a full-featured
     // pad) must not leave the OSC announced, and resolving back
     // to a visible level re-enables (and announces) it.
+    // Review-24: hiding must also forget the announcement.
+    // reportedArrival stayed latched, so when the keyboard/
+    // mouse left (or the full pad disconnected) the OSC
+    // "returned" through reportControllerArrival:'s
+    // already-reported early return and no arrival ever
+    // reached the host that had been told the gamepad was
+    // gone — one-time-check games never saw it again.
+    BOOL gpOscWasEnabled = _oscEnabled;
     _oscEnabled = level != OnScreenControlsLevelOff;
+    if (gpOscWasEnabled && !_oscEnabled) {
+        _oscController.reportedArrival = NO;
+    }
     if (_oscEnabled && [_controllers objectForKey:@0] == nil) {
-        [self reportControllerArrival:_oscController];
+        // Review-11 A-L2: held OSC state after arrival.
+        if ([self reportControllerArrival:_oscController]) {
+            [self updateFinished:_oscController];
+        }
     }
 
     if (gpHideOscForKeyboardMouse) {
@@ -1898,6 +2045,16 @@ static NSUInteger gpRelativeCursorMoveGeneration;
     
     _controllerConnectObserver = [[NSNotificationCenter defaultCenter] addObserverForName:GCControllerDidConnectNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
         Log(LOG_I, @"Controller connected!");
+        // Review-24: a superseded stream's observers stay
+        // registered until its cleanup, which can run after
+        // the new stream claimed the gate. Acting here
+        // re-registered handlers over the new stream's,
+        // announced arrivals into its session and released
+        // its held keys — the new owner's observer handles
+        // the same notification.
+        if (![GPInputGate gpIsOwner:self]) {
+            return;
+        }
         
         GCController* controller = note.object;
         
@@ -1929,6 +2086,16 @@ static NSUInteger gpRelativeCursorMoveGeneration;
     }];
     _controllerDisconnectObserver = [[NSNotificationCenter defaultCenter] addObserverForName:GCControllerDidDisconnectNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
         Log(LOG_I, @"Controller disconnected!");
+        // Review-24: a superseded stream's observers stay
+        // registered until its cleanup, which can run after
+        // the new stream claimed the gate. Acting here
+        // re-registered handlers over the new stream's,
+        // announced arrivals into its session and released
+        // its held keys — the new owner's observer handles
+        // the same notification.
+        if (![GPInputGate gpIsOwner:self]) {
+            return;
+        }
         
         GCController* controller = note.object;
         
@@ -2039,6 +2206,11 @@ static NSUInteger gpRelativeCursorMoveGeneration;
     if (@available(iOS 14.0, tvOS 14.0, *)) {
         _mouseConnectObserver = [[NSNotificationCenter defaultCenter] addObserverForName:GCMouseDidConnectNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
             Log(LOG_I, @"Mouse connected!");
+            // Review-24: superseded stream's observer — see
+            // the controller-connect guard above.
+            if (![GPInputGate gpIsOwner:self]) {
+                return;
+            }
             
             GCMouse* mouse = note.object;
             
@@ -2053,6 +2225,11 @@ static NSUInteger gpRelativeCursorMoveGeneration;
         }];
         _mouseDisconnectObserver = [[NSNotificationCenter defaultCenter] addObserverForName:GCMouseDidDisconnectNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
             Log(LOG_I, @"Mouse disconnected!");
+            // Review-24: superseded stream's observer — see
+            // the controller-connect guard above.
+            if (![GPInputGate gpIsOwner:self]) {
+                return;
+            }
             
             GCMouse* mouse = note.object;
             
@@ -2071,6 +2248,11 @@ static NSUInteger gpRelativeCursorMoveGeneration;
         _gpConnectedKeyboards = [NSMutableSet set];
         _keyboardConnectObserver = [[NSNotificationCenter defaultCenter] addObserverForName:GCKeyboardDidConnectNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
             Log(LOG_I, @"Keyboard connected!");
+            // Review-24: superseded stream's observer — see
+            // the controller-connect guard above.
+            if (![GPInputGate gpIsOwner:self]) {
+                return;
+            }
             if (note.object != nil) {
                 [self->_gpConnectedKeyboards addObject:note.object];
             }
@@ -2084,6 +2266,11 @@ static NSUInteger gpRelativeCursorMoveGeneration;
         }];
         _keyboardDisconnectObserver = [[NSNotificationCenter defaultCenter] addObserverForName:GCKeyboardDidDisconnectNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
             Log(LOG_I, @"Keyboard disconnected!");
+            // Review-24: superseded stream's observer — see
+            // the controller-connect guard above.
+            if (![GPInputGate gpIsOwner:self]) {
+                return;
+            }
             // Review-15 A6: per-keyboard scope. UIPress events
             // carry no device identity, so held physical keys
             // cannot be attributed to one keyboard; releasing
@@ -2100,6 +2287,11 @@ static NSUInteger gpRelativeCursorMoveGeneration;
             // disconnect notification). A reconnect in between
             // re-populates the set and suppresses the release.
             dispatch_async(dispatch_get_main_queue(), ^{
+                // Review-24: superseded in the runloop gap —
+                // the held keys are the new stream's now.
+                if (![GPInputGate gpIsOwner:self]) {
+                    return;
+                }
                 if (self->_gpConnectedKeyboards.count == 0
                     && GCKeyboard.coalescedKeyboard == nil) {
                     [KeyboardSupport gpReleaseHeldKeys];
@@ -2185,6 +2377,10 @@ static NSUInteger gpRelativeCursorMoveGeneration;
     }
     else if (_oscEnabled) {
         _oscEnabled = NO;
+        // Review-24: as in updateAutoOnScreenControlMode —
+        // re-enabling must re-announce, not early-return on
+        // a latched reportedArrival.
+        _oscController.reportedArrival = NO;
         _oscController.lastButtonFlags = 0;
         _oscController.physicalButtonFlags = 0; // Review-11 A-L4
         _oscController.emulatingButtonFlags = 0;
@@ -2250,6 +2446,10 @@ static NSUInteger gpRelativeCursorMoveGeneration;
         [self unregisterControllerCallbacks:controller];
     }
 
+    // Review-24: cleanup unwinds parked toolbar releases
+    // itself below; do not let the mouse unregister flush
+    // them ahead of the physical keys.
+    [GPInputGate gpClearPendingKeyReleasesForOwner:self];
     if (@available(iOS 14.0, tvOS 14.0, *)) {
         for (GCMouse* mouse in [_registeredMice copy]) {
             [self unregisterMouseCallbacks:mouse];
@@ -2261,14 +2461,26 @@ static NSUInteger gpRelativeCursorMoveGeneration;
     // new stream has already claimed the set, and its keys
     // must not be released by this late cleanup), after the
     // mouse release above and before the gate closes.
-    [KeyboardSupport gpReleaseHeldKeysIfOwnedBy:self];
     // Review-23 L2: toolbar keys release here — after the
     // mouse unregister above (and after StreamView's own
     // indirect/X1/relative/absolute mouse teardown, which
     // runs before cleanup) and before the gate closes
     // below, so a held Ctrl+click unwinds mouse-first.
     // StreamView's gpTeardown no longer releases them early.
-    [GPInputGate gpReleaseToolbarKeysForOwner:self];
+    // Review-24: physical + toolbar unwind as ONE release
+    // in global reverse press order — source-by-source
+    // dropped whichever modifier happened to be in the
+    // first-released source, press order be damned. (A
+    // superseded stream finds both already gone: the new
+    // claim took the physical set and dropped the toolbar
+    // toggles.)
+    NSMutableArray<NSString *> *gpKeySources = [NSMutableArray array];
+    if ([KeyboardSupport gpClearHeldKeysIfOwnedBy:self]) {
+        [gpKeySources addObject:@"physical"];
+    }
+    [gpKeySources addObjectsFromArray:
+        [GPInputGate gpToolbarKeySourcesForOwner:self]];
+    [GPInputGate gpReleaseKeySources:gpKeySources];
 
     // Review-17 A1: close the gate last, after the touchpad
     // release and mouse unregister above have sent their

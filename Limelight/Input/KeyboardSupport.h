@@ -27,5 +27,10 @@ struct KeyEvent {
 + (void) gpClaimHeldKeys:(id)owner;
 + (void) gpReleaseHeldKeys;
 + (void) gpReleaseHeldKeysIfOwnedBy:(id)owner;
+// Review-24: ownership check + tracking clear WITHOUT the
+// gate release, so cleanup can unwind the physical source
+// together with the toolbar sources in press order.
+// Returns YES when this owner held the set.
++ (BOOL) gpClearHeldKeysIfOwnedBy:(id)owner;
 
 @end

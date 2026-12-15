@@ -22,6 +22,15 @@
     for (int i = 0; i < 5; i++) {
         appListResp = [[AppListResponse alloc] init];
         [hMan executeRequestSynchronously:[HttpRequest requestForResponse:appListResp withUrlRequest:[hMan newAppListRequest]]];
+        // Status-ok but EMPTY is not a usable list: applying
+        // it wiped every stored app (and favourites/hidden
+        // state). Retry it as transient; if it stays empty,
+        // fail the fetch so callers keep the stored list.
+        if ([appListResp isStatusOk] && [appListResp getAppList].count == 0) {
+            Log(LOG_W, @"Empty applist on try %d; treating as failure", i);
+            appListResp.statusCode = 502;
+            appListResp.statusMessage = @"The PC returned an empty game list.";
+        }
         if (![appListResp isStatusOk] || [appListResp getAppList] == nil) {
             Log(LOG_W, @"Failed to get applist on try %d: %@", i, appListResp.statusMessage);
             // Review-12 B-L11: retry only transient failures

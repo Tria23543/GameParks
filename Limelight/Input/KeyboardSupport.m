@@ -70,14 +70,22 @@ static __weak id gpHeldKeysOwner;
     [GPInputGate gpReleaseKeySource:@"physical"]; // Review-14 A-F7
 }
 
-+ (void) gpReleaseHeldKeysIfOwnedBy:(id)owner {
++ (BOOL) gpClearHeldKeysIfOwnedBy:(id)owner {
     @synchronized ([KeyboardSupport class]) {
         if (gpHeldKeysOwner != owner) {
-            return;
+            return NO;
         }
         gpHeldKeysOwner = nil;
+        [gpHeldKeys removeAllObjects];
+        [gpHeldKeyOrder removeAllObjects];
+        return YES;
     }
-    [self gpReleaseHeldKeys];
+}
+
++ (void) gpReleaseHeldKeysIfOwnedBy:(id)owner {
+    if ([self gpClearHeldKeysIfOwnedBy:owner]) {
+        [GPInputGate gpReleaseKeySource:@"physical"];
+    }
 }
 
 + (BOOL)sendKeyEventForPress:(UIPress*)press down:(BOOL)down API_AVAILABLE(ios(13.4)) {

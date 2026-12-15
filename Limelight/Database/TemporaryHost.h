@@ -29,6 +29,12 @@
 // host whose best-ranked address is unreachable (stale
 // interface, wrong subnet) is still found via the next.
 @property (atomic, nullable, retain) NSArray<NSString*> *gpLocalAddressCandidates;
+// Transient: address fields explicitly cleared (pruned junk
+// local address, scrubbed stored IPv6) as opposed to merely
+// unknown (nil on a fresh sighting). propagateChangesToParent:
+// persists a clear only for these fields (or an empty-string
+// value); a plain nil never overwrites stored data.
+@property (atomic, nullable, retain) NSSet<NSString*> *gpClearedAddressFields;
 @property (atomic, nullable, retain) NSString *mac;
 @property (atomic)                   int serverCodecModeSupport;
 

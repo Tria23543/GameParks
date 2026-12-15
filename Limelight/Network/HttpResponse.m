@@ -112,8 +112,17 @@
     }
 
     node = node->children;
-    
+
+    // Node cap: a 16 MB body can carry millions of tiny
+    // elements; scanning/stringifying all of them (even
+    // duplicates that are then dropped) is unbounded work
+    // for a response with ~30 known tags. Examine at most
+    // 256 element children, keep at most 128 keys.
+    NSUInteger examinedNodes = 0;
     while (node != NULL) {
+        if (examinedNodes >= 256 || _elements.count >= 128) {
+            break;
+        }
         // Review-13 B-L14: element nodes only (text/comment
         // nodes became junk keys), first duplicate wins (a
         // repeated tag overwrote the real value), values capped.
@@ -121,6 +130,7 @@
             node = node->next;
             continue;
         }
+        examinedNodes++;
         xmlChar* nodeVal = xmlNodeListGetString(docPtr, node->xmlChildrenNode, 1);
         
         NSString* value;

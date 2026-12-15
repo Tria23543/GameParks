@@ -10,6 +10,7 @@
 #import "DataManager.h"
 #import "TemporaryApp.h"
 #import "TemporarySettings.h"
+#import "WakeOnLanManager.h"
 
 // Review-23 B6: UUID-less legacy record adoption. Records
 // written before updateHost: refused UUID-less hosts sit
@@ -21,11 +22,18 @@
 // removeHost: could not delete it at all. A legacy record
 // is adopted (its UUID assigned by propagateChanges)
 // only on strong identity evidence: the same pinned cert,
-// the same non-placeholder MAC, or the same name AND a
-// shared canonical address. Name or address alone never
-// adopts (a DHCP-reassigned address must not inherit
-// another PC's pinned cert).
+// the same valid MAC, or the same name AND a shared
+// LOCAL-scope address. Name or address alone never adopts,
+// and a shared external/public address is not evidence at
+// all (every PC behind one NAT shares it; a DHCP/WAN
+// reassignment must not inherit another PC's pinned cert).
 static NSString *GPNormalisedMACForAdoption(NSString *mac) {
+    // Strict validator (canonical forms, no zero/broadcast/
+    // multicast): extracting any 12 hex digits from junk
+    // made unrelated strings "the same MAC".
+    if (![WakeOnLanManager isValidMacAddress:mac]) {
+        return nil;
+    }
     NSMutableString *digits = [NSMutableString string];
     for (NSUInteger i = 0; i < mac.length; i++) {
         unichar c = [mac characterAtIndex:i];
@@ -34,22 +42,26 @@ static NSString *GPNormalisedMACForAdoption(NSString *mac) {
             [digits appendFormat:@"%c", (char)tolower(c)];
         }
     }
-    if (digits.length != 12
-        || [digits isEqualToString:@"000000000000"]) {
-        return nil;
-    }
-    return digits;
+    return digits.length == 12 ? digits : nil;
 }
-static NSSet<NSString*> *GPAddressKeysForAdoption(
+static NSSet<NSString*> *GPLocalAddressKeysForAdoption(
         NSArray<NSString*> *addresses) {
     NSMutableSet<NSString*> *keys = [NSMutableSet set];
     for (NSString *address in addresses) {
         if (address.length == 0) {
             continue;
         }
+        NSInteger rank = [Utils gpLocalRankForAddressPortString:address];
+        BOOL localScope = (rank >= 0 && rank <= 2)
+            || (rank >= 4 && rank <= 6);
+        if (!localScope) {
+            continue; // public/global/hostname: not local evidence
+        }
         NSString *key =
             [Utils gpCanonicalAddressKeyForAddressPortString:address];
-        [keys addObject:key ?: [address lowercaseString]];
+        if (key != nil) {
+            [keys addObject:key];
+        }
     }
     return keys;
 }
@@ -72,14 +84,113 @@ static BOOL GPLegacyRecordMatchesHost(Host *record,
                != NSOrderedSame) {
         return NO;
     }
-    NSSet<NSString*> *recordKeys = GPAddressKeysForAdoption(
+    // Local evidence only: address/local/ipv6 fields that
+    // rank local-scope (never externalAddress, never a
+    // public address in any field).
+    NSSet<NSString*> *recordKeys = GPLocalAddressKeysForAdoption(
         @[record.address ?: @"", record.localAddress ?: @"",
-          record.externalAddress ?: @"", record.ipv6Address ?: @""]);
-    NSSet<NSString*> *hostKeys = GPAddressKeysForAdoption(
-        @[host.address ?: @"", host.localAddress ?: @"",
-          host.externalAddress ?: @"", host.ipv6Address ?: @"",
-          host.activeAddress ?: @""]);
+          record.ipv6Address ?: @""]);
+    NSMutableArray<NSString*> *hostAddresses = [NSMutableArray arrayWithObjects:
+        host.address ?: @"", host.localAddress ?: @"",
+        host.ipv6Address ?: @"", host.activeAddress ?: @"", nil];
+    [hostAddresses addObjectsFromArray:host.gpLocalAddressCandidates ?: @[]];
+    NSSet<NSString*> *hostKeys =
+        GPLocalAddressKeysForAdoption(hostAddresses);
     return [recordKeys intersectsSet:hostKeys];
+}
+// Best-record score for duplicate/legacy merge: the keeper
+// is the record carrying the most irreplaceable state
+// (pinned cert + paired, apps, valid MAC, usable local
+// address), not whichever fetch order returned first.
+static NSInteger GPHostRecordScore(Host *record) {
+    NSInteger score = 0;
+    if (record.serverCert.length > 0) score += 40;
+    if ([record.pairState intValue] == PairStatePaired
+        && record.serverCert.length > 0) score += 40;
+    score += MIN((NSInteger)record.appList.count, 20);
+    if (GPNormalisedMACForAdoption(record.mac) != nil) score += 10;
+    NSInteger rank =
+        [Utils gpLocalRankForAddressPortString:record.localAddress ?: @""];
+    if ((rank >= 0 && rank <= 2) || (rank >= 4 && rank <= 6)) score += 5;
+    if (record.name.length > 0) score += 2;
+    if (record.address.length > 0) score += 1;
+    if (record.externalAddress.length > 0) score += 1;
+    if (record.ipv6Address.length > 0) score += 1;
+    return score;
+}
+// Merge a duplicate record's apps into the keeper before
+// the duplicate is deleted: apps the keeper lacks move
+// over; same-id apps keep the keeper's, filling a missing
+// name/hidden flag from the duplicate.
+static void GPMergeDuplicateApps(Host *duplicate, Host *keeper,
+                                 NSManagedObjectContext *context) {
+    if (duplicate == keeper) return;
+    NSMutableDictionary<NSString*, App*> *keeperById =
+        [NSMutableDictionary dictionary];
+    for (App *app in keeper.appList) {
+        if (app.id.length > 0 && keeperById[app.id] == nil) {
+            keeperById[app.id] = app;
+        }
+    }
+    for (App *app in [duplicate.appList copy]) {
+        App *existing = app.id.length > 0 ? keeperById[app.id] : nil;
+        if (existing == nil) {
+            app.host = keeper;
+            if (app.id.length > 0) keeperById[app.id] = app;
+        } else {
+            if (existing.name.length == 0 && app.name.length > 0) {
+                existing.name = app.name;
+            }
+            existing.hidden = existing.hidden || app.hidden;
+            existing.hdrSupported =
+                existing.hdrSupported || app.hdrSupported;
+            [context deleteObject:app];
+        }
+    }
+}
+// Exact-remove matcher for a UUID-less host: every identity
+// field both sides carry must agree (no conflicting cert/
+// MAC/name), and at least one strong field must actually
+// match. Strong-evidence adoption matching alone deleted
+// every same-MAC/same-name+local legacy record when the
+// user removed just the one shown.
+static NSInteger GPExactLegacyMatchScore(Host *record,
+                                         TemporaryHost *host) {
+    if (record.uuid.length > 0) return -1;
+    NSInteger score = 0;
+    if (record.serverCert.length > 0 && host.serverCert.length > 0) {
+        if (![record.serverCert isEqualToData:host.serverCert]) return -1;
+        score += 4;
+    }
+    NSString *recordMAC = GPNormalisedMACForAdoption(record.mac);
+    NSString *hostMAC = GPNormalisedMACForAdoption(host.mac);
+    if (recordMAC != nil && hostMAC != nil) {
+        if (![recordMAC isEqualToString:hostMAC]) return -1;
+        score += 4;
+    }
+    BOOL nameMatches = NO;
+    if (record.name.length > 0 && host.name.length > 0) {
+        if ([record.name caseInsensitiveCompare:host.name]
+                != NSOrderedSame) return -1;
+        nameMatches = YES;
+        score += 1;
+    }
+    NSSet<NSString*> *recordKeys = GPLocalAddressKeysForAdoption(
+        @[record.address ?: @"", record.localAddress ?: @"",
+          record.ipv6Address ?: @""]);
+    NSMutableArray<NSString*> *hostAddresses = [NSMutableArray arrayWithObjects:
+        host.address ?: @"", host.localAddress ?: @"",
+        host.ipv6Address ?: @"", host.activeAddress ?: @"", nil];
+    [hostAddresses addObjectsFromArray:host.gpLocalAddressCandidates ?: @[]];
+    BOOL localMatches = [recordKeys intersectsSet:
+        GPLocalAddressKeysForAdoption(hostAddresses)];
+    if (localMatches) {
+        score += 2;
+    }
+    // Name alone or local address alone is not exact:
+    // require cert/MAC agreement, or name+local together.
+    BOOL strong = score >= 4 || (nameMatches && localMatches);
+    return strong ? score : -1;
 }
 
 @implementation DataManager {
@@ -212,31 +323,78 @@ static BOOL GPLegacyRecordMatchesHost(Host *record,
         // resurface (stale cert/addresses) on a later fetch.
         // Review-23 B6: matching UUID-less legacy records
         // other than the adopted one are duplicates of the
-        // same PC and go too.
+        // same PC and go too. Merge best-first before
+        // deleting: a duplicate may be the only record
+        // carrying the pinned cert, paired state, valid MAC,
+        // addresses or apps, and deleting it unmerged lost
+        // exactly the state adoption exists to preserve.
+        NSMutableArray<Host*> *duplicates = [NSMutableArray array];
         for (Host* record in hostRecords) {
             if (record != parent
                 && ([record.uuid isEqualToString:host.uuid]
                     || GPLegacyRecordMatchesHost(record, host))) {
-                [self->_managedObjectContext deleteObject:record];
+                [duplicates addObject:record];
             }
         }
-        // Review-23 B6: adopting a legacy record preserves
-        // what only it knows — the pinned cert and paired
-        // state a fresh rediscovery does not carry (its
-        // pairState was computed without a cert), and the
-        // MAC. Without this, propagateChanges overwrote
-        // the adopted record's pairState with Unpaired.
-        if (parent.uuid.length == 0) {
+        [duplicates sortUsingComparator:
+            ^NSComparisonResult(Host *a, Host *b) {
+                NSInteger sa = GPHostRecordScore(a);
+                NSInteger sb = GPHostRecordScore(b);
+                if (sa != sb) return sa > sb ? NSOrderedAscending
+                                             : NSOrderedDescending;
+                return [[[a objectID] URIRepresentation] absoluteString]
+                    compare:[[[b objectID] URIRepresentation] absoluteString]];
+            }];
+        for (Host* record in duplicates) {
             if (host.serverCert.length == 0
-                && parent.serverCert.length > 0) {
-                host.serverCert = parent.serverCert;
-                if ([parent.pairState intValue] == PairStatePaired) {
+                && record.serverCert.length > 0) {
+                host.serverCert = record.serverCert;
+                if ([record.pairState intValue] == PairStatePaired) {
                     host.pairState = PairStatePaired;
                 }
             }
-            if (host.mac.length == 0 && parent.mac.length > 0) {
-                host.mac = parent.mac;
+            if (GPNormalisedMACForAdoption(host.mac) == nil
+                && GPNormalisedMACForAdoption(record.mac) != nil) {
+                host.mac = record.mac;
             }
+            // Never merge back a field this host explicitly
+            // cleared (pruned junk) from a duplicate.
+            if (host.address.length == 0
+                && ![host.gpClearedAddressFields containsObject:@"address"]) {
+                host.address = record.address;
+            }
+            if (host.localAddress.length == 0
+                && ![host.gpClearedAddressFields containsObject:@"localAddress"]) {
+                host.localAddress = record.localAddress;
+            }
+            if (host.externalAddress.length == 0
+                && ![host.gpClearedAddressFields containsObject:@"externalAddress"]) {
+                host.externalAddress = record.externalAddress;
+            }
+            if (host.ipv6Address.length == 0
+                && ![host.gpClearedAddressFields containsObject:@"ipv6Address"]) {
+                host.ipv6Address = record.ipv6Address;
+            }
+            GPMergeDuplicateApps(record, parent,
+                                 self->_managedObjectContext);
+            [self->_managedObjectContext deleteObject:record];
+        }
+        // Adopting/keeping a record preserves what only it
+        // knows — the pinned cert and paired state a fresh
+        // rediscovery does not carry (its pairState was
+        // computed without a cert), and the MAC. Without
+        // this, propagateChanges overwrote pairState with
+        // Unpaired (it always writes pairState).
+        if (host.serverCert.length == 0
+            && parent.serverCert.length > 0) {
+            host.serverCert = parent.serverCert;
+            if ([parent.pairState intValue] == PairStatePaired) {
+                host.pairState = PairStatePaired;
+            }
+        }
+        if (GPNormalisedMACForAdoption(host.mac) == nil
+            && GPNormalisedMACForAdoption(parent.mac) != nil) {
+            host.mac = parent.mac;
         }
         // Push changes from the temp host to the persistent one
         [host propagateChangesToParent:parent];
@@ -256,6 +414,23 @@ static BOOL GPLegacyRecordMatchesHost(Host *record,
         if (parent == nil) {
             // The host must exist to be updated
             return;
+        }
+        // An empty app list never wipes stored apps: a
+        // status-ok-but-empty applist (broken/partial
+        // server response) deleted every stored app record
+        // below. Keep the stored list; a genuinely emptied
+        // host still shows its last known apps rather than
+        // losing favourites/hidden state irrecoverably.
+        if (host.appList.count == 0 && parent.appList.count > 0) {
+            Log(LOG_W, @"DataManager: empty app list for %@; keeping %lu stored apps",
+                host.name, (unsigned long)parent.appList.count);
+            return;
+        }
+        // Adopting a legacy record here too: assign the
+        // known UUID so its apps match by host UUID below
+        // instead of duplicating beside the legacy ones.
+        if (parent.uuid.length == 0 && host.uuid.length > 0) {
+            parent.uuid = host.uuid;
         }
 
         NSMutableSet *applist = [[NSMutableSet alloc] init];
@@ -363,18 +538,39 @@ static BOOL GPLegacyRecordMatchesHost(Host *record,
 
 - (void) removeHost:(TemporaryHost*)host {
     [_managedObjectContext performBlockAndWait:^{
-        // Review-13 B-L5: delete EVERY record with this UUID.
+        NSArray *records = [self fetchRecords:@"Host"];
+        if (records == nil) {
+            return; // fetch failed: delete nothing on a guess
+        }
         BOOL deleted = NO;
-        for (Host* record in [self fetchRecords:@"Host"] ?: @[]) {
-            // Review-23 B6: a UUID-less legacy host must be
-            // forgettable too — matching legacy records
-            // (strong identity, above) delete with it, and
-            // a known-UUID host takes its legacy duplicates
-            // with it so they cannot resurface.
-            if ((host.uuid.length > 0
-                    && [record.uuid isEqualToString:host.uuid])
-                || GPLegacyRecordMatchesHost(record, host)) {
-                [self->_managedObjectContext deleteObject:record];
+        if (host.uuid.length > 0) {
+            // Delete EVERY record with this UUID, plus its
+            // matching legacy duplicates so they cannot
+            // resurface (Review-13 B-L5 / Review-23 B6).
+            for (Host* record in records) {
+                if ([record.uuid isEqualToString:host.uuid]
+                    || GPLegacyRecordMatchesHost(record, host)) {
+                    [self->_managedObjectContext deleteObject:record];
+                    deleted = YES;
+                }
+            }
+        } else {
+            // UUID-less legacy host: exact remove only —
+            // the single best record whose carried identity
+            // fields all agree with this host. Deleting
+            // every strong-evidence match removed other
+            // legacy PCs sharing a MAC/name+local address.
+            Host *best = nil;
+            NSInteger bestScore = -1;
+            for (Host* record in records) {
+                NSInteger score = GPExactLegacyMatchScore(record, host);
+                if (score > bestScore) {
+                    bestScore = score;
+                    best = record;
+                }
+            }
+            if (best != nil) {
+                [self->_managedObjectContext deleteObject:best];
                 deleted = YES;
             }
         }
@@ -399,24 +595,56 @@ static BOOL GPLegacyRecordMatchesHost(Host *record,
 
 - (NSArray*) getHosts {
     __block NSMutableArray *tempHosts = [[NSMutableArray alloc] init];
-    
+
     [_managedObjectContext performBlockAndWait:^{
         NSArray *hosts = [self fetchRecords:@"Host"];
-        // Review-12 B-L6/L12: stored duplicate host records
-        // (same UUID) showed as two PCs; first wins. A failed
-        // fetch yields no hosts here, but update paths above
-        // refuse to create duplicates on that basis.
-        NSMutableSet *seenUUIDs = [NSMutableSet set];
+        // Stored duplicate host records (same UUID) showed
+        // as two PCs. Keep the BEST record (cert/paired/
+        // apps/MAC), merge the others into it, then delete
+        // them — first-wins could keep an unpaired shell
+        // and delete the record carrying the pinned cert.
+        NSMutableDictionary<NSString*, Host*> *keeperByUUID =
+            [NSMutableDictionary dictionary];
+        for (Host* host in hosts) {
+            if (host.uuid.length == 0) continue;
+            Host *keeper = keeperByUUID[host.uuid];
+            if (keeper == nil
+                || GPHostRecordScore(host) > GPHostRecordScore(keeper)) {
+                keeperByUUID[host.uuid] = host;
+            }
+        }
         BOOL deletedDuplicate = NO;
         for (Host* host in hosts) {
-            if (host.uuid.length > 0) {
-                if ([seenUUIDs containsObject:host.uuid]) {
-                    // Review-13 B-L5: delete, don't just hide.
-                    [self->_managedObjectContext deleteObject:host];
-                    deletedDuplicate = YES;
-                    continue;
+            if (host.uuid.length > 0
+                && keeperByUUID[host.uuid] != host) {
+                Host *keeper = keeperByUUID[host.uuid];
+                if (keeper.serverCert.length == 0
+                    && host.serverCert.length > 0) {
+                    keeper.serverCert = host.serverCert;
+                    if ([host.pairState intValue] == PairStatePaired) {
+                        keeper.pairState = @(PairStatePaired);
+                    }
                 }
-                [seenUUIDs addObject:host.uuid];
+                if (GPNormalisedMACForAdoption(keeper.mac) == nil
+                    && GPNormalisedMACForAdoption(host.mac) != nil) {
+                    keeper.mac = host.mac;
+                }
+                if (keeper.address.length == 0) keeper.address = host.address;
+                if (keeper.localAddress.length == 0) {
+                    keeper.localAddress = host.localAddress;
+                }
+                if (keeper.externalAddress.length == 0) {
+                    keeper.externalAddress = host.externalAddress;
+                }
+                if (keeper.ipv6Address.length == 0) {
+                    keeper.ipv6Address = host.ipv6Address;
+                }
+                if (keeper.name.length == 0) keeper.name = host.name;
+                GPMergeDuplicateApps(host, keeper,
+                                     self->_managedObjectContext);
+                [self->_managedObjectContext deleteObject:host];
+                deletedDuplicate = YES;
+                continue;
             }
             [tempHosts addObject:[[TemporaryHost alloc] initFromHost:host]];
         }
@@ -424,7 +652,7 @@ static BOOL GPLegacyRecordMatchesHost(Host *record,
             [self saveData];
         }
     }];
-    
+
     return tempHosts;
 }
 
@@ -435,21 +663,30 @@ static BOOL GPLegacyRecordMatchesHost(Host *record,
     if (tempHost.uuid.length == 0) {
         return nil;
     }
+    // Best UUID record, then best matching legacy record
+    // (deterministic: fetch order breaks ties).
+    Host *best = nil;
     for (Host* host in hosts) {
-        if ([tempHost.uuid isEqualToString:host.uuid]) {
-            return host;
+        if ([tempHost.uuid isEqualToString:host.uuid]
+            && (best == nil
+                || GPHostRecordScore(host) > GPHostRecordScore(best))) {
+            best = host;
         }
+    }
+    if (best != nil) {
+        return best;
     }
     // Review-23 B6: no UUID record — adopt a matching
     // UUID-less legacy record instead of creating a second
     // record beside it (see GPLegacyRecordMatchesHost).
     for (Host* host in hosts) {
-        if (GPLegacyRecordMatchesHost(host, tempHost)) {
-            return host;
+        if (GPLegacyRecordMatchesHost(host, tempHost)
+            && (best == nil
+                || GPHostRecordScore(host) > GPHostRecordScore(best))) {
+            best = host;
         }
     }
-
-    return nil;
+    return best;
 }
 
 // Only call from within performBlockAndWait!!!

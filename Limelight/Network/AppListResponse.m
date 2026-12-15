@@ -95,9 +95,15 @@ static const char* TAG_APP_INSTALL_PATH = "AppInstallPath";
     self.statusMessage = GPCleanCapped(statusMsg, 256) ?: @"Server Error"; // Review-14 B-F2
     
     node = node->children;
-    
+
+    // Node caps: the 1000-app cap alone still scanned an
+    // unbounded number of junk root children (and, per App,
+    // unbounded child elements) in a 16 MB body. Examine at
+    // most 4096 root nodes and 64 children per App.
+    NSUInteger examinedNodes = 0;
     while (node != NULL) {
-        if (_appList.count >= 1000) break; // Review-14 B-F2 cap
+        if (_appList.count >= 1000 || examinedNodes >= 4096) break;
+        examinedNodes++;
         if (node->type == XML_ELEMENT_NODE
             && !xmlStrcmp(node->name, (xmlChar*)TAG_APP)) {
             xmlNodePtr appInfoNode = node->xmlChildrenNode;
@@ -111,7 +117,10 @@ static const char* TAG_APP_INSTALL_PATH = "AppInstallPath";
             // overwrite a first that was legitimately empty/0
             // or invalid UTF-8.
             BOOL seenTitle = NO, seenId = NO, seenHdr = NO, seenPath = NO;
+            NSUInteger examinedAppNodes = 0;
             while (appInfoNode != NULL) {
+                if (examinedAppNodes >= 64) break;
+                examinedAppNodes++;
                 if (appInfoNode->type != XML_ELEMENT_NODE) {
                     appInfoNode = appInfoNode->next;
                     continue;

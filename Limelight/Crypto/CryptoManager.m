@@ -217,6 +217,7 @@ static NSData* p12 = nil;
     return [[NSUserDefaults standardUserDefaults] dataForKey:item];
 #else
     NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+    if (paths.count == 0) return nil;
     NSString *documentsDirectory = [paths objectAtIndex:0];
     NSString *file = [documentsDirectory stringByAppendingPathComponent:item];
     return [NSData dataWithContentsOfFile:file];
@@ -235,27 +236,58 @@ static NSData* p12 = nil;
 // and to pre-existing files when the identity validates,
 // so existing installs are migrated without regenerating
 // (pairing preserved).
-+ (void) gpProtectIdentityFile:(NSString*)file {
-#if !TARGET_OS_TV
++ (BOOL) gpProtectIdentityFile:(NSString*)file {
+#if TARGET_OS_TV
+    return YES; // defaults store: nothing to protect
+#else
     NSURL *url = [NSURL fileURLWithPath:file];
     NSError *error = nil;
-    if (![url setResourceValue:@YES
-                        forKey:NSURLIsExcludedFromBackupKey
-                         error:&error]) {
+    BOOL excluded = [url setResourceValue:@YES
+                                   forKey:NSURLIsExcludedFromBackupKey
+                                    error:&error];
+    if (!excluded) {
         Log(LOG_W, @"CryptoManager: backup exclusion failed for %@: %@",
             file.lastPathComponent, error);
     }
     error = nil;
-    if (![[NSFileManager defaultManager]
+    BOOL protected = [[NSFileManager defaultManager]
             setAttributes:@{
                 NSFileProtectionKey:
                     NSFileProtectionCompleteUntilFirstUserAuthentication,
                 NSFilePosixPermissions: @(0600),
             }
-            ofItemAtPath:file error:&error]) {
+            ofItemAtPath:file error:&error];
+    if (!protected) {
         Log(LOG_W, @"CryptoManager: file protection failed for %@: %@",
             file.lastPathComponent, error);
     }
+    // Report failure: callers must not latch "validated"
+    // over an unprotected identity — the next call retries
+    // protection instead of never applying it this process.
+    return excluded && protected;
+#endif
+}
+
+// Protect every existing identity file; YES only if all
+// present files are protected+excluded. Missing files are
+// not a protection failure (generation creates them).
++ (BOOL) gpProtectExistingIdentityFiles {
+#if TARGET_OS_TV
+    return YES;
+#else
+    NSArray *paths = NSSearchPathForDirectoriesInDomains(
+        NSDocumentDirectory, NSUserDomainMask, YES);
+    if (paths.count == 0) return NO;
+    NSString *documentsDirectory = [paths objectAtIndex:0];
+    BOOL ok = YES;
+    for (NSString *item in @[@"client.crt", @"client.p12", @"client.key"]) {
+        NSString *file = [documentsDirectory
+            stringByAppendingPathComponent:item];
+        if ([[NSFileManager defaultManager] fileExistsAtPath:file]) {
+            ok = [CryptoManager gpProtectIdentityFile:file] && ok;
+        }
+    }
+    return ok;
 #endif
 }
 
@@ -270,8 +302,15 @@ static NSData* p12 = nil;
         && [[[NSUserDefaults standardUserDefaults] dataForKey:item] isEqualToData:data];
 #else
     NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+    if (paths.count == 0) return NO;
     NSString *documentsDirectory = [paths objectAtIndex:0];
     NSString *file = [documentsDirectory stringByAppendingPathComponent:item];
+    // Pre-protect the file being replaced: if the write
+    // fails, the old identity part must not sit unprotected
+    // / in backups in the meantime.
+    if ([[NSFileManager defaultManager] fileExistsAtPath:file]) {
+        [CryptoManager gpProtectIdentityFile:file];
+    }
     // Review-9 B-L5: atomic — a kill mid-write used to leave a
     // truncated identity file that wedged pairing/TLS forever.
     // Review-10 B-L1: the write result was ignored, so a failed
@@ -477,26 +516,22 @@ static NSData* p12 = nil;
         if (gpIdentityValidated) {
             return;
         }
+        // Pre-protect pre-existing identity files BEFORE
+        // validation/generation: even a corrupt set being
+        // replaced must not sit unprotected/in backups, and
+        // a valid set is migrated without regenerating.
+        BOOL protectedExisting =
+            [CryptoManager gpProtectExistingIdentityFiles];
         if ([CryptoManager keyPairExists]) {
-#if !TARGET_OS_TV
-            // Review-23 B4: migrate pre-existing identity
-            // files to protected + backup-excluded.
-            NSArray *paths = NSSearchPathForDirectoriesInDomains(
-                NSDocumentDirectory, NSUserDomainMask, YES);
-            NSString *documentsDirectory = [paths objectAtIndex:0];
-            for (NSString *item in @[@"client.crt", @"client.p12",
-                                     @"client.key"]) {
-                [CryptoManager gpProtectIdentityFile:
-                    [documentsDirectory
-                        stringByAppendingPathComponent:item]];
-            }
-#endif
             // Refresh the caches from the validated set — a
             // corrupt part read earlier may still be cached.
             cert = [CryptoManager readCryptoObject:@"client.crt"];
             p12 = [CryptoManager readCryptoObject:@"client.p12"];
             key = [CryptoManager readCryptoObject:@"client.key"];
-            gpIdentityValidated = YES;
+            // Latch only once protection actually applied;
+            // on failure the next call retries protection
+            // (identity stays usable, pairing preserved).
+            gpIdentityValidated = protectedExisting;
             return;
         }
         // Review-10 B-L1: check every write and verify the
@@ -529,7 +564,11 @@ static NSData* p12 = nil;
             key = keyData;
             if (wrote && [CryptoManager keyPairExists]) {
                 Log(LOG_I, @"Certificate created");
-                gpIdentityValidated = YES;
+                // Same latch rule: unprotected files retry
+                // protection next call, without regenerating
+                // (the existing-set branch above handles it).
+                gpIdentityValidated =
+                    [CryptoManager gpProtectExistingIdentityFiles];
                 return;
             }
             Log(LOG_E, @"Certificate identity did not persist as a matching set; regenerating");

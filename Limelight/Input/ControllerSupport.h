@@ -42,6 +42,18 @@
 + (void)gpKey:(short)keycode down:(BOOL)down modifier:(char)modifier
     nonNormalized:(BOOL)nonNormalized source:(NSString *)source;
 + (void)gpReleaseKeySource:(NSString *)source;
+// Review-24: release several key sources as one unwind in
+// global reverse press order (cleanup: physical + toolbar),
+// and defer a key-source release until every mouse button
+// is up (toolbar toggles reset on keyboard close must not
+// drop Ctrl before the mouse-up it is modifying).
++ (void)gpReleaseKeySources:(NSArray<NSString *> *)sources;
++ (void)gpReleaseKeySourceWhenMouseIdle:(NSString *)source;
+// Review-24: teardown takes over a parked release (cleanup
+// unwinds the source itself, in press order) — clearing
+// the park first stops the teardown mouse release from
+// flushing it early, ahead of the physical keys.
++ (void)gpClearPendingKeyReleasesForOwner:(id)owner;
 // Review-23 L2: toolbar key sources are registered to the
 // stream (ControllerSupport) that owns them, so cleanup can
 // release them AFTER every mouse source is torn down and
@@ -49,6 +61,10 @@
 // cannot release the new stream's toolbar keys.
 + (void)gpRegisterToolbarKeySource:(NSString *)source owner:(id)owner;
 + (void)gpReleaseToolbarKeysForOwner:(id)owner;
+// Review-24: unregister + return an owner's toolbar sources
+// so cleanup can unwind them together with the physical
+// keys in global reverse press order.
++ (NSArray<NSString *> *)gpToolbarKeySourcesForOwner:(id)owner;
 // Review-23 L1: relative cursor motion (relative touch,
 // GCMouse, X1) moves the host cursor without an absolute
 // position, so StreamView's indirect-pointer dedupe state
