@@ -2,8 +2,10 @@
 //  GPHomeViewController.swift
 //  GameParks
 //
-//  The design's Home: greeting, the live PC card, Continue Playing,
-//  "Jump back in" and "Your classics". Everything renders from
+//  The design's Home (v2.60): greeting, a small current-computer
+//  chip (tap = host switcher sheet), pinned favourite games and
+//  Continue Playing — no machine cards or full shelves here;
+//  those live in Library and Settings. Everything renders from
 //  GPSessionController's state; every tap navigates first and lets
 //  the destination screen load — nothing network-shaped ever sits
 //  in front of a push.
@@ -28,8 +30,6 @@ final class GPHomeViewController: GPBaseViewController {
     /// (scan + probe + app-list fetch) completes.
     private var refreshGeneration = 0
     private var railScrollViews: [UIScrollView] = []
-    /// Round-30: hosts shown in the switcher, by chip tag.
-    private var switcherHosts: [TemporaryHost] = []
     /// Review-6: the greeting label, refreshed on every rebuild —
     /// this tab root lives for the whole process, so a greeting
     /// computed once in viewDidLoad went stale across the day.
@@ -121,14 +121,10 @@ final class GPHomeViewController: GPBaseViewController {
         }
         renderingHost = host
 
-        dynamicStack.addArrangedSubview(hostCard(for: host))
-
-        // Round-30: multi-host switcher — selection used to be
-        // changeable only via Settings/Host pages and was
-        // forgotten on relaunch (now persisted in the session).
-        if session.hosts.count > 1 {
-            dynamicStack.addArrangedSubview(hostSwitcher(current: host))
-        }
+        // v2.60: the machine card and switcher rail are gone
+        // from Home — one small chip says which computer is
+        // current and opens the switcher sheet.
+        dynamicStack.addArrangedSubview(computerChipRow(for: host))
 
         switch host.pairState {
         case .paired:
@@ -146,8 +142,9 @@ final class GPHomeViewController: GPBaseViewController {
                 let message = GPMessageView()
                 message.configure(
                     title: "Not paired yet",
-                    message: "This PC is not paired yet. Tap the card above to pair — one PIN, entered once — and your games will appear here.",
-                    actionTitle: nil)
+                    message: "This PC is not paired yet. Open its page to pair — one PIN, entered once — and your games will appear here.",
+                    actionTitle: "Open PC page")
+                message.actionButton.addTarget(self, action: #selector(openSelectedHostPage), for: .touchUpInside)
                 dynamicStack.addArrangedSubview(message)
             }
         }
@@ -200,6 +197,23 @@ final class GPHomeViewController: GPBaseViewController {
             dynamicStack.addArrangedSubview(message)
         }
 
+        // v2.60: pinned favourites — the existing Favourite
+        // flag (game page switch, Library long-press) pins a
+        // game here. Tap streams and launches it directly.
+        let favourites = apps.filter { GPCatalog.isFavourite(host: host, app: $0) }
+        dynamicStack.addArrangedSubview(gpSectionHeader("Favourite games", subtitle: "Pinned by you"))
+        if favourites.isEmpty {
+            let message = GPMessageView()
+            message.configure(
+                title: "No favourites pinned yet",
+                message: "Long-press a game in Library, or turn on Favourite on its game page, and it will be pinned here for one-tap play.",
+                actionTitle: "Go to Library")
+            message.actionButton.addTarget(self, action: #selector(goToLibrary), for: .touchUpInside)
+            dynamicStack.addArrangedSubview(message)
+        } else {
+            dynamicStack.addArrangedSubview(rail(for: host, apps: favourites, seeAllFilter: "favourites"))
+        }
+
         // Continue playing: the most recently played game that's
         // still in the list.
         // Round-30: Desktop is not a game — it never belongs
@@ -214,58 +228,36 @@ final class GPHomeViewController: GPBaseViewController {
             dynamicStack.addArrangedSubview(gpSectionHeader("Continue playing"))
             dynamicStack.addArrangedSubview(heroCard(host: host, app: hero.app))
         }
-
-        let bigGames = apps.filter { !GPAppPrefs.isClassic(host: host, app: $0) && !GPCatalog.isDesktop($0) }
-        if !bigGames.isEmpty {
-            dynamicStack.addArrangedSubview(gpSectionHeader("Jump back in", subtitle: "Your big games"))
-            dynamicStack.addArrangedSubview(rail(for: host, apps: bigGames, seeAllFilter: "big"))
-        }
-
-        let classics = apps.filter { GPAppPrefs.isClassic(host: host, app: $0) }
-        if !classics.isEmpty {
-            dynamicStack.addArrangedSubview(gpSectionHeader("Your classics", subtitle: "Your own copies"))
-            dynamicStack.addArrangedSubview(rail(for: host, apps: classics, seeAllFilter: "classics"))
-        }
-
-        if let desktop = apps.first(where: { GPCatalog.isDesktop($0) }) {
-            let card = GPCardButton()
-            card.stack.addArrangedSubview(gpLabel("Stream Desktop", font: GPFont.display(17, weight: .bold), color: GPColor.textPrimary, lines: 1))
-            card.stack.addArrangedSubview(gpLabel("Your PC's desktop, on this phone", font: GPFont.body(13), color: GPColor.textSecondary, lines: 1))
-            card.addTarget(self, action: #selector(desktopCardTapped), for: .touchUpInside)
-            dynamicStack.addArrangedSubview(card)
-            _ = desktop
-        }
     }
 
-    private func hostSwitcher(current: TemporaryHost) -> UIView {
-        switcherHosts = GPSessionController.shared().hosts
-        let scroll = GPScrollView()
-        scroll.showsHorizontalScrollIndicator = false
-        railScrollViews.removeAll { $0.superview == nil }
-        railScrollViews.append(scroll) // rebuild waits for it too
-        let row = UIStackView()
+    /// v2.60: the small current-computer chip at the top of
+    /// Home. It replaces the machine card: name + live status
+    /// in one pill, tap opens the host switcher sheet (which
+    /// also carries Manage/Add routes, so nothing the card
+    /// offered is lost).
+    private func computerChipRow(for host: TemporaryHost) -> UIView {
+        let chip = GPGuardedButton(type: .system)
+        let dotColor = host.state == .online ? GPColor.success
+            : (host.state == .offline ? GPColor.danger : GPColor.warning)
+        let title = NSMutableAttributedString(
+            string: "●  ",
+            attributes: [.foregroundColor: dotColor,
+                         .font: GPFont.body(11, weight: .bold)])
+        title.append(NSAttributedString(
+            string: "\(host.gpDisplayName()) · \(gpHostStatusText(host))  ⌄",
+            attributes: [.foregroundColor: GPColor.textPrimary,
+                         .font: GPFont.body(13, weight: .semibold)]))
+        chip.setAttributedTitle(title, for: .normal)
+        chip.backgroundColor = GPColor.panelRaised
+        chip.layer.cornerRadius = 18
+        chip.contentEdgeInsets = UIEdgeInsets(top: 9, left: 14, bottom: 9, right: 14)
+        chip.accessibilityLabel = "Current computer: \(host.gpDisplayName()), \(gpHostStatusText(host))"
+        chip.accessibilityHint = "Double tap to switch computer"
+        chip.addTarget(self, action: #selector(computerChipTapped), for: .touchUpInside)
+        let row = UIStackView(arrangedSubviews: [chip, UIView()])
         row.axis = .horizontal
-        row.spacing = 8
-        row.translatesAutoresizingMaskIntoConstraints = false
-        scroll.addSubview(row)
-        for (index, candidate) in switcherHosts.enumerated() {
-            let chip = GPChipButton(title: candidate.gpDisplayName())
-            chip.tag = index
-            chip.chipSelected = candidate === current
-                || (!(candidate.uuid?.isEmpty ?? true) && candidate.uuid == current.uuid)
-            chip.addTarget(self, action: #selector(hostChipTapped(_:)), for: .touchUpInside)
-            row.addArrangedSubview(chip)
-        }
-        NSLayoutConstraint.activate([
-            row.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor),
-            row.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor),
-            row.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor),
-            row.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor),
-            row.heightAnchor.constraint(equalTo: scroll.frameLayoutGuide.heightAnchor),
-        ])
-        scroll.translatesAutoresizingMaskIntoConstraints = false
-        scroll.heightAnchor.constraint(equalToConstant: 52).isActive = true
-        return scroll
+        row.alignment = .center
+        return row
     }
 
     private func searchingView() -> UIView {
@@ -285,57 +277,6 @@ final class GPHomeViewController: GPBaseViewController {
         addButton.addTarget(self, action: #selector(addByAddressTapped), for: .touchUpInside)
         container.addArrangedSubview(addButton)
         return container
-    }
-
-    private func hostCard(for host: TemporaryHost) -> UIView {
-        let card = GPCardButton()
-
-        let dot = UIView()
-        dot.backgroundColor = host.state == .online ? GPColor.success
-            : (host.state == .offline ? GPColor.danger : GPColor.warning)
-        dot.layer.cornerRadius = 5
-        dot.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            dot.widthAnchor.constraint(equalToConstant: 10),
-            dot.heightAnchor.constraint(equalToConstant: 10),
-        ])
-
-        let nameLabel = gpLabel(host.gpDisplayName(), font: GPFont.display(18, weight: .bold), color: GPColor.textPrimary, lines: 2)
-        let titleRow = UIStackView(arrangedSubviews: [dot, nameLabel])
-        titleRow.axis = .horizontal
-        titleRow.alignment = .center
-        titleRow.spacing = 10
-        card.stack.addArrangedSubview(titleRow)
-
-        let statusText: String
-        switch (host.state, host.pairState) {
-        case (.online, .paired):
-            // A-48: claim "Home Wi-Fi" only when the address actually
-            // in use is the host's local address; otherwise stay neutral.
-            if let active = host.activeAddress, let local = host.localAddress, active == local {
-                statusText = "Online · Home Wi-Fi · Sunshine ready"
-            } else {
-                statusText = "Online · Sunshine ready"
-            }
-        case (.online, _):
-            statusText = "Online · Not paired — tap to pair"
-        case (.offline, _):
-            statusText = "Offline"
-        default:
-            statusText = "Connecting…"
-        }
-        card.stack.addArrangedSubview(gpLabel(statusText, font: GPFont.body(13), color: GPColor.textSecondary, lines: 2))
-
-        let session = GPSessionController.shared()
-        // Round-31: lastPingMs is age-gated in the session;
-        // label it Home only for a local connection.
-        if host.state == .online, session.lastPingMs(for: host) >= 0 {
-            let pingLabel = host.gpIsLocalConnection ? "Home ping" : "Ping"
-            card.stack.addArrangedSubview(gpLabel("\(pingLabel) \(session.lastPingMs(for: host)) ms", font: GPFont.body(12, weight: .semibold), color: GPColor.accent, lines: 1))
-        }
-
-        card.addTarget(self, action: #selector(hostCardTapped), for: .touchUpInside)
-        return card
     }
 
     private func heroCard(host: TemporaryHost, app: TemporaryApp) -> UIView {
@@ -474,6 +415,10 @@ final class GPHomeViewController: GPBaseViewController {
             poster.addTarget(self, action: #selector(posterTapped(_:)), for: .touchUpInside)
             poster.accessibilityIdentifier = key
             poster.appKey = key
+            // v2.60: tap plays; long-press offers the game
+            // page and unpinning without leaving Home.
+            poster.accessibilityHint = "Double tap to play. Long press for more options."
+            poster.addInteraction(UIContextMenuInteraction(delegate: self))
             row.addArrangedSubview(poster)
         }
 
@@ -505,8 +450,18 @@ final class GPHomeViewController: GPBaseViewController {
 
     // MARK: - Actions — navigation is always the first thing
 
+    @objc private func computerChipTapped() {
+        gpPresentHostSwitcher(from: self) { [weak self] in
+            self?.performContentRebuild()
+        }
+    }
+
+    @objc private func goToLibrary() {
+        tabBarController?.selectedIndex = 1
+    }
+
     @objc private func hostCardTapped() {
-        // B-16: open the host the card displays (the rendering
+        // B-16: open the host Home displays (the rendering
         // host, A-74), not whatever is selected at tap time.
         // Review-13 B-L11: …provided it is still a known host.
         guard let host = currentHost() else { return }
@@ -526,20 +481,6 @@ final class GPHomeViewController: GPBaseViewController {
               let app = GPAppPrefs.visibleApps(for: host).first(where: { GPCatalog.appKey(host: host, app: $0) == key })
         else { return }
         gpPushOnce(GPGameViewController(host: host, app: app)) // Review-13 B-L10
-    }
-
-    @objc private func hostChipTapped(_ sender: GPChipButton) {
-        guard switcherHosts.indices.contains(sender.tag) else { return }
-        let candidate = switcherHosts[sender.tag]
-        // Resolve against live membership before selecting.
-        let hosts = GPSessionController.shared().hosts
-        guard let host = hosts.first(where: { $0 === candidate
-            || (!(candidate.uuid?.isEmpty ?? true) && $0.uuid == candidate.uuid) })
-        else { requestContentRebuild(); return }
-        GPSessionController.shared().selectHost(host)
-        GPSessionController.shared().activateHost(host, userInitiated: false,
-                                                  skipFastPath: false, mayPair: false)
-        performContentRebuild()
     }
 
     /// Round-30: Play launches. If a different game is
@@ -570,24 +511,38 @@ final class GPHomeViewController: GPBaseViewController {
         }
     }
 
-    @objc private func desktopCardTapped() {
-        guard let host = currentHost(),
-              let desktop = GPAppPrefs.visibleApps(for: host).first(where: { GPCatalog.isDesktop($0) }) else { return }
-        // "Stream Desktop" streams; the resume/quit choice
-        // for another running game still goes via its page.
-        let running = GPSessionController.shared().runningApp(for: host)
-        if running == nil || GPCatalog.isDesktop(running!) {
-            gpPushOnce(GPConnectingViewController(host: host, app: desktop))
-        } else {
-            gpPushOnce(GPGameViewController(host: host, app: desktop))
-        }
-    }
-
+    /// v2.60: a pinned favourite plays on tap — the same
+    /// launch path (and running-game rule) as Continue
+    /// Playing's Play pill: straight into the stream, unless
+    /// a different game is running, where the game page owns
+    /// the resume/quit choice.
     @objc private func posterTapped(_ sender: GPPosterView) {
         guard let host = currentHost(), let key = sender.appKey,
               let app = GPAppPrefs.visibleApps(for: host).first(where: { GPCatalog.appKey(host: host, app: $0) == key })
         else { return }
+        let running = GPSessionController.shared().runningApp(for: host)
+        let runningID = running?.id ?? ""
+        let appID = app.id ?? ""
+        if running == nil || (!runningID.isEmpty && runningID == appID) {
+            gpPushOnce(GPConnectingViewController(host: host, app: app))
+        } else {
+            gpPushOnce(GPGameViewController(host: host, app: app))
+        }
+    }
+
+    private func openGamePage(appKey key: String) {
+        guard let host = currentHost(),
+              let app = GPAppPrefs.visibleApps(for: host).first(where: { GPCatalog.appKey(host: host, app: $0) == key })
+        else { return }
         gpPushOnce(GPGameViewController(host: host, app: app)) // Review-13 B-L10
+    }
+
+    private func unpinFavourite(appKey key: String) {
+        guard let host = currentHost(),
+              let app = GPAppPrefs.visibleApps(for: host).first(where: { GPCatalog.appKey(host: host, app: $0) == key })
+        else { return }
+        GPCatalog.setFavourite(false, host: host, app: app)
+        performContentRebuild()
     }
 
     @objc private func seeAllTapped(_ sender: GPPosterView) {
@@ -630,5 +585,211 @@ final class GPHomeViewController: GPBaseViewController {
         return hosts.first(where: { $0 === selected
             || (!((selected?.uuid)?.isEmpty ?? true) && $0.uuid == selected?.uuid) })
             ?? hosts.first
+    }
+}
+
+// MARK: - Favourite poster long-press (v2.60)
+
+extension GPHomeViewController: UIContextMenuInteractionDelegate {
+    func contextMenuInteraction(_ interaction: UIContextMenuInteraction,
+                                configurationForMenuAtLocation location: CGPoint)
+        -> UIContextMenuConfiguration? {
+        guard let poster = interaction.view as? GPPosterView,
+              let key = poster.appKey else { return nil }
+        return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
+            let openPage = UIAction(title: "Open game page",
+                                    image: UIImage(systemName: "info.circle")) { _ in
+                self?.openGamePage(appKey: key)
+            }
+            let unpin = UIAction(title: "Unpin from Home",
+                                 image: UIImage(systemName: "pin.slash"),
+                                 attributes: .destructive) { _ in
+                self?.unpinFavourite(appKey: key)
+            }
+            return UIMenu(children: [openPage, unpin])
+        }
+    }
+}
+
+// MARK: - Host status + switcher sheet (v2.60)
+
+/// One-line live status for a host, shared by the Home
+/// computer chip and the switcher sheet rows. Claims "Home
+/// Wi-Fi" only when the address in use is the local one
+/// (the old host card's A-48 rule).
+func gpHostStatusText(_ host: TemporaryHost) -> String {
+    switch (host.state, host.pairState) {
+    case (.online, .paired):
+        if let active = host.activeAddress, let local = host.localAddress, active == local {
+            return "Online · Home Wi-Fi"
+        }
+        return "Online"
+    case (.online, _):
+        return "Online · Not paired"
+    case (.offline, _):
+        return "Offline"
+    default:
+        return "Connecting…"
+    }
+}
+
+/// Present the host switcher sheet from a tab root (Home's
+/// computer chip, Settings' Switch computer row). Switching
+/// goes through the session's existing selected-host
+/// mechanism; `onSwitched` lets the presenter rebuild.
+/// Manage/Add dismiss the sheet first, then run on the
+/// presenter, so pushes/alerts never stack under the sheet.
+func gpPresentHostSwitcher(from presenter: GPBaseViewController,
+                           onSwitched: (() -> Void)? = nil) {
+    let sheet = GPHostSwitcherViewController()
+    sheet.onSwitched = onSwitched
+    sheet.onManageHost = { [weak presenter] host in
+        presenter?.gpPushOnce(GPHostViewController(host: host))
+    }
+    sheet.onAddByAddress = { [weak presenter] in
+        presenter?.presentAddByAddress()
+    }
+    sheet.modalPresentationStyle = .pageSheet
+    if let sheetController = sheet.sheetPresentationController {
+        sheetController.detents = [.medium(), .large()]
+        sheetController.prefersGrabberVisible = true
+    }
+    presenter.gpPresentOnce(sheet)
+}
+
+/// The switcher: every known computer with its live status,
+/// the current one marked; tap another to make it current.
+/// Manage (pairing/Wake) and Add-by-address ride along so
+/// Home needs no machine card to reach them.
+final class GPHostSwitcherViewController: GPBaseViewController {
+    var onSwitched: (() -> Void)?
+    var onManageHost: ((TemporaryHost) -> Void)?
+    var onAddByAddress: (() -> Void)?
+
+    private let dynamicStack = UIStackView()
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        contentStack.addArrangedSubview(makeHeader(
+            title: "Switch computer",
+            subtitle: "Home and Library follow the computer you pick"))
+        dynamicStack.axis = .vertical
+        dynamicStack.spacing = 10
+        contentStack.addArrangedSubview(dynamicStack)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(hostsChanged),
+            name: .GPHostsChanged, object: nil)
+        rebuildContent()
+    }
+
+    deinit { NotificationCenter.default.removeObserver(self) }
+
+    @objc private func hostsChanged() { requestContentRebuild() }
+
+    override func rebuildContent() {
+        dynamicStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        let session = GPSessionController.shared()
+        let current = gpCurrentHost()
+
+        if session.hosts.isEmpty {
+            let message = GPMessageView()
+            message.configure(
+                title: "No computer found yet",
+                message: "GameParks searches your home network by itself. Make sure your PC is on, Sunshine is running, and this phone is on the same Wi-Fi as the PC.",
+                actionTitle: nil)
+            dynamicStack.addArrangedSubview(message)
+        }
+
+        for host in session.hosts {
+            let isCurrent = current != nil
+                && (host === current
+                    || (!(host.uuid?.isEmpty ?? true) && host.uuid == current?.uuid))
+            let row = GPRow(showsChevron: false)
+            row.titleLabel.text = host.gpDisplayName()
+            var subtitle = gpHostStatusText(host)
+            // Age-/offline-gated in the session; local-only
+            // "Home" claim, as the old card and Stats do.
+            let ping = session.lastPingMs(for: host)
+            if host.state == .online, ping >= 0 {
+                subtitle += host.gpIsLocalConnection
+                    ? " · Home ping \(ping) ms" : " · Ping \(ping) ms"
+            }
+            row.subtitle = subtitle
+            row.valueLabel.text = isCurrent ? "Current" : "Switch"
+            if isCurrent { row.valueLabel.textColor = GPColor.accent }
+            row.hostUUID = host.uuid
+            row.host = host // Review-11 B-L2: carry the object
+            row.accessibilityHint = isCurrent
+                ? "This is the current computer"
+                : "Double tap to switch to this computer"
+            row.addTarget(self, action: #selector(hostRowTapped(_:)), for: .touchUpInside)
+            dynamicStack.addArrangedSubview(row)
+        }
+
+        if let current = current {
+            let manageRow = GPRow()
+            manageRow.titleLabel.text = "Manage \(current.gpDisplayName())"
+            manageRow.subtitle = "Pairing, Wake PC and more"
+            manageRow.hostUUID = current.uuid
+            manageRow.host = current
+            manageRow.addTarget(self, action: #selector(manageRowTapped(_:)), for: .touchUpInside)
+            dynamicStack.addArrangedSubview(manageRow)
+        }
+
+        let addRow = GPRow()
+        addRow.titleLabel.text = "Add a PC by address"
+        addRow.subtitle = "If yours doesn't appear by itself"
+        addRow.addTarget(self, action: #selector(addRowTapped), for: .touchUpInside)
+        dynamicStack.addArrangedSubview(addRow)
+    }
+
+    /// Re-resolve a row's host against live membership —
+    /// a PC removed since the sheet rendered must not be
+    /// selected or opened (Review-12 B-L4 rule).
+    private func liveHost(for row: GPRow) -> TemporaryHost? {
+        let hosts = GPSessionController.shared().hosts
+        if let uuid = row.hostUUID, !uuid.isEmpty {
+            return hosts.first(where: { $0.uuid == uuid })
+        }
+        if let carried = row.host {
+            return hosts.first(where: { $0 === carried })
+        }
+        return nil
+    }
+
+    @objc private func hostRowTapped(_ sender: GPRow) {
+        guard let host = liveHost(for: sender) else {
+            performContentRebuild()
+            return
+        }
+        let session = GPSessionController.shared()
+        session.selectHost(host)
+        // Same activation the old Home switcher chips used:
+        // probe/fetch the newly selected PC, never pair
+        // unprompted.
+        // TODO(group C, per-host settings): when the
+        // per-host settings bundle lands, apply the newly
+        // selected host's bundle here, right after
+        // selectHost — this is the one switch point both
+        // the Home chip and Settings route through.
+        session.activateHost(host, userInitiated: false,
+                             skipFastPath: false, mayPair: false)
+        let onSwitched = self.onSwitched
+        dismiss(animated: true) { onSwitched?() }
+    }
+
+    @objc private func manageRowTapped(_ sender: GPRow) {
+        guard let host = liveHost(for: sender) else {
+            performContentRebuild()
+            return
+        }
+        GPSessionController.shared().selectHost(host)
+        let onManageHost = self.onManageHost
+        dismiss(animated: true) { onManageHost?(host) }
+    }
+
+    @objc private func addRowTapped() {
+        let onAddByAddress = self.onAddByAddress
+        dismiss(animated: true) { onAddByAddress?() }
     }
 }

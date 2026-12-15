@@ -30,6 +30,19 @@ struct GPSessionRecord {
     /// sessions, not segments. Legacy records have no marker on
     /// disk and load as sessions.
     let countsAsSession: Bool
+    /// v2.60 session history: the PC the session ran on and
+    /// the stream quality sampled while it ran (5 s samples
+    /// from the stream screen, averaged). All optional —
+    /// records written before v2.60, and sessions too short
+    /// or too broken to sample, simply have none.
+    var hostName: String? = nil
+    var averageRttMs: Double? = nil
+    var averageFps: Double? = nil
+
+    /// Estimated streamed data for this record/segment.
+    var estimatedBytes: Double {
+        duration * Double(bitrateKbps) * 1000.0 / 8.0
+    }
 }
 
 @objc(GPStats) final class GPStats: NSObject {
@@ -47,6 +60,14 @@ struct GPSessionRecord {
         guard value.isFinite else { return nil }
         let now = Date().timeIntervalSince1970
         guard value >= 1_577_836_800, value <= now + 86_400 else { return nil }
+        return value
+    }
+    /// v2.60: a stored/sampled average outside any real
+    /// stream's range is corrupt — drop it, don't render it.
+    static func clampSample(_ value: Double?, max: Double) -> Double? {
+        guard let value = value, value.isFinite, value > 0, value <= max else {
+            return nil
+        }
         return value
     }
     static func clampAggregateSeconds(_ value: Double) -> TimeInterval {
@@ -132,6 +153,13 @@ struct GPSessionRecord {
 
     private var activeKey: String?
     private var activeName: String?
+    private var activeHostName: String?
+    // v2.60: running stream-quality sample totals for the
+    // active segment; averaged into the record it closes as.
+    private var sampleRttTotal: Double = 0
+    private var sampleRttCount: Int = 0
+    private var sampleFpsTotal: Double = 0
+    private var sampleFpsCount: Int = 0
     private var activeStart: Date?
     private var activeBitrateKbps: Int = 20000
     /// Review-10 B-L4: whether a segment of the active session
@@ -144,6 +172,7 @@ struct GPSessionRecord {
     // not count as playtime/session/last-played/data.
     private var pendingKey: String?
     private var pendingName: String?
+    private var pendingHostName: String?
     private var pendingBitrateKbps: Int = 20000
 
     // Monotonic accumulation (A-44): banked seconds plus the
@@ -189,7 +218,7 @@ struct GPSessionRecord {
 
     // MARK: - Recording
 
-    func beginSession(appKey: String, appName: String, bitrateKbps: Int) {
+    func beginSession(appKey: String, appName: String, hostName: String? = nil, bitrateKbps: Int) {
         discardPendingSession()
         // A-42: never silently overwrite a session in progress.
         if hasActiveSession {
@@ -197,6 +226,8 @@ struct GPSessionRecord {
         }
         activeKey = appKey
         activeName = appName
+        activeHostName = hostName
+        resetSamples()
         activeStart = Date()
         activeBitrateKbps = Self.clampBitrate(bitrateKbps)
         activeSessionRecorded = false
@@ -220,12 +251,13 @@ struct GPSessionRecord {
     /// until confirmPendingSession() — the stream screen
     /// calls it from connectionStarted (first video is on
     /// its way), so negotiation/failure time never counts.
-    @objc func beginPendingSession(appKey: String, appName: String, bitrateKbps: Int) {
+    @objc func beginPendingSession(appKey: String, appName: String, hostName: String?, bitrateKbps: Int) {
         if hasActiveSession {
             endSession()
         }
         pendingKey = appKey
         pendingName = appName
+        pendingHostName = hostName
         pendingBitrateKbps = Self.clampBitrate(bitrateKbps)
     }
 
@@ -238,9 +270,11 @@ struct GPSessionRecord {
         guard !hasActiveSession,
               let key = pendingKey, let name = pendingName else { return }
         let bitrate = pendingBitrateKbps
+        let hostName = pendingHostName
         pendingKey = nil
         pendingName = nil
-        beginSession(appKey: key, appName: name, bitrateKbps: bitrate)
+        pendingHostName = nil
+        beginSession(appKey: key, appName: name, hostName: hostName, bitrateKbps: bitrate)
     }
 
     /// The stream never connected (or ended before it did):
@@ -250,6 +284,40 @@ struct GPSessionRecord {
     @objc func discardPendingSession() {
         pendingKey = nil
         pendingName = nil
+        pendingHostName = nil
+    }
+
+    /// v2.60 session history: one stream-quality sample from
+    /// the stream screen (every 5 s while connected). A
+    /// negative value means that metric was unavailable for
+    /// this sample and is skipped, never averaged in as 0.
+    /// Samples with no confirmed session running are dropped,
+    /// so a late timer tick after End Stream records nothing.
+    @objc func recordStreamSample(rttMs: Double, fps: Double) {
+        guard hasActiveSession else { return }
+        if rttMs.isFinite, rttMs >= 0, rttMs <= 10_000 {
+            sampleRttTotal += rttMs
+            sampleRttCount += 1
+        }
+        if fps.isFinite, fps > 0, fps <= 480 {
+            sampleFpsTotal += fps
+            sampleFpsCount += 1
+        }
+    }
+
+    private func resetSamples() {
+        sampleRttTotal = 0
+        sampleRttCount = 0
+        sampleFpsTotal = 0
+        sampleFpsCount = 0
+    }
+
+    private var sampledAverageRttMs: Double? {
+        sampleRttCount > 0 ? sampleRttTotal / Double(sampleRttCount) : nil
+    }
+
+    private var sampledAverageFps: Double? {
+        sampleFpsCount > 0 ? sampleFpsTotal / Double(sampleFpsCount) : nil
     }
 
     /// Review-7: a stream-panel Apply & restart can change the
@@ -277,8 +345,12 @@ struct GPSessionRecord {
         if duration > 0 {
             appendRecord(GPSessionRecord(appKey: key, appName: name, start: start,
                                          duration: duration, bitrateKbps: activeBitrateKbps,
-                                         countsAsSession: !activeSessionRecorded))
+                                         countsAsSession: !activeSessionRecorded,
+                                         hostName: activeHostName,
+                                         averageRttMs: sampledAverageRttMs,
+                                         averageFps: sampledAverageFps))
             activeSessionRecorded = true
+            resetSamples()
         }
         activeStart = Date()
         activeBitrateKbps = newBitrate
@@ -302,9 +374,14 @@ struct GPSessionRecord {
         let duration = currentAccumulatedDuration()
         let bitrate = activeBitrateKbps
         let countsAsSession = !activeSessionRecorded
+        let hostName = activeHostName
+        let averageRttMs = sampledAverageRttMs
+        let averageFps = sampledAverageFps
         activeSessionRecorded = false
         activeKey = nil
         activeName = nil
+        activeHostName = nil
+        resetSamples()
         activeStart = nil
         activeAccumulated = 0
         activeStretchStartUptime = nil
@@ -320,7 +397,10 @@ struct GPSessionRecord {
         // on reconcile.
         appendRecord(GPSessionRecord(appKey: key, appName: name, start: start,
                                      duration: duration, bitrateKbps: bitrate,
-                                     countsAsSession: countsAsSession),
+                                     countsAsSession: countsAsSession,
+                                     hostName: hostName,
+                                     averageRttMs: averageRttMs,
+                                     averageFps: averageFps),
                      clearingActiveSession: true)
     }
 
@@ -346,7 +426,10 @@ struct GPSessionRecord {
             start: rawRecord.start,
             duration: Self.clampDuration(rawRecord.duration),
             bitrateKbps: Self.clampBitrate(rawRecord.bitrateKbps),
-            countsAsSession: rawRecord.countsAsSession)
+            countsAsSession: rawRecord.countsAsSession,
+            hostName: rawRecord.hostName.map { String($0.prefix(256)) },
+            averageRttMs: Self.clampSample(rawRecord.averageRttMs, max: 10_000),
+            averageFps: Self.clampSample(rawRecord.averageFps, max: 480))
         guard record.duration > 0, !record.appKey.isEmpty else {
             if clearingActiveSession {
                 UserDefaults.standard.removeObject(forKey: activeSessionKey)
@@ -373,7 +456,10 @@ struct GPSessionRecord {
                     start: record.start,
                     duration: record.duration,
                     bitrateKbps: record.bitrateKbps,
-                    countsAsSession: record.countsAsSession)
+                    countsAsSession: record.countsAsSession,
+                    hostName: record.hostName,
+                    averageRttMs: record.averageRttMs,
+                    averageFps: record.averageFps)
             }
         }
         // Dedupe: an exact repeat (same key, start,
@@ -475,12 +561,22 @@ struct GPSessionRecord {
     /// written before `accumulated` existed.
     private func persistActiveSession() {
         guard let key = activeKey, let name = activeName, let start = activeStart else { return }
-        let dict: [String: Any] = ["key": key, "name": name,
+        var dict: [String: Any] = ["key": key, "name": name,
                                    "start": start.timeIntervalSince1970,
                                    "heartbeat": Date().timeIntervalSince1970,
                                    "accumulated": currentAccumulatedDuration(),
                                    "recorded": activeSessionRecorded,
-                                   "bitrate": activeBitrateKbps]
+                                   "bitrate": activeBitrateKbps,
+                                   // v2.60: history fields ride the
+                                   // heartbeat too, so a crash mid-
+                                   // stream reconciles with them.
+                                   "rttTotal": sampleRttTotal,
+                                   "rttCount": sampleRttCount,
+                                   "fpsTotal": sampleFpsTotal,
+                                   "fpsCount": sampleFpsCount]
+        if let activeHostName = activeHostName {
+            dict["host"] = activeHostName
+        }
         UserDefaults.standard.set(dict, forKey: activeSessionKey)
         UserDefaults.standard.synchronize()
     }
@@ -526,10 +622,21 @@ struct GPSessionRecord {
             return
         }
         // Review-12 B-L14: atomic batch (see endSession).
+        let rttCount = dict["rttCount"] as? Int ?? 0
+        let fpsCount = dict["fpsCount"] as? Int ?? 0
         appendRecord(GPSessionRecord(appKey: key, appName: name,
                                      start: Date(timeIntervalSince1970: startTs),
                                      duration: duration, bitrateKbps: bitrate,
-                                     countsAsSession: !(dict["recorded"] as? Bool ?? false)),
+                                     countsAsSession: !(dict["recorded"] as? Bool ?? false),
+                                     hostName: (dict["host"] as? String).flatMap {
+                                         $0.count <= 1024 ? $0 : nil
+                                     },
+                                     averageRttMs: rttCount > 0
+                                         ? (dict["rttTotal"] as? Double).map { $0 / Double(rttCount) }
+                                         : nil,
+                                     averageFps: fpsCount > 0
+                                         ? (dict["fpsTotal"] as? Double).map { $0 / Double(fpsCount) }
+                                         : nil),
                      clearingActiveSession: true)
     }
 
@@ -667,7 +774,10 @@ struct GPSessionRecord {
                     start: record.start,
                     duration: record.duration,
                     bitrateKbps: record.bitrateKbps,
-                    countsAsSession: record.countsAsSession)
+                    countsAsSession: record.countsAsSession,
+                    hostName: record.hostName,
+                    averageRttMs: record.averageRttMs,
+                    averageFps: record.averageFps)
             }
             // Re-keying can surface an exact duplicate (the
             // same session recorded under both forms):
@@ -922,6 +1032,71 @@ struct GPSessionRecord {
         return (days, total)
     }
 
+    // MARK: - Session history (v2.60)
+
+    /// One entry per stream session for the Stats history
+    /// list, newest first, capped. Bitrate-change segments
+    /// merge back into the session they split from: duration
+    /// and estimated data sum, RTT/FPS average weighted by
+    /// segment duration. (The merged record's bitrate is the
+    /// duration-weighted mean, so estimatedBytes stays exact.)
+    /// Bounded by the record store itself (500 records /
+    /// 180 days) — older sessions live on only in the
+    /// lifetime aggregates.
+    func sessionHistory(limit: Int = 100) -> [GPSessionRecord] {
+        var merged: [GPSessionRecord] = []
+        for record in records.sorted(by: { $0.start < $1.start }) {
+            if record.countsAsSession || merged.isEmpty
+                || merged[merged.count - 1].appKey != record.appKey {
+                merged.append(record)
+                continue
+            }
+            let entry = merged.removeLast()
+            let totalDuration = entry.duration + record.duration
+            func weighted(_ a: Double?, _ b: Double?) -> Double? {
+                switch (a, b) {
+                case let (a?, b?):
+                    return (a * entry.duration + b * record.duration) / totalDuration
+                case let (a?, nil): return a
+                case let (nil, b?): return b
+                case (nil, nil): return nil
+                }
+            }
+            merged.append(GPSessionRecord(
+                appKey: entry.appKey, appName: entry.appName,
+                start: entry.start, duration: totalDuration,
+                bitrateKbps: Int(((Double(entry.bitrateKbps) * entry.duration
+                    + Double(record.bitrateKbps) * record.duration)
+                    / totalDuration).rounded()),
+                countsAsSession: true,
+                hostName: entry.hostName ?? record.hostName,
+                averageRttMs: weighted(entry.averageRttMs, record.averageRttMs),
+                averageFps: weighted(entry.averageFps, record.averageFps)))
+        }
+        return Array(merged.suffix(max(limit, 0)).reversed())
+    }
+
+    /// Playtime per calendar day for the last `days` days
+    /// (today last), for the Stats graph. Segments count
+    /// toward the day they started.
+    func playtimeByDay(lastDays days: Int) -> [(date: Date, seconds: TimeInterval)] {
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: Date())
+        let count = min(max(days, 1), 31)
+        var result: [(date: Date, seconds: TimeInterval)] = (0..<count).map { offset in
+            (date: calendar.date(byAdding: .day, value: offset - (count - 1), to: today) ?? today,
+             seconds: 0)
+        }
+        guard let firstDay = result.first?.date else { return result }
+        for record in records where record.start >= firstDay {
+            let day = calendar.startOfDay(for: record.start)
+            if let index = result.firstIndex(where: { $0.date == day }) {
+                result[index].seconds += record.duration
+            }
+        }
+        return result
+    }
+
     // MARK: - Persistence
 
     private func loadAggregates() {
@@ -1146,7 +1321,14 @@ struct GPSessionRecord {
                                    duration: validDuration,
                                    bitrateKbps: clampBitrate(bitrate),
                                    // Legacy records predate the marker: each is a session.
-                                   countsAsSession: dict["session"] as? Bool ?? true)
+                                   countsAsSession: dict["session"] as? Bool ?? true,
+                                   // v2.60 history fields; absent
+                                   // on every older record.
+                                   hostName: (dict["host"] as? String).flatMap {
+                                       $0.count <= 1024 ? String($0.prefix(256)) : nil
+                                   },
+                                   averageRttMs: clampSample(dict["rtt"] as? Double, max: 10_000),
+                                   averageFps: clampSample(dict["fps"] as? Double, max: 480))
         }
         // Dedupe exact repeats already on disk (see
         // appendRecord): first wins, order preserved.
@@ -1172,11 +1354,16 @@ struct GPSessionRecord {
     }
 
     private func save(synchronize: Bool = true) {
-        let raw: [[String: Any]] = records.map {
-            ["key": $0.appKey, "name": $0.appName,
-             "start": $0.start.timeIntervalSince1970,
-             "duration": $0.duration, "bitrate": $0.bitrateKbps,
-             "session": $0.countsAsSession]
+        let raw: [[String: Any]] = records.map { record in
+            var dict: [String: Any] = ["key": record.appKey, "name": record.appName,
+                                       "start": record.start.timeIntervalSince1970,
+                                       "duration": record.duration,
+                                       "bitrate": record.bitrateKbps,
+                                       "session": record.countsAsSession]
+            if let hostName = record.hostName { dict["host"] = hostName }
+            if let rtt = record.averageRttMs { dict["rtt"] = rtt }
+            if let fps = record.averageFps { dict["fps"] = fps }
+            return dict
         }
         UserDefaults.standard.set(raw, forKey: storageKey)
         if synchronize {

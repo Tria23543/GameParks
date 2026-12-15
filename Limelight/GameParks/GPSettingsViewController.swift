@@ -661,6 +661,14 @@ final class GPSettingsViewController: GPBaseViewController {
 
         // Hosts
         dynamicStack.addArrangedSubview(gpSectionHeader("Hosts"))
+        // v2.60: the same switcher sheet Home's computer
+        // chip opens. (Per-host settings bundle: group C —
+        // the switch point itself is in the sheet.)
+        let switchRow = GPRow()
+        switchRow.titleLabel.text = "Switch computer"
+        switchRow.subtitle = "Pick which PC Home and Library follow"
+        switchRow.addTarget(self, action: #selector(switchComputerTapped), for: .touchUpInside)
+        dynamicStack.addArrangedSubview(switchRow)
         for knownHost in session.hosts {
             let row = GPRow()
             row.titleLabel.text = knownHost.gpDisplayName()
@@ -755,6 +763,12 @@ final class GPSettingsViewController: GPBaseViewController {
 
     @objc private func addHostTapped() {
         presentAddByAddress()
+    }
+
+    @objc private func switchComputerTapped() {
+        gpPresentHostSwitcher(from: self) { [weak self] in
+            self?.performContentRebuild()
+        }
     }
 
     @objc private func cloudTapped() {

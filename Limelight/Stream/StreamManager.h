@@ -31,4 +31,10 @@
 
 - (NSString*) getStatsOverlayText;
 
+/// GameParks v2.60 session history: the same engine figures
+/// the stats overlay shows, as numbers for GPStats' per-
+/// session averages. Returns YES when at least one figure
+/// is available; an unavailable figure is set to -1.
+- (BOOL) gpGetStreamSampleRttMs:(double*)rttMs fps:(double*)fps;
+
 @end

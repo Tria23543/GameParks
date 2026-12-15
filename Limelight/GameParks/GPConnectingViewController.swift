@@ -821,6 +821,7 @@ final class GPConnectingViewController: GPBaseViewController {
         // counts no playtime/session/last-played/data.
         GPStats.shared.beginPendingSession(appKey: GPCatalog.appKey(host: host, app: app),
                                     appName: app.gpDisplayName(),
+                                    hostName: host.gpDisplayName(),
                                     bitrateKbps: settings?.bitrate?.intValue ?? 20000)
         GPSessionController.shared().noteStreamStarted()
     }

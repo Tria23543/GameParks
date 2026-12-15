@@ -357,4 +357,38 @@
     return [items componentsJoinedByString:@" | "];
 }
 
+// GameParks v2.60: numeric twin of getStatsOverlayText's
+// RTT/FPS items, from the identical engine sources, for
+// GPStats' session-history averages. -1 = unavailable.
+- (BOOL) gpGetStreamSampleRttMs:(double*)rttMs fps:(double*)fps {
+    if (rttMs != NULL) {
+        *rttMs = -1;
+    }
+    if (fps != NULL) {
+        *fps = -1;
+    }
+    if (!_connection) {
+        return NO;
+    }
+    BOOL haveSample = NO;
+    uint32_t rtt, variance;
+    if (LiGetEstimatedRttInfo(&rtt, &variance)) {
+        if (rttMs != NULL) {
+            *rttMs = rtt;
+        }
+        haveSample = YES;
+    }
+    video_stats_t stats;
+    if ([_connection getVideoStats:&stats]) {
+        float interval = stats.endTime - stats.startTime;
+        if (interval > 0 && stats.totalFrames > 0) {
+            if (fps != NULL) {
+                *fps = stats.totalFrames / interval;
+            }
+            haveSample = YES;
+        }
+    }
+    return haveSample;
+}
+
 @end

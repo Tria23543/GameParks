@@ -296,7 +296,7 @@ final class GPGameViewController: GPBaseViewController {
         dynamicStack.addArrangedSubview(gpSectionHeader("This game"))
         let favouriteRow = GPSwitchRow()
         favouriteRow.titleLabel.text = "Favourite"
-        favouriteRow.subtitle = "Show it under the Favourites filter in Library"
+        favouriteRow.subtitle = "Pin it on Home and under the Favourites filter in Library"
         favouriteRow.isOn = GPCatalog.isFavourite(host: host, app: app)
         favouriteRow.onToggle = { [weak self] isOn in
             guard let self = self else { return }

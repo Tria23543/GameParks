@@ -60,6 +60,12 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
     TemporarySettings *_settings;
     NSTimer *_inactivityTimer;
     NSTimer *_statsUpdateTimer;
+    // GameParks v2.60: session-history quality sampling
+    // (RTT/FPS every 5 s into GPStats) has started on this
+    // screen. The timer itself is block-based with a weak
+    // self and invalidates itself once this screen is torn
+    // down, so it needs no teardown-site invalidation.
+    BOOL _gpHistorySamplingStarted;
     UITapGestureRecognizer *_menuTapGestureRecognizer;
     UITapGestureRecognizer *_menuDoubleTapGestureRecognizer;
     UITapGestureRecognizer *_playPauseTapGestureRecognizer;
@@ -1421,6 +1427,27 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
         // pending stats session starts counting now (a
         // restart swap reconnecting is a no-op in GPStats).
         [[GPStats shared] confirmPendingSession];
+        // GameParks v2.60: sample stream quality for the
+        // Stats session history, whether or not the stats
+        // overlay is showing. Weak self: the timer never
+        // retains this screen and stops itself after
+        // teardown (a restart swap's new screen starts its
+        // own). GPStats drops samples with no session live.
+        if (!self->_gpHistorySamplingStarted) {
+            self->_gpHistorySamplingStarted = YES;
+            __weak typeof(self) weakSelf = self;
+            [NSTimer scheduledTimerWithTimeInterval:5.0 repeats:YES block:^(NSTimer *timer) {
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                if (strongSelf == nil || strongSelf->_gpTornDown) {
+                    [timer invalidate];
+                    return;
+                }
+                double rttMs = -1, fps = -1;
+                if ([strongSelf->_streamMan gpGetStreamSampleRttMs:&rttMs fps:&fps]) {
+                    [[GPStats shared] recordStreamSampleRttMs:rttMs fps:fps];
+                }
+            }];
+        }
         // Leave the spinner spinning until it's obscured by
         // the first frame of video.
         self->_stageLabel.hidden = YES;

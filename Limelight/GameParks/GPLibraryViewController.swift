@@ -616,7 +616,7 @@ final class GPLibraryViewController: GPBaseViewController {
             if !query.isEmpty {
                 emptyText = "No games match — try another search."
             } else if filter == .favourites {
-                emptyText = "No favourites yet — open a game and turn on Favourite."
+                emptyText = "No favourites yet — long-press a game to pin it on Home, or turn on Favourite on its game page."
             } else {
                 emptyText = "Nothing here yet."
             }
@@ -635,11 +635,19 @@ final class GPLibraryViewController: GPBaseViewController {
         for app in apps {
             let row = GPAppRow()
             let info = GPCatalog.info(for: app)
+            // v2.60: a pinned favourite says so in the list;
+            // long-press pins/unpins it on Home.
+            let isFavourite = GPCatalog.isFavourite(host: host, app: app)
+            let subtitle = isFavourite
+                ? ["★ Pinned on Home", info.sourceTag].compactMap { $0 }.joined(separator: " · ")
+                : info.sourceTag
             row.configure(name: app.gpDisplayName(),
-                          subtitle: info.sourceTag,
+                          subtitle: subtitle,
                           cover: GPCatalog.coverImage(for: app, host: host))
             row.accessibilityIdentifier = GPCatalog.appKey(host: host, app: app)
             row.appKey = GPCatalog.appKey(host: host, app: app)
+            row.accessibilityHint = "Double tap to open. Long press to pin or unpin on Home."
+            row.addInteraction(UIContextMenuInteraction(delegate: self))
             row.addTarget(self, action: #selector(appRowTapped(_:)), for: .touchUpInside)
             dynamicStack.addArrangedSubview(row)
         }
@@ -777,5 +785,44 @@ final class GPLibraryViewController: GPBaseViewController {
         // B-16: rendering host first, as in openHostPage.
         guard let host = currentActionHost() else { return }
         GPSessionController.shared().fetchAppList(for: host)
+    }
+
+    /// v2.60: pin/unpin a favourite on Home, resolved
+    /// against the live rendering host like every other
+    /// row action (A-74).
+    fileprivate func toggleFavourite(appKey key: String) {
+        guard let host = currentActionHost(),
+              let app = GPAppPrefs.visibleApps(for: host).first(where: { GPCatalog.appKey(host: host, app: $0) == key })
+        else { return }
+        GPCatalog.setFavourite(!GPCatalog.isFavourite(host: host, app: app),
+                               host: host, app: app)
+        performContentRebuild()
+    }
+
+    fileprivate func isFavourite(appKey key: String) -> Bool {
+        guard let host = currentActionHost(),
+              let app = GPAppPrefs.visibleApps(for: host).first(where: { GPCatalog.appKey(host: host, app: $0) == key })
+        else { return false }
+        return GPCatalog.isFavourite(host: host, app: app)
+    }
+}
+
+// MARK: - Pin/unpin long-press (v2.60)
+
+extension GPLibraryViewController: UIContextMenuInteractionDelegate {
+    func contextMenuInteraction(_ interaction: UIContextMenuInteraction,
+                                configurationForMenuAtLocation location: CGPoint)
+        -> UIContextMenuConfiguration? {
+        guard let row = interaction.view as? GPAppRow,
+              let key = row.appKey else { return nil }
+        let pinned = isFavourite(appKey: key)
+        return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
+            let toggle = UIAction(
+                title: pinned ? "Unpin from Home" : "Pin on Home",
+                image: UIImage(systemName: pinned ? "pin.slash" : "pin")) { _ in
+                self?.toggleFavourite(appKey: key)
+            }
+            return UIMenu(children: [toggle])
+        }
     }
 }
