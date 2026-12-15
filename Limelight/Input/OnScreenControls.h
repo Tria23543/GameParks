@@ -7,6 +7,7 @@
 //
 
 #import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
 
 @class ControllerSupport;
 @class StreamConfiguration;
@@ -60,4 +61,23 @@ typedef NS_ENUM(NSInteger, OnScreenControlsLevel) {
 // (artwork/ring/scale) the retired timer would have.
 - (void) gpInvalidatePulseTimers;
 
+// GameParks v2.60: controller position editor. Saved offsets
+// are fractions of the control area, per arrangement bucket
+// (Full/Simple x PS5/Xbox), in UserDefaults under
+// "GPControllerPositions.v1.<bucket>". They shift the same
+// centres + layer frames the draw and touch code read, so
+// hit-testing follows the moved artwork exactly, at any
+// opacity/size slider value. Editing works on a working
+// copy: Save persists every bucket touched, Cancel drops
+// it and the caller reloads (gpReloadPositions) to restore.
++ (instancetype) gpPreviewControlsWithView:(UIView*)view swapABXY:(BOOL)swapABXY NS_SWIFT_NAME(gpPreviewControls(view:swapABXY:));
+- (void) gpSetLevelRaw:(NSInteger)level;
+- (NSInteger) gpLevelRaw;
+- (void) gpBeginPositionEditing;
+- (void) gpEndPositionEditingSave:(BOOL)save NS_SWIFT_NAME(gpEndPositionEditing(save:));
+- (void) gpResetPositionEditing;
+- (void) gpReloadPositions;
+- (NSString* _Nullable) gpPositionGroupAtPoint:(CGPoint)point NS_SWIFT_NAME(gpPositionGroup(at:));
+- (CGPoint) gpPositionGroupCenter:(NSString*)group NS_SWIFT_NAME(gpPositionGroupCenter(_:));
+- (CGPoint) gpMovePositionGroup:(NSString*)group byDelta:(CGPoint)delta NS_SWIFT_NAME(gpMovePositionGroup(_:byDelta:));
 @end

@@ -16,3 +16,4 @@
 #import "DiscoveryManager.h"
 #import "AppAssetManager.h"
 #import "GPSessionController.h"
+#import "OnScreenControls.h" // v2.60 position-editor preview

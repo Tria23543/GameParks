@@ -22,6 +22,7 @@
 - (void)gpApplySizeTransforms;
 - (NSArray<CALayer*>*)gpAllControlLayers;
 - (BOOL)gpFrosted;
+- (void)gpApplyPositionOffsets; // v2.60 position editor
 @end
 
 #define UPDATE_BUTTON(x, y) (buttonFlags = \
@@ -136,6 +137,10 @@
     NSMutableDictionary<NSValue *, CALayer *> *_gpOpacityTwins;
     float _gpSizePercent; // v2.59, 100 = shipped layout
     float _gpStickOuterBase; // unscaled stick outer size
+    // v2.60 position editor working copy (bucket -> group ->
+    // [dx, dy] fractions); nil unless editing.
+    NSMutableDictionary* _gpEditOffsets;
+    BOOL _gpEditingPositions;
 }
 
 static const float EDGE_WIDTH = .05;
@@ -829,6 +834,12 @@ static float L3_Y;
             Log(LOG_W, @"Unknown on-screen controls level: %d", (int)_level);
             break;
     }
+    // v2.60: saved/editor position offsets shift centres +
+    // frames before the latch/resume logic below re-hit-tests
+    // still-down fingers, so resumed input lands on the moved
+    // controls. gpApplyOpacity at the end recomputes the
+    // size transforms from the shifted geometry.
+    [self gpApplyPositionOffsets];
     if (gpLatchUiPresent && (l3Set || r3Set)) {
         _l3Button.borderWidth = l3Set ? 2.0f : 0.0f;
         _r3Button.borderWidth = r3Set ? 2.0f : 0.0f;
@@ -1625,6 +1636,7 @@ static float L3_Y;
 }
 
 - (BOOL) handleTouchMovedEvent:touches {
+    if (_gpEditingPositions) return NO; // v2.60: editor drags send no game input
     [GPInputGate gpRefreshModalSuspension]; // Review-31: modal lag
     BOOL updated = false;
     BOOL buttonTouch = false;
@@ -1792,6 +1804,7 @@ static float L3_Y;
 }
 
 - (BOOL)handleTouchDownEvent:touches {
+    if (_gpEditingPositions) return NO; // v2.60: editor drags send no game input
     [GPInputGate gpRefreshModalSuspension]; // Review-31: modal lag
     BOOL updated = false;
     BOOL stickTouch = false;
@@ -2147,6 +2160,311 @@ static float L3_Y;
     NSMutableSet* unclaimed = [touches mutableCopy];
     [unclaimed minusSet:[self gpClaimedTouches]];
     return unclaimed;
+}
+
+// GameParks v2.60: controller position editor (see header).
+// Groups are the draggable units: the ABXY and D-pad clusters
+// move as one, sticks carry their background + inner cap,
+// shoulders/back/start/L3/R3 move singly. Offsets shift the
+// centre globals AND the layer frames together — every draw,
+// hit-test, dead-zone, stick-tracking and cluster-radius
+// path in this file reads one or the other, so input follows
+// the artwork exactly. Opacity twins are sublayers (follow
+// for free); size transforms are recomputed from the shifted
+// centres by gpApplyOpacity at the end of updateControls and
+// after each editor drag.
+- (NSString*) gpPositionBucketKey {
+    NSString* level = nil;
+    if (_level == OnScreenControlsLevelFull) level = @"full";
+    else if (_level == OnScreenControlsLevelSimple) level = @"simple";
+    else return nil; // Off/Auto keep their shipped geometry
+    return [NSString stringWithFormat:@"%@.%@", level,
+            _controllerLayout == 1 ? @"xbox" : @"ps5"];
+}
+
+- (NSDictionary*) gpPersistedOffsetsForBucket:(NSString*)bucket {
+    id stored = [[NSUserDefaults standardUserDefaults]
+        dictionaryForKey:[@"GPControllerPositions.v1."
+            stringByAppendingString:bucket]];
+    return [stored isKindOfClass:[NSDictionary class]] ? stored : @{};
+}
+
+// The offsets updateControls applies right now: the editor's
+// working copy while editing (loaded per bucket on first
+// visit, so switching PS5/Xbox or Full/Simple mid-edit keeps
+// each bucket's unsaved drags), the persisted copy otherwise.
+- (NSDictionary*) gpCurrentPositionOffsets {
+    NSString* bucket = [self gpPositionBucketKey];
+    if (bucket == nil) return @{};
+    if (!_gpEditingPositions) {
+        return [self gpPersistedOffsetsForBucket:bucket];
+    }
+    NSMutableDictionary* working = _gpEditOffsets[bucket];
+    if (working == nil) {
+        working = [NSMutableDictionary dictionary];
+        NSDictionary* persisted = [self gpPersistedOffsetsForBucket:bucket];
+        for (NSString* group in persisted) {
+            id pair = persisted[group];
+            if ([pair isKindOfClass:[NSArray class]]
+                && [pair count] == 2) {
+                working[group] = [pair mutableCopy];
+            }
+        }
+        _gpEditOffsets[bucket] = working;
+    }
+    return working;
+}
+
+- (NSArray<CALayer*>*) gpLayersForPositionGroup:(NSString*)group {
+    if ([group isEqualToString:@"abxy"]) {
+        return @[_frostAbxyBg, _aButton, _bButton, _xButton, _yButton];
+    } else if ([group isEqualToString:@"dpad"]) {
+        return @[_frostDpadBg, _upButton, _downButton, _leftButton, _rightButton];
+    } else if ([group isEqualToString:@"ls"]) {
+        return @[_leftStickBackground, _leftStick];
+    } else if ([group isEqualToString:@"rs"]) {
+        return @[_rightStickBackground, _rightStick];
+    } else if ([group isEqualToString:@"lb"]) {
+        return @[_l1Button];
+    } else if ([group isEqualToString:@"lt"]) {
+        return @[_l2Button];
+    } else if ([group isEqualToString:@"rb"]) {
+        return @[_r1Button];
+    } else if ([group isEqualToString:@"rt"]) {
+        return @[_r2Button];
+    } else if ([group isEqualToString:@"back"]) {
+        return @[_selectButton];
+    } else if ([group isEqualToString:@"start"]) {
+        return @[_startButton];
+    } else if ([group isEqualToString:@"l3"]) {
+        return @[_l3Button];
+    } else if ([group isEqualToString:@"r3"]) {
+        return @[_r3Button];
+    }
+    return @[];
+}
+
+- (CGPoint) gpPositionGroupCenter:(NSString*)group {
+    if ([group isEqualToString:@"abxy"]) return CGPointMake(BUTTON_CENTER_X, BUTTON_CENTER_Y);
+    if ([group isEqualToString:@"dpad"]) return CGPointMake(D_PAD_CENTER_X, D_PAD_CENTER_Y);
+    if ([group isEqualToString:@"ls"]) return CGPointMake(LS_CENTER_X, LS_CENTER_Y);
+    if ([group isEqualToString:@"rs"]) return CGPointMake(RS_CENTER_X, RS_CENTER_Y);
+    if ([group isEqualToString:@"lb"]) return CGPointMake(L1_X, L1_Y);
+    if ([group isEqualToString:@"lt"]) return CGPointMake(L2_X, L2_Y);
+    if ([group isEqualToString:@"rb"]) return CGPointMake(R1_X, R1_Y);
+    if ([group isEqualToString:@"rt"]) return CGPointMake(R2_X, R2_Y);
+    if ([group isEqualToString:@"back"]) return CGPointMake(SELECT_X, SELECT_Y);
+    if ([group isEqualToString:@"start"]) return CGPointMake(START_X, START_Y);
+    if ([group isEqualToString:@"l3"]) return CGPointMake(L3_X, L3_Y);
+    if ([group isEqualToString:@"r3"]) return CGPointMake(R3_X, R3_Y);
+    return CGPointZero;
+}
+
+- (BOOL) gpPositionGroupVisible:(NSString*)group {
+    for (CALayer* layer in [self gpLayersForPositionGroup:group]) {
+        if (layer.superlayer != nil) return YES;
+    }
+    return NO;
+}
+
+// Shift one group's centre globals and its on-screen layer
+// frames by the same delta. Hidden layers are skipped: their
+// frames are rewritten from the globals when next drawn, and
+// shifting a stale frame would accumulate across rebuilds.
+- (void) gpShiftPositionGroup:(NSString*)group dx:(float)dx dy:(float)dy {
+    if (dx == 0 && dy == 0) return;
+    if ([group isEqualToString:@"abxy"]) { BUTTON_CENTER_X += dx; BUTTON_CENTER_Y += dy; }
+    else if ([group isEqualToString:@"dpad"]) { D_PAD_CENTER_X += dx; D_PAD_CENTER_Y += dy; }
+    else if ([group isEqualToString:@"ls"]) { LS_CENTER_X += dx; LS_CENTER_Y += dy; }
+    else if ([group isEqualToString:@"rs"]) { RS_CENTER_X += dx; RS_CENTER_Y += dy; }
+    else if ([group isEqualToString:@"lb"]) { L1_X += dx; L1_Y += dy; }
+    else if ([group isEqualToString:@"lt"]) { L2_X += dx; L2_Y += dy; }
+    else if ([group isEqualToString:@"rb"]) { R1_X += dx; R1_Y += dy; }
+    else if ([group isEqualToString:@"rt"]) { R2_X += dx; R2_Y += dy; }
+    else if ([group isEqualToString:@"back"]) { SELECT_X += dx; SELECT_Y += dy; }
+    else if ([group isEqualToString:@"start"]) { START_X += dx; START_Y += dy; }
+    else if ([group isEqualToString:@"l3"]) { L3_X += dx; L3_Y += dy; }
+    else if ([group isEqualToString:@"r3"]) { R3_X += dx; R3_Y += dy; }
+    else return;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    for (CALayer* layer in [self gpLayersForPositionGroup:group]) {
+        if (layer.superlayer != nil) {
+            CGRect frame = layer.frame;
+            frame.origin.x += dx;
+            frame.origin.y += dy;
+            layer.frame = frame;
+        }
+    }
+    // The frosted guide is decorative and sits between BACK
+    // and START; keep it at their midpoint when either moves.
+    if (([group isEqualToString:@"back"] || [group isEqualToString:@"start"])
+        && _frostGuide.superlayer != nil) {
+        CGRect frame = _frostGuide.frame;
+        frame.origin.x = (SELECT_X + START_X) / 2 - frame.size.width / 2;
+        frame.origin.y = SELECT_Y - 4 - frame.size.height / 2;
+        _frostGuide.frame = frame;
+    }
+    [CATransaction commit];
+}
+
+- (void) gpApplyPositionOffsets {
+    NSDictionary* offsets = [self gpCurrentPositionOffsets];
+    if (offsets.count == 0
+        || _controlArea.size.width <= 0 || _controlArea.size.height <= 0) {
+        return;
+    }
+    for (NSString* group in offsets) {
+        id pair = offsets[group];
+        if (![pair isKindOfClass:[NSArray class]] || [pair count] != 2
+            || ![pair[0] isKindOfClass:[NSNumber class]]
+            || ![pair[1] isKindOfClass:[NSNumber class]]) {
+            continue;
+        }
+        float fx = [pair[0] floatValue];
+        float fy = [pair[1] floatValue];
+        if (!isfinite(fx) || !isfinite(fy)) continue;
+        fx = MIN(MAX(fx, -0.6f), 0.6f);
+        fy = MIN(MAX(fy, -0.6f), 0.6f);
+        [self gpShiftPositionGroup:group
+                                dx:fx * _controlArea.size.width
+                                dy:fy * _controlArea.size.height];
+    }
+}
+
++ (instancetype) gpPreviewControlsWithView:(UIView*)view swapABXY:(BOOL)swapABXY {
+    // Settings-side preview: no ControllerSupport, so nothing
+    // here can claim the input gate or send to a host; every
+    // send path messages the nil support/controller. The
+    // editor never forwards touches to the touch handlers.
+    OnScreenControls* controls = [[self alloc] initWithView:view
+                                             controllerSup:nil
+                                              streamConfig:nil];
+    controls->_swapABXY = swapABXY;
+    return controls;
+}
+
+- (void) gpSetLevelRaw:(NSInteger)level {
+    [self setLevel:(OnScreenControlsLevel)level];
+}
+
+- (NSInteger) gpLevelRaw {
+    return (NSInteger)_level;
+}
+
+- (void) gpBeginPositionEditing {
+    _gpEditOffsets = [NSMutableDictionary dictionary];
+    _gpEditingPositions = YES;
+    [self gpCurrentPositionOffsets]; // load the current bucket
+    // Rebuild once: clears any held input so nothing stays
+    // pressed on the host while dragging, and applies the
+    // working offsets (== persisted, so no visual jump).
+    if (_visible) {
+        [self updateControls];
+    }
+}
+
+- (void) gpEndPositionEditingSave:(BOOL)save {
+    if (save && _gpEditingPositions) {
+        NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
+        for (NSString* bucket in _gpEditOffsets) {
+            NSMutableDictionary* cleaned = [NSMutableDictionary dictionary];
+            NSDictionary* working = _gpEditOffsets[bucket];
+            for (NSString* group in working) {
+                NSArray* pair = working[group];
+                if ([pair count] == 2
+                    && (fabsf([pair[0] floatValue]) > 0.0005f
+                        || fabsf([pair[1] floatValue]) > 0.0005f)) {
+                    cleaned[group] = pair;
+                }
+            }
+            NSString* key = [@"GPControllerPositions.v1."
+                stringByAppendingString:bucket];
+            if (cleaned.count == 0) {
+                [defaults removeObjectForKey:key];
+            } else {
+                [defaults setObject:cleaned forKey:key];
+            }
+        }
+    }
+    _gpEditingPositions = NO;
+    _gpEditOffsets = nil;
+}
+
+- (void) gpResetPositionEditing {
+    NSString* bucket = [self gpPositionBucketKey];
+    if (bucket == nil || !_gpEditingPositions) return;
+    _gpEditOffsets[bucket] = [NSMutableDictionary dictionary];
+    if (_visible) {
+        [self updateControls];
+    }
+}
+
+- (void) gpReloadPositions {
+    if (_visible) {
+        [self updateControls];
+    }
+}
+
+- (NSString*) gpPositionGroupAtPoint:(CGPoint)point {
+    // Small singles first, clusters next, sticks last (their
+    // backgrounds are the largest targets and overlap least
+    // when checked after everything they might cover).
+    NSArray<NSString*>* order = @[@"lb", @"lt", @"rb", @"rt",
+                                  @"back", @"start", @"l3", @"r3",
+                                  @"abxy", @"dpad", @"ls", @"rs"];
+    for (NSString* group in order) {
+        for (CALayer* layer in [self gpLayersForPositionGroup:group]) {
+            if (layer.superlayer != nil
+                && [layer.presentationLayer hitTest:point] != nil) {
+                return group;
+            }
+        }
+    }
+    // Near miss: nearest visible centre within a finger's
+    // reach, so the small BACK/START pills are grabbable.
+    NSString* best = nil;
+    float bestDist = 72.0f;
+    for (NSString* group in order) {
+        if (![self gpPositionGroupVisible:group]) continue;
+        CGPoint centre = [self gpPositionGroupCenter:group];
+        float dist = hypotf(point.x - centre.x, point.y - centre.y);
+        if (dist < bestDist) {
+            bestDist = dist;
+            best = group;
+        }
+    }
+    return best;
+}
+
+- (CGPoint) gpMovePositionGroup:(NSString*)group byDelta:(CGPoint)delta {
+    if (!_gpEditingPositions || group == nil
+        || [self gpPositionBucketKey] == nil
+        || _controlArea.size.width <= 0 || _controlArea.size.height <= 0) {
+        return [self gpPositionGroupCenter:group];
+    }
+    // Keep the centre reachable on screen whatever the size
+    // slider does to the artwork around it.
+    CGPoint centre = [self gpPositionGroupCenter:group];
+    CGSize bounds = _view.bounds.size;
+    float dx = (float)delta.x;
+    float dy = (float)delta.y;
+    if (bounds.width > 56) {
+        dx = MIN(MAX(dx, 28.0f - centre.x), bounds.width - 28.0f - centre.x);
+    }
+    if (bounds.height > 56) {
+        dy = MIN(MAX(dy, 28.0f - centre.y), bounds.height - 28.0f - centre.y);
+    }
+    [self gpShiftPositionGroup:group dx:dx dy:dy];
+    NSMutableDictionary* working =
+        (NSMutableDictionary*)[self gpCurrentPositionOffsets];
+    NSArray* pair = working[group] ?: @[@0, @0];
+    working[group] = @[@([pair[0] floatValue] + dx / _controlArea.size.width),
+                       @([pair[1] floatValue] + dy / _controlArea.size.height)];
+    // Size-slider cluster spread derives from centres/frames;
+    // recompute so BACK/START/guide spread follows the drag.
+    [self gpApplySizeTransforms];
+    return [self gpPositionGroupCenter:group];
 }
 
 - (BOOL) isInDeadZone:(UITouch*) touch {

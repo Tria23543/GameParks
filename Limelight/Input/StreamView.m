@@ -16,6 +16,7 @@
 #import "AbsoluteTouchHandler.h"
 #import "KeyboardInputField.h"
 #include <stdatomic.h>
+#import <objc/runtime.h>
 
 static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
 
@@ -33,6 +34,10 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
 - (void)gpReseedIndirectShadowIfNeeded;
 - (void)gpFlushPendingMomentary;
 - (void)gpCheckModalPresentation;
+// v2.60 PC keyboard (defined below, used in showKeyboard).
+- (UIView*)gpPcKeyboardView;
+- (void)gpKeyboardTypeChanged:(UISegmentedControl*)sender;
+- (void)gpPcKeyboardResetState;
 @end
 
 // Review-4 A-L4: keystroke dispatch runs on one serial queue
@@ -217,6 +222,18 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
     BOOL hasUserInteracted;
     
     NSDictionary<NSString *, NSNumber *> *dictCodes;
+
+    // GameParks v2.60: full PC keyboard state (inputView).
+    UIView* _gpPcKeyboardView;
+    NSMutableArray<UIButton*>* _gpPcKeyButtons;
+    NSMutableSet<NSNumber*>* _gpPcLatchedMods; // one-shot
+    NSMutableSet<NSNumber*>* _gpPcLockedMods; // double-tap lock
+    NSMutableSet<NSNumber*>* _gpPcHeldMods; // finger down now
+    NSMutableSet<NSNumber*>* _gpPcModUsed; // chorded while held
+    NSMutableDictionary<NSNumber*, NSString*>* _gpPcModTapAction;
+    NSMutableDictionary<NSNumber*, NSNumber*>* _gpPcModLatchTime;
+    NSMutableDictionary<NSNumber*, NSNumber*>* _gpPcKeyDownMask;
+    BOOL _gpPcCapsOn;
 }
 
 + (dispatch_queue_t)gpKeyQueue {
@@ -1036,6 +1053,86 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
                                         && [onScreenControls getLevel] != OnScreenControlsLevelOff)];
 }
 
+// GameParks v2.60: live touchpad mode switch. The old
+// handler is cancelled + invalidated first so a drag/click
+// in flight cannot stick a mouse button across the swap;
+// then the controls level re-applies from settings exactly
+// as at stream start (absolute hides the pad, relative
+// restores the saved level).
+- (void) gpSetAbsoluteTouchMode:(BOOL)absolute
+              controllerSupport:(ControllerSupport*)controllerSupport {
+#if !TARGET_OS_TV
+    BOOL currentlyAbsolute =
+        [touchHandler isKindOfClass:[AbsoluteTouchHandler class]];
+    if (currentlyAbsolute != absolute) {
+        if ([touchHandler respondsToSelector:@selector(gpCancelCurrentGesture)]) {
+            [(id)touchHandler gpCancelCurrentGesture];
+        }
+        if ([touchHandler respondsToSelector:@selector(gpInvalidateTimers)]) {
+            [(id)touchHandler gpInvalidateTimers];
+        }
+        touchHandler = absolute
+            ? [[AbsoluteTouchHandler alloc] initWithView:self]
+            : [[RelativeTouchHandler alloc] initWithView:self];
+    }
+    [self gpApplyOnScreenControlsFromSettings:controllerSupport];
+#endif
+}
+
+// GameParks v2.60: position-editor forwarding. Layout/level
+// apply directly to the live controls for preview; the
+// presenter restores both from settings when the editor
+// closes (layout persists only on Save, by the presenter).
+- (void) gpBeginPositionEditing {
+#if !TARGET_OS_TV
+    [onScreenControls gpBeginPositionEditing];
+#endif
+}
+- (void) gpEndPositionEditingSave:(BOOL)save {
+#if !TARGET_OS_TV
+    [onScreenControls gpEndPositionEditingSave:save];
+#endif
+}
+- (void) gpResetPositionEditing {
+#if !TARGET_OS_TV
+    [onScreenControls gpResetPositionEditing];
+#endif
+}
+- (void) gpApplyEditorLayout:(NSInteger)layout level:(NSInteger)level {
+#if !TARGET_OS_TV
+    [onScreenControls setControllerLayout:MIN(MAX(layout, 0), 1)];
+    [onScreenControls gpSetLevelRaw:(level == 2 ? 2 : 3)];
+#endif
+}
+- (NSString*) gpPositionGroupAtPoint:(CGPoint)point {
+#if !TARGET_OS_TV
+    return [onScreenControls gpPositionGroupAtPoint:point];
+#else
+    return nil;
+#endif
+}
+- (CGPoint) gpPositionGroupCenter:(NSString*)group {
+#if !TARGET_OS_TV
+    return [onScreenControls gpPositionGroupCenter:group];
+#else
+    return CGPointZero;
+#endif
+}
+- (CGPoint) gpMovePositionGroup:(NSString*)group byDelta:(CGPoint)delta {
+#if !TARGET_OS_TV
+    return [onScreenControls gpMovePositionGroup:group byDelta:delta];
+#else
+    return CGPointZero;
+#endif
+}
+- (NSInteger) gpOnScreenControlsLevelRaw {
+#if !TARGET_OS_TV
+    return [onScreenControls gpLevelRaw];
+#else
+    return 0;
+#endif
+}
+
 - (CGSize) getVideoAreaSize {
     if (self.bounds.size.width > self.bounds.size.height * streamAspectRatio) {
         return CGSizeMake(self.bounds.size.height * streamAspectRatio, self.bounds.size.height);
@@ -1846,8 +1943,31 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
                 UIBarButtonItem *altBarButton = [self createButtonWithImageNamed:@"AltIcon.png" backgroundColor:[UIColor blackColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0xA4 isToggleable:YES];
                 UIBarButtonItem *deleteBarButton = [self createButtonWithImageNamed:@"DeleteIcon.png" backgroundColor:[UIColor blackColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0x2E isToggleable:NO];
                 UIBarButtonItem *flexibleSpace = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil];
-                
-                [customToolbarView setItems:[NSArray arrayWithObjects:doneBarButton, windowsBarButton, escapeBarButton, tabBarButton, shiftBarButton, controlBarButton, altBarButton, deleteBarButton, flexibleSpace, nil]];
+
+                // v2.60: Phone/PC keyboard toggle, same
+                // persisted choice as the stream menu. PC mode
+                // swaps in the full keyboard inputView and
+                // drops the now-redundant toolbar key buttons.
+                NSInteger gpKeyboardMode = MIN(MAX([[NSUserDefaults standardUserDefaults]
+                    integerForKey:@"GPKeyboardMode"], 0), 1);
+                UISegmentedControl *keyboardType = [[UISegmentedControl alloc]
+                    initWithItems:@[@"Phone", @"PC"]];
+                keyboardType.selectedSegmentIndex = gpKeyboardMode;
+                keyboardType.selectedSegmentTintColor =
+                    [UIColor colorWithRed:63.0/255 green:216.0/255 blue:242.0/255 alpha:1];
+                [keyboardType addTarget:self
+                                 action:@selector(gpKeyboardTypeChanged:)
+                       forControlEvents:UIControlEventValueChanged];
+                UIBarButtonItem *keyboardTypeItem = [[UIBarButtonItem alloc]
+                    initWithCustomView:keyboardType];
+                keyInputField.inputView = (gpKeyboardMode == 1)
+                    ? [self gpPcKeyboardView] : nil;
+
+                if (gpKeyboardMode == 1) {
+                    [customToolbarView setItems:@[doneBarButton, keyboardTypeItem, flexibleSpace]];
+                } else {
+                    [customToolbarView setItems:[NSArray arrayWithObjects:doneBarButton, keyboardTypeItem, windowsBarButton, escapeBarButton, tabBarButton, shiftBarButton, controlBarButton, altBarButton, deleteBarButton, flexibleSpace, nil]];
+                }
                 keyInputField.inputAccessoryView = customToolbarView;
 #endif
                 [keyInputField becomeFirstResponder];
@@ -1918,6 +2038,425 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
         [GPInputGate gpKey:keyCode down:NO modifier:0
             nonNormalized:NO source:source];
     });
+}
+
+// GameParks v2.60: full PC keyboard as the key field's
+// inputView (the phone keyboard stays the default; the
+// toolbar segmented control and the stream menu switch, and
+// the choice persists in "GPKeyboardMode"). Keys send Win32
+// VK codes through the same GPInputGate "toolbar:<view>"
+// source as the phone keyboard's toolbar toggles, so held
+// state replays across establishment/restart and cleanup
+// releases it exactly like a toolbar modifier. Modifiers
+// latch one-shot (tap Ctrl, tap C), double-tap locks, and
+// holding a modifier while tapping another key chords
+// without latching. Shift/Caps relabel the keys.
+- (UIColor*) gpPcKeyColor {
+    return [UIColor colorWithRed:23.0/255 green:27.0/255 blue:41.0/255 alpha:1];
+}
+- (UIColor*) gpPcAccentColor {
+    return [UIColor colorWithRed:63.0/255 green:216.0/255 blue:242.0/255 alpha:1];
+}
+
+- (NSDictionary*) gpPcKeySpec:(NSString*)label shifted:(NSString*)shifted
+                           vk:(int)vk weight:(float)weight
+                          mod:(int)mod extended:(BOOL)extended {
+    return @{@"label": label, @"shifted": shifted ?: label,
+             @"vk": @(vk), @"weight": @(weight),
+             @"mod": @(mod), @"ext": @(extended)};
+}
+
+- (NSArray<NSArray<NSDictionary*>*>*) gpPcKeyboardRows {
+    NSMutableArray* functionRow = [NSMutableArray array];
+    [functionRow addObject:[self gpPcKeySpec:@"Esc" shifted:nil vk:0x1B weight:1 mod:0 extended:NO]];
+    for (int i = 0; i < 12; i++) {
+        [functionRow addObject:[self gpPcKeySpec:
+            [NSString stringWithFormat:@"F%d", i + 1]
+            shifted:nil vk:0x70 + i weight:1 mod:0 extended:NO]];
+    }
+    [functionRow addObject:[self gpPcKeySpec:@"Del" shifted:nil vk:0x2E weight:1 mod:0 extended:YES]];
+    [functionRow addObject:[self gpPcKeySpec:@"Home" shifted:nil vk:0x24 weight:1 mod:0 extended:YES]];
+    [functionRow addObject:[self gpPcKeySpec:@"End" shifted:nil vk:0x23 weight:1 mod:0 extended:YES]];
+    [functionRow addObject:[self gpPcKeySpec:@"PgUp" shifted:nil vk:0x21 weight:1 mod:0 extended:YES]];
+    [functionRow addObject:[self gpPcKeySpec:@"PgDn" shifted:nil vk:0x22 weight:1 mod:0 extended:YES]];
+
+    NSArray* numberRow = @[
+        [self gpPcKeySpec:@"`" shifted:@"~" vk:0xC0 weight:1 mod:0 extended:NO],
+        [self gpPcKeySpec:@"1" shifted:@"!" vk:0x31 weight:1 mod:0 extended:NO],
+        [self gpPcKeySpec:@"2" shifted:@"@" vk:0x32 weight:1 mod:0 extended:NO],
+        [self gpPcKeySpec:@"3" shifted:@"#" vk:0x33 weight:1 mod:0 extended:NO],
+        [self gpPcKeySpec:@"4" shifted:@"$" vk:0x34 weight:1 mod:0 extended:NO],
+        [self gpPcKeySpec:@"5" shifted:@"%" vk:0x35 weight:1 mod:0 extended:NO],
+        [self gpPcKeySpec:@"6" shifted:@"^" vk:0x36 weight:1 mod:0 extended:NO],
+        [self gpPcKeySpec:@"7" shifted:@"&" vk:0x37 weight:1 mod:0 extended:NO],
+        [self gpPcKeySpec:@"8" shifted:@"*" vk:0x38 weight:1 mod:0 extended:NO],
+        [self gpPcKeySpec:@"9" shifted:@"(" vk:0x39 weight:1 mod:0 extended:NO],
+        [self gpPcKeySpec:@"0" shifted:@")" vk:0x30 weight:1 mod:0 extended:NO],
+        [self gpPcKeySpec:@"-" shifted:@"_" vk:0xBD weight:1 mod:0 extended:NO],
+        [self gpPcKeySpec:@"=" shifted:@"+" vk:0xBB weight:1 mod:0 extended:NO],
+        [self gpPcKeySpec:@"⌫" shifted:nil vk:0x08 weight:2 mod:0 extended:NO],
+    ];
+
+    NSMutableArray* topRow = [NSMutableArray array];
+    [topRow addObject:[self gpPcKeySpec:@"Tab" shifted:nil vk:0x09 weight:1.5 mod:0 extended:NO]];
+    for (NSString* letter in @[@"Q",@"W",@"E",@"R",@"T",@"Y",@"U",@"I",@"O",@"P"]) {
+        [topRow addObject:[self gpPcKeySpec:letter.lowercaseString
+            shifted:letter vk:[letter characterAtIndex:0]
+            weight:1 mod:0 extended:NO]];
+    }
+    [topRow addObject:[self gpPcKeySpec:@"[" shifted:@"{" vk:0xDB weight:1 mod:0 extended:NO]];
+    [topRow addObject:[self gpPcKeySpec:@"]" shifted:@"}" vk:0xDD weight:1 mod:0 extended:NO]];
+    [topRow addObject:[self gpPcKeySpec:@"\\" shifted:@"|" vk:0xDC weight:1.5 mod:0 extended:NO]];
+
+    NSMutableArray* homeRow = [NSMutableArray array];
+    [homeRow addObject:[self gpPcKeySpec:@"Caps" shifted:nil vk:0x14 weight:1.75 mod:0 extended:NO]];
+    for (NSString* letter in @[@"A",@"S",@"D",@"F",@"G",@"H",@"J",@"K",@"L"]) {
+        [homeRow addObject:[self gpPcKeySpec:letter.lowercaseString
+            shifted:letter vk:[letter characterAtIndex:0]
+            weight:1 mod:0 extended:NO]];
+    }
+    [homeRow addObject:[self gpPcKeySpec:@";" shifted:@":" vk:0xBA weight:1 mod:0 extended:NO]];
+    [homeRow addObject:[self gpPcKeySpec:@"'" shifted:@"\"" vk:0xDE weight:1 mod:0 extended:NO]];
+    [homeRow addObject:[self gpPcKeySpec:@"Enter" shifted:nil vk:0x0D weight:2.25 mod:0 extended:NO]];
+
+    NSMutableArray* bottomRow = [NSMutableArray array];
+    [bottomRow addObject:[self gpPcKeySpec:@"Shift" shifted:nil vk:0xA0 weight:2.25 mod:MODIFIER_SHIFT extended:NO]];
+    for (NSString* letter in @[@"Z",@"X",@"C",@"V",@"B",@"N",@"M"]) {
+        [bottomRow addObject:[self gpPcKeySpec:letter.lowercaseString
+            shifted:letter vk:[letter characterAtIndex:0]
+            weight:1 mod:0 extended:NO]];
+    }
+    [bottomRow addObject:[self gpPcKeySpec:@"," shifted:@"<" vk:0xBC weight:1 mod:0 extended:NO]];
+    [bottomRow addObject:[self gpPcKeySpec:@"." shifted:@">" vk:0xBE weight:1 mod:0 extended:NO]];
+    [bottomRow addObject:[self gpPcKeySpec:@"/" shifted:@"?" vk:0xBF weight:1 mod:0 extended:NO]];
+    [bottomRow addObject:[self gpPcKeySpec:@"Shift" shifted:nil vk:0xA1 weight:1.75 mod:MODIFIER_SHIFT extended:YES]];
+    [bottomRow addObject:[self gpPcKeySpec:@"↑" shifted:nil vk:0x26 weight:1 mod:0 extended:YES]];
+
+    NSArray* spaceRow = @[
+        [self gpPcKeySpec:@"Ctrl" shifted:nil vk:0xA2 weight:1.25 mod:MODIFIER_CTRL extended:NO],
+        [self gpPcKeySpec:@"Win" shifted:nil vk:0x5B weight:1.25 mod:MODIFIER_META extended:YES],
+        [self gpPcKeySpec:@"Alt" shifted:nil vk:0xA4 weight:1.25 mod:MODIFIER_ALT extended:NO],
+        [self gpPcKeySpec:@"Space" shifted:nil vk:0x20 weight:5 mod:0 extended:NO],
+        [self gpPcKeySpec:@"Alt" shifted:nil vk:0xA5 weight:1 mod:MODIFIER_ALT extended:YES],
+        [self gpPcKeySpec:@"Menu" shifted:nil vk:0x5D weight:1 mod:0 extended:YES],
+        [self gpPcKeySpec:@"Ctrl" shifted:nil vk:0xA3 weight:1.25 mod:MODIFIER_CTRL extended:YES],
+        [self gpPcKeySpec:@"←" shifted:nil vk:0x25 weight:1 mod:0 extended:YES],
+        [self gpPcKeySpec:@"↓" shifted:nil vk:0x28 weight:1 mod:0 extended:YES],
+        [self gpPcKeySpec:@"→" shifted:nil vk:0x27 weight:1 mod:0 extended:YES],
+    ];
+
+    return @[functionRow, numberRow, topRow, homeRow, bottomRow, spaceRow];
+}
+
+- (UIView*) gpPcKeyboardView {
+    if (_gpPcKeyboardView != nil) {
+        return _gpPcKeyboardView;
+    }
+    _gpPcLatchedMods = [NSMutableSet set];
+    _gpPcLockedMods = [NSMutableSet set];
+    _gpPcHeldMods = [NSMutableSet set];
+    _gpPcModUsed = [NSMutableSet set];
+    _gpPcModTapAction = [NSMutableDictionary dictionary];
+    _gpPcModLatchTime = [NSMutableDictionary dictionary];
+    _gpPcKeyDownMask = [NSMutableDictionary dictionary];
+    _gpPcKeyButtons = [NSMutableArray array];
+
+    UIView* keyboard = [[UIView alloc] initWithFrame:
+        CGRectMake(0, 0, self.bounds.size.width, 252)];
+    keyboard.backgroundColor =
+        [UIColor colorWithRed:5.0/255 green:6.0/255 blue:10.0/255 alpha:1];
+    keyboard.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+
+    UIStackView* rowsStack = [[UIStackView alloc] init];
+    rowsStack.axis = UILayoutConstraintAxisVertical;
+    rowsStack.spacing = 4;
+    rowsStack.distribution = UIStackViewDistributionFill;
+    rowsStack.alignment = UIStackViewAlignmentFill;
+    rowsStack.translatesAutoresizingMaskIntoConstraints = NO;
+    [keyboard addSubview:rowsStack];
+    [NSLayoutConstraint activateConstraints:@[
+        [rowsStack.topAnchor constraintEqualToAnchor:keyboard.topAnchor constant:6],
+        [rowsStack.bottomAnchor constraintEqualToAnchor:keyboard.safeAreaLayoutGuide.bottomAnchor constant:-6],
+        [rowsStack.leadingAnchor constraintEqualToAnchor:keyboard.safeAreaLayoutGuide.leadingAnchor constant:6],
+        [rowsStack.trailingAnchor constraintEqualToAnchor:keyboard.safeAreaLayoutGuide.trailingAnchor constant:-6],
+    ]];
+
+    NSArray<NSArray<NSDictionary*>*>* rows = [self gpPcKeyboardRows];
+    NSArray<NSNumber*>* rowWeights = @[@0.8, @1, @1, @1, @1, @1];
+    float totalRowWeight = 5.8f;
+    for (NSUInteger r = 0; r < rows.count; r++) {
+        UIStackView* rowStack = [[UIStackView alloc] init];
+        rowStack.axis = UILayoutConstraintAxisHorizontal;
+        rowStack.spacing = 4;
+        rowStack.distribution = UIStackViewDistributionFill;
+        rowStack.alignment = UIStackViewAlignmentFill;
+        [rowsStack addArrangedSubview:rowStack];
+        NSLayoutConstraint* rowHeight = [rowStack.heightAnchor
+            constraintEqualToAnchor:rowsStack.heightAnchor
+            multiplier:[rowWeights[r] floatValue] / totalRowWeight
+            constant:-4];
+        rowHeight.priority = UILayoutPriorityDefaultHigh;
+        rowHeight.active = YES;
+
+        float totalWeight = 0;
+        for (NSDictionary* spec in rows[r]) {
+            totalWeight += [spec[@"weight"] floatValue];
+        }
+        for (NSDictionary* spec in rows[r]) {
+            UIButton* key = [UIButton buttonWithType:UIButtonTypeCustom];
+            [key setTitle:spec[@"label"] forState:UIControlStateNormal];
+            [key setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+            key.titleLabel.font = [UIFont systemFontOfSize:15
+                weight:UIFontWeightSemibold];
+            key.titleLabel.adjustsFontSizeToFitWidth = YES;
+            key.titleLabel.minimumScaleFactor = 0.55;
+            key.titleLabel.numberOfLines = 1;
+            key.backgroundColor = [self gpPcKeyColor];
+            key.layer.cornerRadius = 6;
+            key.accessibilityLabel = spec[@"label"];
+            objc_setAssociatedObject(key, "gpPcSpec", spec,
+                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            [key addTarget:self action:@selector(gpPcKeyDown:)
+                forControlEvents:UIControlEventTouchDown];
+            [key addTarget:self action:@selector(gpPcKeyUp:)
+                forControlEvents:UIControlEventTouchUpInside
+                    | UIControlEventTouchUpOutside
+                    | UIControlEventTouchCancel];
+            [rowStack addArrangedSubview:key];
+            NSLayoutConstraint* keyWidth = [key.widthAnchor
+                constraintEqualToAnchor:rowStack.widthAnchor
+                multiplier:[spec[@"weight"] floatValue] / totalWeight
+                constant:-4];
+            keyWidth.priority = UILayoutPriorityDefaultHigh;
+            keyWidth.active = YES;
+            [_gpPcKeyButtons addObject:key];
+        }
+    }
+    _gpPcKeyboardView = keyboard;
+    [self gpPcRefreshKeyVisuals];
+    return keyboard;
+}
+
+- (char) gpPcModifierMask {
+    char mask = 0;
+    NSMutableSet<NSNumber*>* active = [NSMutableSet set];
+    [active unionSet:_gpPcLatchedMods];
+    [active unionSet:_gpPcLockedMods];
+    [active unionSet:_gpPcHeldMods];
+    for (UIButton* key in _gpPcKeyButtons) {
+        NSDictionary* spec = objc_getAssociatedObject(key, "gpPcSpec");
+        if ([active containsObject:spec[@"vk"]]) {
+            mask |= (char)[spec[@"mod"] intValue];
+        }
+    }
+    return mask;
+}
+
+- (void) gpPcRefreshKeyVisuals {
+    BOOL shiftActive = ([self gpPcModifierMask] & MODIFIER_SHIFT) != 0;
+    for (UIButton* key in _gpPcKeyButtons) {
+        NSDictionary* spec = objc_getAssociatedObject(key, "gpPcSpec");
+        int vk = [spec[@"vk"] intValue];
+        BOOL isLetter = vk >= 0x41 && vk <= 0x5A;
+        BOOL shifted = isLetter ? (shiftActive != _gpPcCapsOn) : shiftActive;
+        [key setTitle:(shifted ? spec[@"shifted"] : spec[@"label"])
+             forState:UIControlStateNormal];
+        BOOL latched = [_gpPcLatchedMods containsObject:@(vk)]
+            || [_gpPcLockedMods containsObject:@(vk)]
+            || (vk == 0x14 && _gpPcCapsOn);
+        BOOL held = [_gpPcHeldMods containsObject:@(vk)]
+            || _gpPcKeyDownMask[@(vk)] != nil;
+        if (latched) {
+            key.backgroundColor = [self gpPcAccentColor];
+            [key setTitleColor:
+                [UIColor colorWithRed:4.0/255 green:34.0/255 blue:43.0/255 alpha:1]
+                forState:UIControlStateNormal];
+        } else if (held) {
+            key.backgroundColor =
+                [UIColor colorWithRed:35.0/255 green:42.0/255 blue:61.0/255 alpha:1];
+            [key setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+        } else {
+            key.backgroundColor = [self gpPcKeyColor];
+            [key setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+        }
+    }
+}
+
+- (NSString*) gpPcKeySource {
+    return [NSString stringWithFormat:@"toolbar:%p", self];
+}
+
+- (void) gpPcSendKey:(int)vk down:(BOOL)down modifier:(char)modifier {
+    [GPInputGate gpKey:(short)(0x8000 | vk) down:down modifier:modifier
+        nonNormalized:NO source:[self gpPcKeySource]];
+    if (down) {
+        [keysDown addObject:@(vk)];
+    } else {
+        [keysDown removeObject:@(vk)];
+    }
+}
+
+// Release one-shot latched modifiers after a normal key
+// completes; locked modifiers stay until tapped off.
+- (void) gpPcReleaseLatchedMods {
+    for (NSNumber* vkNum in [_gpPcLatchedMods copy]) {
+        int vk = [vkNum intValue];
+        char mask = 0;
+        for (UIButton* key in _gpPcKeyButtons) {
+            NSDictionary* spec = objc_getAssociatedObject(key, "gpPcSpec");
+            if ([spec[@"vk"] intValue] == vk) {
+                mask = (char)[spec[@"mod"] intValue]
+                    | ([spec[@"ext"] boolValue] ? MODIFIER_EXTENDED : 0);
+                break;
+            }
+        }
+        [self gpPcSendKey:vk down:NO modifier:mask];
+    }
+    [_gpPcLatchedMods removeAllObjects];
+}
+
+- (void) gpPcKeyboardResetState {
+    [_gpPcLatchedMods removeAllObjects];
+    [_gpPcLockedMods removeAllObjects];
+    [_gpPcHeldMods removeAllObjects];
+    [_gpPcModUsed removeAllObjects];
+    [_gpPcModTapAction removeAllObjects];
+    [_gpPcKeyDownMask removeAllObjects];
+    [self gpPcRefreshKeyVisuals];
+}
+
+- (void) gpPcKeyDown:(UIButton*)sender {
+    [self gpCheckModalPresentation]; // Review-31: modal lag
+    if (![GPInputGate gpIsOwner:_gpControllerSupport]
+        || _gpInputSuspendedApplied) {
+        return;
+    }
+    [self gpCancelPaste]; // live input cancels a paste
+    NSDictionary* spec = objc_getAssociatedObject(sender, "gpPcSpec");
+    int vk = [spec[@"vk"] intValue];
+    int mod = [spec[@"mod"] intValue];
+    char extBit = [spec[@"ext"] boolValue] ? MODIFIER_EXTENDED : 0;
+
+    if (vk == 0x14) { // Caps Lock toggles on the host
+        _gpPcCapsOn = !_gpPcCapsOn;
+        if ([GPInputGate gpIsEstablished]) {
+            [self gpPcSendKey:vk down:YES modifier:0];
+            [self gpPcSendKey:vk down:NO modifier:0];
+        } else {
+            [self gpDispatchToolbarMomentary:(short)vk];
+        }
+        [self gpPcRefreshKeyVisuals];
+        return;
+    }
+    if (mod != 0) {
+        NSNumber* vkNum = @(vk);
+        if ([_gpPcLockedMods containsObject:vkNum]
+            || [_gpPcLatchedMods containsObject:vkNum]) {
+            // Second tap: a quick one locks a one-shot latch;
+            // any other second tap clears latch/lock on lift.
+            NSTimeInterval latchedAt =
+                [_gpPcModLatchTime[vkNum] doubleValue];
+            BOOL quickRelatch = [_gpPcLatchedMods containsObject:vkNum]
+                && latchedAt > 0
+                && [NSDate timeIntervalSinceReferenceDate] - latchedAt < 0.35;
+            _gpPcModTapAction[vkNum] = quickRelatch ? @"lock" : @"clear";
+            [_gpPcHeldMods addObject:vkNum];
+            [self gpPcRefreshKeyVisuals];
+            return;
+        }
+        [_gpPcHeldMods addObject:vkNum];
+        [_gpPcModUsed removeObject:vkNum];
+        [self gpPcSendKey:vk down:YES modifier:(char)mod | extBit];
+        [self gpPcRefreshKeyVisuals];
+        return;
+    }
+    // Normal key: held modifiers chord with it.
+    [_gpPcModUsed unionSet:_gpPcHeldMods];
+    char mask = [self gpPcModifierMask] | extBit;
+    if ([GPInputGate gpIsEstablished]) {
+        _gpPcKeyDownMask[@(vk)] = @(mask);
+        [self gpPcSendKey:vk down:YES modifier:mask];
+    } else {
+        // Pre-establishment tap: queue the momentary pair
+        // like a toolbar tap instead of losing it (a held
+        // key still records through the gate if latched
+        // modifiers are involved — those already sent).
+        _gpPcKeyDownMask[@(vk)] = @(-1);
+    }
+    [self gpPcRefreshKeyVisuals];
+}
+
+- (void) gpPcKeyUp:(UIButton*)sender {
+    NSDictionary* spec = objc_getAssociatedObject(sender, "gpPcSpec");
+    int vk = [spec[@"vk"] intValue];
+    int mod = [spec[@"mod"] intValue];
+    char extBit = [spec[@"ext"] boolValue] ? MODIFIER_EXTENDED : 0;
+    NSNumber* vkNum = @(vk);
+
+    if (vk == 0x14) {
+        return; // Caps acted on touch-down
+    }
+    if (mod != 0) {
+        [_gpPcHeldMods removeObject:vkNum];
+        NSString* action = _gpPcModTapAction[vkNum];
+        [_gpPcModTapAction removeObjectForKey:vkNum];
+        if ([action isEqualToString:@"lock"]) {
+            [_gpPcLatchedMods removeObject:vkNum];
+            [_gpPcLockedMods addObject:vkNum];
+        } else if ([action isEqualToString:@"clear"]) {
+            [_gpPcLatchedMods removeObject:vkNum];
+            [_gpPcLockedMods removeObject:vkNum];
+            [self gpPcSendKey:vk down:NO modifier:(char)mod | extBit];
+        } else if ([_gpPcModUsed containsObject:vkNum]) {
+            // Chorded while held: release, do not latch.
+            [_gpPcModUsed removeObject:vkNum];
+            [self gpPcSendKey:vk down:NO modifier:(char)mod | extBit];
+        } else {
+            // Plain tap: latch one-shot, key stays down.
+            [_gpPcLatchedMods addObject:vkNum];
+            _gpPcModLatchTime[vkNum] =
+                @([NSDate timeIntervalSinceReferenceDate]);
+        }
+        [self gpPcRefreshKeyVisuals];
+        return;
+    }
+    NSNumber* downMask = _gpPcKeyDownMask[vkNum];
+    [_gpPcKeyDownMask removeObjectForKey:vkNum];
+    if (downMask == nil) {
+        return; // down was refused (modal/owner); nothing held
+    }
+    if ([downMask intValue] < 0) {
+        if ([GPInputGate gpIsEstablished]) {
+            // Established mid-hold: send the pair now.
+            char mask = [self gpPcModifierMask] | extBit;
+            [self gpPcSendKey:vk down:YES modifier:mask];
+            [self gpPcSendKey:vk down:NO modifier:mask];
+        } else {
+            [self gpDispatchToolbarMomentary:(short)vk];
+        }
+    } else {
+        [self gpPcSendKey:vk down:NO modifier:(char)[downMask intValue]];
+    }
+    [self gpPcReleaseLatchedMods];
+    [self gpPcRefreshKeyVisuals];
+}
+
+- (void) gpKeyboardTypeChanged:(UISegmentedControl*)sender {
+    NSInteger mode = sender.selectedSegmentIndex == 1 ? 1 : 0;
+    [[NSUserDefaults standardUserDefaults] setInteger:mode
+                                               forKey:@"GPKeyboardMode"];
+    if (mode == 1) {
+        keyInputField.inputView = [self gpPcKeyboardView];
+    } else {
+        // No invisible latched modifiers in phone mode.
+        [self gpPcReleaseLatchedMods];
+        for (NSNumber* vkNum in [_gpPcLockedMods copy]) {
+            [self gpPcSendKey:[vkNum intValue] down:NO modifier:0];
+        }
+        [self gpPcKeyboardResetState];
+        keyInputField.inputView = nil;
+    }
+    [keyInputField reloadInputViews];
 }
 
 - (void)toolbarButtonClicked:(UIButton *)sender {
@@ -2771,6 +3310,7 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
             [NSString stringWithFormat:@"toolbar:%p", self]];
     }
     [keysDown removeAllObjects];
+    [self gpPcKeyboardResetState]; // v2.60: latch visuals die with the keyboard
 }
 
 // Review-11 A-L3: the actual keystroke, callable inline by a

@@ -88,6 +88,24 @@
 // but they run after the resume, so they cannot replace
 // the early call.
 - (void) gpSetTeardownImminent:(BOOL)imminent;
+// GameParks v2.60: live touchpad mode switch (panel). Swaps
+// the touch handler and re-applies the controls level from
+// settings (absolute forces the pad off, relative restores
+// it). The caller owns the absolute-mode zoom scroll view.
+- (void) gpSetAbsoluteTouchMode:(BOOL)absolute
+              controllerSupport:(ControllerSupport*)controllerSupport;
+// GameParks v2.60: position-editor forwarding to the
+// on-screen controls (see OnScreenControls.h). The editor
+// overlay takes the touches; modal suspension + the
+// controls' own editing guard keep game input out.
+- (void) gpBeginPositionEditing;
+- (void) gpEndPositionEditingSave:(BOOL)save;
+- (void) gpResetPositionEditing;
+- (void) gpApplyEditorLayout:(NSInteger)layout level:(NSInteger)level;
+- (NSString* _Nullable) gpPositionGroupAtPoint:(CGPoint)point;
+- (CGPoint) gpPositionGroupCenter:(NSString*)group;
+- (CGPoint) gpMovePositionGroup:(NSString*)group byDelta:(CGPoint)delta;
+- (NSInteger) gpOnScreenControlsLevelRaw;
 // Review-31/32: consume the touch driving a PLAUSIBLE
 // edge-exit swipe so it cannot also move/click the
 // mouse. Only Began/Changed/Ended with a deliberate

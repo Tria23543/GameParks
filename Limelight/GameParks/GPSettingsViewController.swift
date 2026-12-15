@@ -343,6 +343,15 @@ enum GPSettingsStore {
         set { UserDefaults.standard.set(min(max(newValue, 70), 130), forKey: "GPControllerSize") }
     }
 
+    /// v2.60: which keyboard opens over the stream —
+    /// 0 = phone keyboard, 1 = full PC keyboard. The stream
+    /// view reads the same key ("GPKeyboardMode") and the
+    /// keyboard's own toolbar toggle writes it too.
+    static var keyboardMode: Int {
+        get { min(max(UserDefaults.standard.integer(forKey: "GPKeyboardMode"), 0), 1) }
+        set { UserDefaults.standard.set(min(max(newValue, 0), 1), forKey: "GPKeyboardMode") }
+    }
+
     /// v2.59: the top stream buttons (menu / keyboard / End
     /// Stream) hidden behind the arrow tab. Persisted so the
     /// choice survives streams; the arrow itself always shows.
@@ -422,6 +431,16 @@ final class GPSettingsViewController: GPBaseViewController {
 
     @objc private func settingsLayoutChanged(_ sender: UISegmentedControl) {
         GPSettingsStore.controllerLayout = sender.selectedSegmentIndex
+    }
+
+    @objc private func moveControlsTapped() {
+        let editor = GPPositionEditorViewController()
+        editor.standalonePreview = true
+        editor.initialLayout = GPSettingsStore.controllerLayout
+        let level = GPSettingsStore.current()?.onscreenControls?.intValue ?? 3
+        editor.initialLevel = level == 2 ? 2 : 3
+        editor.modalPresentationStyle = .fullScreen
+        present(editor, animated: true)
     }
 
     override func rebuildContent() {
@@ -641,6 +660,15 @@ final class GPSettingsViewController: GPBaseViewController {
         dynamicStack.addArrangedSubview(gpControllerSizeCard { percent in
             GPSettingsStore.controllerSizePercent = percent
         })
+
+        // v2.60: drag-to-move position editor (standalone
+        // preview; the stream menu opens the same editor over
+        // the live stream).
+        let moveRow = GPRow()
+        moveRow.titleLabel.text = "Move controls"
+        moveRow.subtitle = "Drag buttons, sticks and clusters to where you want them"
+        moveRow.addTarget(self, action: #selector(moveControlsTapped), for: .touchUpInside)
+        dynamicStack.addArrangedSubview(moveRow)
 
         let statsRow = GPSwitchRow()
         statsRow.titleLabel.text = "Stats overlay"
@@ -1145,6 +1173,11 @@ func gpSegmented(items: [String]) -> UISegmentedControl {    let segmented = GPG
     func streamPanelDidChangeControllerSize(_ percent: Double)
     func streamPanelRequestsKeyboard()
     func streamPanelRequestsPaste()
+    /// v2.60: touch mode already saved by the panel; apply
+    /// it to the live stream (handler + controls + zoom).
+    func streamPanelDidChangeTouchMode(_ absolute: Bool)
+    /// v2.60: open the position editor over the live stream.
+    func streamPanelRequestsPositionEditor()
 }
 
 /// The in-stream menu: the stream screen's hamburger button opens
@@ -1171,6 +1204,9 @@ final class GPStreamPanelViewController: UIViewController {
     private let panelView = UIView()
     private var bitrateValueLabel: UILabel?
     private var applyButton: UIButton?
+    /// v2.60: kept so the touch-mode toggle can refresh the
+    /// controls row it invalidates (absolute hides the pad).
+    private var oscRowRef: GPSwitchRow?
 
     /// The resolution table, built in buildContent: the standard
     /// sizes, plus the stored pair as its own segment when it sits
@@ -1309,9 +1345,21 @@ final class GPStreamPanelViewController: UIViewController {
             self?.delegate?.streamPanelDidChangeControllerSize(percent)
         })
 
+        // v2.60: position editor over the live stream.
+        let moveButton = gpSecondaryButton("Move controls…")
+        moveButton.addTarget(self, action: #selector(moveControlsTapped), for: .touchUpInside)
+        stack.addArrangedSubview(moveButton)
+
         // Typing (v2.18): the iPhone keyboard over the stream —
         // what she types is sent to the PC.
         stack.addArrangedSubview(gpSectionHeader("Typing"))
+        // v2.60: phone keyboard or the full PC keyboard
+        // (Esc, F1-F12, arrows, Ctrl/Alt/Win). The keyboard's
+        // own toolbar carries the same toggle.
+        let keyboardType = gpSegmented(items: ["Phone keyboard", "PC keyboard"])
+        keyboardType.selectedSegmentIndex = GPSettingsStore.keyboardMode
+        keyboardType.addTarget(self, action: #selector(keyboardTypeChanged(_:)), for: .valueChanged)
+        stack.addArrangedSubview(gpStreamPanelCard(title: "Keyboard type", control: keyboardType))
         let keyboardButton = gpPrimaryButton("Open keyboard")
         keyboardButton.addTarget(self, action: #selector(openKeyboardTapped), for: .touchUpInside)
         keyboardButton.heightAnchor.constraint(equalToConstant: 48).isActive = true
@@ -1475,7 +1523,21 @@ final class GPStreamPanelViewController: UIViewController {
             oscRow?.subtitle = GPSettingsViewController.oscSubtitle(level: newLevel)
             self?.delegate?.streamPanelDidChangeOnScreenControls()
         }
+        oscRowRef = oscRow
         stack.addArrangedSubview(oscRow)
+
+        // v2.60: touch mode, live — the same setting as
+        // Settings → Touch mode. Absolute sends touches
+        // straight to the PC pointer (and hides the pad);
+        // Relative is the trackpad-style drag.
+        stack.addArrangedSubview(gpSectionHeader("Touch"))
+        let touchMode = gpSegmented(items: ["Relative", "Absolute"])
+        touchMode.selectedSegmentIndex = cur.absoluteTouchMode ? 1 : 0
+        touchMode.addTarget(self, action: #selector(touchModeChanged(_:)), for: .valueChanged)
+        stack.addArrangedSubview(gpStreamPanelCard(title: "Touchpad mode", control: touchMode))
+        stack.addArrangedSubview(gpLabel(
+            "Absolute: tap where the PC pointer should go; the on-screen controls hide. Relative: drag to move the pointer, like a trackpad.",
+            font: GPFont.body(13), color: GPColor.textSecondary, lines: 0))
     }
 
     private func refreshApply() {
@@ -1508,6 +1570,48 @@ final class GPStreamPanelViewController: UIViewController {
         dismiss(animated: true) { [weak self] in
             self?.delegate?.streamPanelRequestsKeyboard()
         }
+    }
+
+    @objc private func moveControlsTapped() {
+        // Same pattern as Open keyboard: panel leaves first,
+        // editor opens over the stream itself.
+        dismiss(animated: true) { [weak self] in
+            self?.delegate?.streamPanelRequestsPositionEditor()
+        }
+    }
+
+    @objc private func keyboardTypeChanged(_ sender: UISegmentedControl) {
+        GPSettingsStore.keyboardMode = sender.selectedSegmentIndex
+    }
+
+    @objc private func touchModeChanged(_ sender: UISegmentedControl) {
+        let absolute = sender.selectedSegmentIndex == 1
+        guard GPSettingsStore.save(absoluteTouchMode: absolute) else {
+            // Save failed: snap back to what is persisted.
+            sender.selectedSegmentIndex =
+                (GPSettingsStore.current()?.absoluteTouchMode ?? false) ? 1 : 0
+            return
+        }
+        // The controls row's truth changed with the mode.
+        if let oscRow = oscRowRef {
+            if absolute {
+                oscRow.subtitle = "Hidden — absolute touch is on (Settings → Touch mode)"
+                oscRow.isOn = false
+                oscRow.isUserInteractionEnabled = false
+                oscRow.isEnabled = false
+                oscRow.accessibilityTraits.insert(.notEnabled)
+                oscRow.alpha = 0.55
+            } else {
+                let level = GPSettingsStore.current()?.onscreenControls?.intValue ?? 0
+                oscRow.subtitle = GPSettingsViewController.oscSubtitle(level: level)
+                oscRow.isOn = level != 0
+                oscRow.isUserInteractionEnabled = true
+                oscRow.isEnabled = true
+                oscRow.accessibilityTraits.remove(.notEnabled)
+                oscRow.alpha = 1
+            }
+        }
+        delegate?.streamPanelDidChangeTouchMode(absolute)
     }
 
     @objc private func pasteClipboardTapped() {
@@ -1683,4 +1787,280 @@ final class GPOpacitySlider: UISlider {
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
     @objc private func valueChanged() { onChange?(Double(value)) }
+}
+
+
+// MARK: - Controller position editor (v2.60)
+
+/// Drag-to-move editor for the on-screen controller. Two
+/// homes, one screen: from Settings it previews the controls
+/// standalone (a preview OnScreenControls with no host behind
+/// it); from the stream menu it overlays the live stream and
+/// the stream screen wires the gp* hooks to the real controls.
+/// Either way the drags land in OnScreenControls' working
+/// copy — Save persists, Cancel restores — and no game input
+/// is sent while editing (the overlay takes every touch, the
+/// stream's modal suspension zeroes held input, and the
+/// controls' touch handlers refuse while editing).
+/// The PS5/Xbox + Full/Simple segments choose WHICH saved
+/// arrangement is being edited; positions persist per
+/// arrangement. Saving also makes the shown layout the
+/// current controller layout; the level segment never
+/// rewrites the stream's controls-level setting.
+@objc(GPPositionEditorViewController)
+final class GPPositionEditorViewController: UIViewController,
+    UIGestureRecognizerDelegate {
+    @objc var standalonePreview = true
+    @objc var initialLayout = 0 // 0 PS5, 1 Xbox
+    @objc var initialLevel = 3 // engine level: 2 Simple, 3 Full
+
+    // In-stream hooks, set by the stream screen before
+    // presenting. Standalone mode ignores them and drives
+    // its own preview controls.
+    @objc var gpBeginEditing: (() -> Void)?
+    @objc var gpEndEditing: ((Bool) -> Void)?
+    @objc var gpResetEditing: (() -> Void)?
+    @objc var gpApplyLayoutLevel: ((Int, Int) -> Void)?
+    @objc var gpHitGroup: ((CGPoint) -> String?)?
+    @objc var gpMoveGroup: ((String, CGPoint) -> CGPoint)?
+    @objc var gpGroupCenter: ((String) -> CGPoint)?
+    /// Called after dismissal: (saved, layout segment shown).
+    /// The presenter restores the stream's level (and, on
+    /// cancel, its layout) from settings.
+    @objc var gpFinished: ((Bool, Int) -> Void)?
+
+    private var previewView: UIView?
+    private var previewControls: OnScreenControls?
+    private var lastPreviewSize = CGSize.zero
+    private var layoutControl: UISegmentedControl?
+    private var levelControl: UISegmentedControl?
+    private let ringView = UIView()
+    private var dragGroup: String?
+    private var lastTranslation = CGPoint.zero
+    private var finished = false
+
+    override var supportedInterfaceOrientations: UIInterfaceOrientationMask { .landscape }
+    override var preferredInterfaceOrientationForPresentation: UIInterfaceOrientation { .landscapeRight }
+
+    private var shownLayout: Int {
+        min(max(layoutControl?.selectedSegmentIndex ?? initialLayout, 0), 1)
+    }
+    private var shownLevel: Int {
+        (levelControl?.selectedSegmentIndex ?? 0) == 1 ? 2 : 3
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = standalonePreview
+            ? GPColor.background
+            : UIColor.black.withAlphaComponent(0.35)
+
+        if standalonePreview {
+            let preview = UIView(frame: view.bounds)
+            preview.backgroundColor = GPColor.background
+            preview.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            view.addSubview(preview)
+            previewView = preview
+            let controls = OnScreenControls.gpPreviewControls(
+                view: preview,
+                swapABXY: GPSettingsStore.current()?.swapABXYButtons ?? false)
+            previewControls = controls
+            controls.setControllerLayout(initialLayout)
+            controls.setControlsOpacityPercent(
+                CGFloat(GPSettingsStore.controllerOpacityPercent))
+            controls.setControlsSizePercent(
+                CGFloat(GPSettingsStore.controllerSizePercent))
+            controls.gpSetLevelRaw(initialLevel == 2 ? 2 : 3)
+            controls.show()
+        }
+
+        ringView.layer.borderColor = GPColor.accent.cgColor
+        ringView.layer.borderWidth = 2
+        ringView.layer.cornerRadius = 42
+        ringView.backgroundColor = GPColor.accent.withAlphaComponent(0.12)
+        ringView.isUserInteractionEnabled = false
+        ringView.isHidden = true
+        view.addSubview(ringView)
+
+        let bar = UIView()
+        bar.backgroundColor = GPColor.panel.withAlphaComponent(0.94)
+        bar.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(bar)
+
+        let title = gpLabel("Move controls",
+                            font: GPFont.display(16, weight: .bold),
+                            color: GPColor.textPrimary, lines: 1)
+        title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let layout = gpSegmented(items: ["PS5", "Xbox"])
+        layout.selectedSegmentIndex = min(max(initialLayout, 0), 1)
+        layout.addTarget(self, action: #selector(segmentChanged), for: .valueChanged)
+        layoutControl = layout
+        let level = gpSegmented(items: ["Full", "Simple"])
+        level.selectedSegmentIndex = initialLevel == 2 ? 1 : 0
+        level.addTarget(self, action: #selector(segmentChanged), for: .valueChanged)
+        levelControl = level
+
+        let reset = editorButton("Reset", primary: false)
+        reset.addTarget(self, action: #selector(resetTapped), for: .touchUpInside)
+        let cancel = editorButton("Cancel", primary: false)
+        cancel.addTarget(self, action: #selector(cancelTapped), for: .touchUpInside)
+        let save = editorButton("Save", primary: true)
+        save.addTarget(self, action: #selector(saveTapped), for: .touchUpInside)
+
+        let row = UIStackView(arrangedSubviews: [title, layout, level, reset, cancel, save])
+        row.axis = .horizontal
+        row.alignment = .center
+        row.spacing = 10
+        row.translatesAutoresizingMaskIntoConstraints = false
+        bar.addSubview(row)
+
+        let hint = gpLabel(
+            "Drag any button, stick or cluster. Positions save for the layout + level shown.",
+            font: GPFont.body(12), color: GPColor.textSecondary, lines: 1)
+        hint.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(hint)
+
+        NSLayoutConstraint.activate([
+            bar.topAnchor.constraint(equalTo: view.topAnchor),
+            bar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            bar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            bar.heightAnchor.constraint(equalToConstant: 54),
+            row.topAnchor.constraint(equalTo: bar.topAnchor, constant: 8),
+            row.bottomAnchor.constraint(equalTo: bar.bottomAnchor, constant: -8),
+            row.leadingAnchor.constraint(
+                equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 14),
+            row.trailingAnchor.constraint(
+                equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -14),
+            hint.topAnchor.constraint(equalTo: bar.bottomAnchor, constant: 6),
+            hint.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+        ])
+
+        let pan = UIPanGestureRecognizer(target: self, action: #selector(dragged(_:)))
+        pan.delegate = self
+        pan.maximumNumberOfTouches = 1
+        view.addGestureRecognizer(pan)
+
+        // Apply the shown arrangement, then start the working
+        // copy (in-stream this also clears held input).
+        applyLayoutLevel()
+        if standalonePreview {
+            previewControls?.gpBeginPositionEditing()
+        } else {
+            gpBeginEditing?()
+        }
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        guard standalonePreview, let preview = previewView else { return }
+        preview.frame = view.bounds
+        if preview.bounds.size != lastPreviewSize {
+            lastPreviewSize = preview.bounds.size
+            // Rotation into landscape: refit the preview
+            // controls (working offsets re-apply on rebuild).
+            previewControls?.refreshLayout()
+        }
+    }
+
+    private func editorButton(_ title: String, primary: Bool) -> UIButton {
+        let button = GPGuardedButton(type: .system)
+        button.setTitle(title, for: .normal)
+        button.setTitleColor(primary ? GPColor.onAccent : GPColor.textPrimary,
+                             for: .normal)
+        button.titleLabel?.font = GPFont.body(14, weight: .bold)
+        button.backgroundColor = primary ? GPColor.accent : GPColor.panelRaised
+        button.layer.cornerRadius = 10
+        button.contentEdgeInsets = UIEdgeInsets(top: 8, left: 14, bottom: 8, right: 14)
+        return button
+    }
+
+    private func applyLayoutLevel() {
+        if standalonePreview {
+            previewControls?.setControllerLayout(shownLayout)
+            previewControls?.gpSetLevelRaw(shownLevel)
+        } else {
+            gpApplyLayoutLevel?(shownLayout, shownLevel)
+        }
+        ringView.isHidden = true
+        dragGroup = nil
+    }
+
+    @objc private func segmentChanged() {
+        applyLayoutLevel()
+    }
+
+    @objc private func resetTapped() {
+        if standalonePreview {
+            previewControls?.gpResetPositionEditing()
+        } else {
+            gpResetEditing?()
+        }
+        ringView.isHidden = true
+    }
+
+    /// Presenter-forced cancel (stream failure alert needs
+    /// the screen): same restore path as tapping Cancel.
+    @objc func gpCancelFromPresenter() { finish(save: false) }
+
+    @objc private func saveTapped() { finish(save: true) }
+    @objc private func cancelTapped() { finish(save: false) }
+
+    private func finish(save: Bool) {
+        guard !finished else { return }
+        finished = true
+        let layout = shownLayout
+        if standalonePreview {
+            previewControls?.gpEndPositionEditing(save: save)
+            if save {
+                GPSettingsStore.controllerLayout = layout
+            }
+        } else {
+            gpEndEditing?(save)
+        }
+        dismiss(animated: true) { [weak self] in
+            self?.gpFinished?(save, layout)
+        }
+    }
+
+    // Dragging: the pan takes every touch that is not on a
+    // header control, so controls under the bar stay grabbable.
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldReceive touch: UITouch) -> Bool {
+        !(touch.view is UIControl)
+    }
+
+    @objc private func dragged(_ pan: UIPanGestureRecognizer) {
+        let location = pan.location(in: view)
+        switch pan.state {
+        case .began:
+            dragGroup = standalonePreview
+                ? previewControls?.gpPositionGroup(at: location)
+                : gpHitGroup?(location)
+            lastTranslation = .zero
+            if let group = dragGroup {
+                let centre = standalonePreview
+                    ? (previewControls?.gpPositionGroupCenter(group) ?? location)
+                    : (gpGroupCenter?(group) ?? location)
+                ringView.frame = CGRect(x: centre.x - 42, y: centre.y - 42,
+                                        width: 84, height: 84)
+                ringView.isHidden = false
+            }
+        case .changed:
+            guard let group = dragGroup else { return }
+            let translation = pan.translation(in: view)
+            let delta = CGPoint(x: translation.x - lastTranslation.x,
+                                y: translation.y - lastTranslation.y)
+            lastTranslation = translation
+            let centre = standalonePreview
+                ? (previewControls?.gpMovePositionGroup(group, byDelta: delta)
+                    ?? ringView.center)
+                : (gpMoveGroup?(group, delta) ?? ringView.center)
+            ringView.center = centre
+        case .ended, .cancelled, .failed:
+            dragGroup = nil
+            ringView.isHidden = true
+        default:
+            break
+        }
+    }
 }

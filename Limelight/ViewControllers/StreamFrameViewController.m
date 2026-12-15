@@ -317,6 +317,14 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
     if (presented != nil) {
 #if !TARGET_OS_TV
         if (failure
+            && [presented isKindOfClass:[GPPositionEditorViewController class]]) {
+            // v2.60: the editor leaves through its own cancel
+            // (restores layout/level, drops the working copy);
+            // its dismissal drains this queue for the alert.
+            [(GPPositionEditorViewController *)presented gpCancelFromPresenter];
+            return;
+        }
+        if (failure
             && [presented isKindOfClass:[GPStreamPanelViewController class]]) {
             // The panel leaves for the failure alert (the
             // dismissal override's suspension release is
@@ -913,6 +921,135 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
 
 // Review-9 B-L4: YES only when the swap actually happened, so
 // the panel moves the stats bitrate after a confirmed restart.
+// GameParks v2.60: touchpad mode applies live. The setting
+// is already persisted by the panel; swap the handler +
+// controls in the stream view and move the stream view in
+// or out of the absolute-mode zoom scroll view to match.
+- (void)streamPanelDidChangeTouchMode:(BOOL)absolute {
+    _settings.absoluteTouchMode = absolute;
+    [_streamView gpSetAbsoluteTouchMode:absolute
+                      controllerSupport:_controllerSupport];
+    if (absolute && _scrollView == nil) {
+        _scrollView = [[UIScrollView alloc] initWithFrame:self.view.bounds];
+        [_scrollView.panGestureRecognizer setMinimumNumberOfTouches:2];
+        [_scrollView setShowsHorizontalScrollIndicator:NO];
+        [_scrollView setShowsVerticalScrollIndicator:NO];
+        [_scrollView setDelegate:self];
+        [_scrollView setMaximumZoomScale:10.0f];
+        _scrollView.contentSize = self.view.bounds.size;
+        [self.view insertSubview:_scrollView belowSubview:_stageLabel];
+        [_scrollView addSubview:_streamView];
+        _streamView.frame = self.view.bounds;
+    } else if (!absolute && _scrollView != nil) {
+        _scrollView.zoomScale = 1.0;
+        [self.view insertSubview:_streamView belowSubview:_stageLabel];
+        _streamView.frame = self.view.bounds;
+        [_scrollView removeFromSuperview];
+        _scrollView = nil;
+    }
+    [self.view setNeedsLayout];
+}
+
+// GameParks v2.60: position editor over the live stream.
+// The editor overlay takes every touch and input suspends
+// behind it (explicitly here, modal detection as backstop),
+// so dragging sends no game input. Save persists positions
+// (in OnScreenControls) and makes the shown layout current;
+// Cancel restores layout + level from settings. The level
+// segment only chooses which arrangement is edited — it
+// never rewrites the controls-level setting.
+- (void)streamPanelRequestsPositionEditor {
+    if (_gpTornDown || _gpStreamFailed
+        || self.presentedViewController != nil) {
+        return;
+    }
+    if (_scrollView != nil) {
+        _scrollView.zoomScale = 1.0; // editor coords are screen coords
+    }
+    [self.view endEditing:YES]; // keyboard must not cover the editor
+    GPPositionEditorViewController *editor =
+        [[GPPositionEditorViewController alloc] init];
+    editor.standalonePreview = NO;
+    NSInteger layout = [[NSUserDefaults standardUserDefaults]
+        integerForKey:@"GPControllerLayout"];
+    editor.initialLayout = MIN(MAX(layout, 0), 1);
+    NSInteger level = [_streamView gpOnScreenControlsLevelRaw];
+    editor.initialLevel = (level == 2 || level == 3) ? level : 3;
+    __weak StreamFrameViewController *weakSelf = self;
+    editor.gpBeginEditing = ^{
+        StreamFrameViewController *strongSelf = weakSelf;
+        if (strongSelf == nil) return;
+        [strongSelf->_streamView gpBeginPositionEditing];
+    };
+    editor.gpEndEditing = ^(BOOL save) {
+        StreamFrameViewController *strongSelf = weakSelf;
+        if (strongSelf == nil) return;
+        [strongSelf->_streamView gpEndPositionEditingSave:save];
+    };
+    editor.gpResetEditing = ^{
+        StreamFrameViewController *strongSelf = weakSelf;
+        if (strongSelf == nil) return;
+        [strongSelf->_streamView gpResetPositionEditing];
+    };
+    editor.gpApplyLayoutLevel = ^(NSInteger editorLayout, NSInteger editorLevel) {
+        StreamFrameViewController *strongSelf = weakSelf;
+        if (strongSelf == nil) return;
+        [strongSelf->_streamView gpApplyEditorLayout:editorLayout level:editorLevel];
+    };
+    editor.gpHitGroup = ^NSString *(CGPoint point) {
+        StreamFrameViewController *strongSelf = weakSelf;
+        if (strongSelf == nil) return nil;
+        return [strongSelf->_streamView gpPositionGroupAtPoint:point];
+    };
+    editor.gpMoveGroup = ^CGPoint(NSString *group, CGPoint delta) {
+        StreamFrameViewController *strongSelf = weakSelf;
+        if (strongSelf == nil) return CGPointZero;
+        return [strongSelf->_streamView gpMovePositionGroup:group byDelta:delta];
+    };
+    editor.gpGroupCenter = ^CGPoint(NSString *group) {
+        StreamFrameViewController *strongSelf = weakSelf;
+        if (strongSelf == nil) return CGPointZero;
+        return [strongSelf->_streamView gpPositionGroupCenter:group];
+    };
+    editor.gpFinished = ^(BOOL saved, NSInteger editorLayout) {
+        StreamFrameViewController *strongSelf = weakSelf;
+        if (strongSelf == nil) {
+            return;
+        }
+        if (saved) {
+            [[NSUserDefaults standardUserDefaults]
+                setInteger:MIN(MAX(editorLayout, 0), 1)
+                    forKey:@"GPControllerLayout"];
+            [strongSelf->_streamView
+                setOnScreenControllerLayout:MIN(MAX(editorLayout, 0), 1)];
+        } else {
+            NSInteger stored = [[NSUserDefaults standardUserDefaults]
+                integerForKey:@"GPControllerLayout"];
+            [strongSelf->_streamView
+                setOnScreenControllerLayout:MIN(MAX(stored, 0), 1)];
+        }
+        // Restore the stream's real level (absolute/Auto/Off
+        // included); the rebuild applies saved positions or
+        // drops the cancelled working copy.
+        [strongSelf->_streamView
+            gpApplyOnScreenControlsFromSettings:strongSelf->_controllerSupport];
+        [strongSelf gpReleaseMenuInputSuspension];
+        [[NSNotificationCenter defaultCenter]
+            postNotificationName:GPStreamMenuDidDismissNotification
+                          object:strongSelf];
+    };
+    editor.modalPresentationStyle = UIModalPresentationOverFullScreen;
+    editor.modalTransitionStyle = UIModalTransitionStyleCrossDissolve;
+    [[NSNotificationCenter defaultCenter]
+        postNotificationName:GPStreamMenuWillPresentNotification
+                      object:self];
+    [_streamView gpSetInputSuspended:YES];
+    if (@available(iOS 14.0, *)) {
+        [self setNeedsUpdateOfPrefersPointerLocked];
+    }
+    [self presentViewController:editor animated:YES completion:nil];
+}
+
 - (BOOL)streamPanelRequestsStreamRestart {
     // The panel has already saved the new resolution/bitrate to the
     // settings store. Rebuild a stream screen for the same host/app
