@@ -42,6 +42,12 @@ static dispatch_queue_t gpClickQueue(void) {
     // mouse drag into a two-finger scroll.
     NSMutableSet* _gpActiveMouseTouches;
     NSUInteger _gpClickGeneration; // Review-14 A-F3
+    // Review-28: button a queued click currently holds
+    // across its 100 ms sleep (0 = none; BUTTON_LEFT is
+    // nonzero), so teardown can release it instead of the
+    // sleeping block waking into the next session.
+    int _gpClickHeldButton;
+    BOOL _gpInvalidated; // Review-28: teardown is terminal
     
 #if TARGET_OS_TV
     UIGestureRecognizer* remotePressRecognizer;
@@ -76,13 +82,64 @@ static dispatch_queue_t gpClickQueue(void) {
     return self;
 }
 
+// Review-28: one queued tap click, generation-checked
+// through its sleep, not just before it. The old blocks
+// checked the generation, pressed, slept 100 ms and
+// released unconditionally: teardown (or a drag start)
+// during the sleep bumped the generation, but the button
+// stayed recorded as held by this source — replayed as a
+// phantom press into the next session at establishment,
+// then released by the waking block. Now the held button
+// is recorded before the press, under the same lock
+// teardown/drag-start bump the generation under, so
+// teardown releases exactly what the click holds; and
+// the waking block rechecks the generation: changed
+// means teardown already released it (or a drag owns
+// left now, Review-19 A5) and it must not release again.
+// A gate-generation change alone (a claim with no
+// teardown of this handler) still releases, clearing the
+// hold so it cannot replay.
+- (void)gpQueueClickButton:(int)button {
+    if (_gpInvalidated) {
+        return;
+    }
+    NSUInteger gpGen = _gpClickGeneration;
+    NSUInteger gpGateGen = [GPInputGate gpGeneration];
+    dispatch_async(gpClickQueue(), ^{
+        @synchronized (self) {
+            if (gpGen != self->_gpClickGeneration
+                || gpGateGen != [GPInputGate gpGeneration]
+                || (button == BUTTON_LEFT && self->isDragging)) {
+                return;
+            }
+            self->_gpClickHeldButton = button;
+            [self gpMouseButton:button pressed:YES];
+        }
+        // Wait 100 ms to simulate a real button press
+        usleep(100 * 1000);
+        @synchronized (self) {
+            if (self->_gpClickHeldButton == button) {
+                self->_gpClickHeldButton = 0;
+            }
+            if (gpGen == self->_gpClickGeneration
+                && !(button == BUTTON_LEFT && self->isDragging)) {
+                [self gpMouseButton:button pressed:NO];
+            }
+        }
+    });
+}
+
 - (BOOL)isConfirmedMove:(CGPoint)currentPoint from:(CGPoint)originalPoint {
     // Movements of greater than 5 pixels are considered confirmed
     return hypotf(originalPoint.x - currentPoint.x, originalPoint.y - currentPoint.y) >= 5;
 }
 
 - (void)onDragStart:(NSTimer*)timer {
-    if (!touchMoved && !isDragging){
+    // Review-28: same lock the click queue presses under,
+    // so the generation bump cannot slip between a click's
+    // generation check and its press.
+    @synchronized (self) {
+    if (!_gpInvalidated && !touchMoved && !isDragging){
         // Review-19 A5: a tap click still queued on the click
         // queue must not fire into (or release) this drag —
         // bump the generation so it cancels itself.
@@ -90,24 +147,40 @@ static dispatch_queue_t gpClickQueue(void) {
         isDragging = true;
         [self gpMouseButton:BUTTON_LEFT pressed:YES];
     }
+    }
 }
 
 // Review-13 A6: teardown — kill the drag timer (it retains
 // this handler and would press the left button after the
 // stream ended) and release a live drag.
 - (void)gpInvalidateTimers {
-    _gpClickGeneration += 1; // Review-14 A-F3: retire queued clicks
+    // Review-28: terminal, like the absolute handler — a
+    // touch after teardown re-armed the drag timer / queued
+    // a click whose press the gate recorded for replay.
+    _gpInvalidated = YES;
     [dragTimer invalidate];
     dragTimer = nil;
-    if (isDragging) {
-        isDragging = false;
-        [self gpMouseButton:BUTTON_LEFT pressed:NO];
+    // Review-28: under the click queue's lock (see
+    // gpQueueClickButton:): retire queued clicks and
+    // release a click still sleeping on its press, so it
+    // neither sticks nor replays into the next session.
+    @synchronized (self) {
+        _gpClickGeneration += 1; // Review-14 A-F3
+        if (_gpClickHeldButton != 0) {
+            [self gpMouseButton:_gpClickHeldButton pressed:NO];
+            _gpClickHeldButton = 0;
+        }
+        if (isDragging) {
+            isDragging = false;
+            [self gpMouseButton:BUTTON_LEFT pressed:NO];
+        }
     }
     [_gpActiveMouseTouches removeAllObjects];
     peakTouchCount = 0;
 }
 
 - (void)touchesBegan:(NSSet *)touches withEvent:(UIEvent *)event {
+    if (_gpInvalidated) return; // Review-28: after teardown
     if (_gpActiveMouseTouches == nil) {
         _gpActiveMouseTouches = [NSMutableSet set];
     }
@@ -146,6 +219,7 @@ static dispatch_queue_t gpClickQueue(void) {
 }
 
 - (void)touchesMoved:(NSSet *)touches withEvent:(UIEvent *)event {
+    if (_gpInvalidated) return; // Review-28: after teardown
     // Review-4 A-M4: mouse touches only (see the ivar comment);
     // fall back to the forwarded set if no began was seen.
     NSSet *mouseTouches = [_gpActiveMouseTouches count] > 0
@@ -157,15 +231,25 @@ static dispatch_queue_t gpClickQueue(void) {
         if (touchLocation.x != currentLocation.x ||
             touchLocation.y != currentLocation.y)
         {
-            int deltaX = (currentLocation.x - touchLocation.x) * (REFERENCE_WIDTH / view.bounds.size.width);
-            int deltaY = (currentLocation.y - touchLocation.y) * (REFERENCE_HEIGHT / view.bounds.size.height);
-            
+            CGFloat scaleX = REFERENCE_WIDTH / view.bounds.size.width;
+            CGFloat scaleY = REFERENCE_HEIGHT / view.bounds.size.height;
+            int deltaX = (currentLocation.x - touchLocation.x) * scaleX;
+            int deltaY = (currentLocation.y - touchLocation.y) * scaleY;
+
             if (deltaX != 0 || deltaY != 0) {
                 if ([GPInputGate gpIsEstablished]) {
                     LiSendMouseMoveEvent(deltaX, deltaY); // Review-14 A-F1
                     [GPInputGate gpNoteRelativeCursorMove]; // Review-23 L1
                 }
-                touchLocation = currentLocation;
+                // Review-28: advance each axis only by what
+                // was actually sent. Snapping touchLocation
+                // to the finger discarded the sub-unit
+                // residual of the other axis on every
+                // diagonal move — a slow diagonal whose Y
+                // scaled to <1 per event while X reached 1
+                // never moved the cursor in Y at all.
+                touchLocation.x += deltaX / scaleX;
+                touchLocation.y += deltaY / scaleY;
                 
                 // If we've moved far enough to confirm this wasn't just human/machine error,
                 // mark it as such.
@@ -197,6 +281,7 @@ static dispatch_queue_t gpClickQueue(void) {
 }
 
 - (void)touchesEnded:(NSSet *)touches withEvent:(UIEvent *)event {
+    if (_gpInvalidated) return; // Review-28: after teardown
     // Review-9 A-L4: fingers still down after this lift mean
     // the gesture is not over. The old code released an
     // in-progress drag and fired the two-finger right-click
@@ -245,41 +330,15 @@ static dispatch_queue_t gpClickQueue(void) {
         isDragging = false;
         [self gpMouseButton:BUTTON_LEFT pressed:NO];
     } else if (!touchMoved) {
+        // Review-28: gpQueueClickButton: carries the
+        // generation checks through the press sleep (and
+        // the Review-19 A5 drag-owns-left rule).
         if (peakTouchCount == 2) {
-            NSUInteger gpGen = _gpClickGeneration; NSUInteger gpGateGen = [GPInputGate gpGeneration];
-            dispatch_async(gpClickQueue(), ^{ // Review-13 A8 / Review-14 A-F3
-                if (gpGen != self->_gpClickGeneration || gpGateGen != [GPInputGate gpGeneration]) return;
-                Log(LOG_D, @"Sending right mouse button press");
-                
-                [self gpMouseButton:BUTTON_RIGHT pressed:YES];
-                
-                // Wait 100 ms to simulate a real button press
-                usleep(100 * 1000);
-                
-                [self gpMouseButton:BUTTON_RIGHT pressed:NO];
-            });
+            Log(LOG_D, @"Sending right mouse button press");
+            [self gpQueueClickButton:BUTTON_RIGHT];
         } else if (peakTouchCount == 1) {
-            NSUInteger gpGen = _gpClickGeneration; NSUInteger gpGateGen = [GPInputGate gpGeneration];
-            dispatch_async(gpClickQueue(), ^{ // Review-13 A8 / Review-14 A-F3
-                if (gpGen != self->_gpClickGeneration || gpGateGen != [GPInputGate gpGeneration]) return;
-                if (!self->isDragging){
-                    Log(LOG_D, @"Sending left mouse button press");
-
-                    [self gpMouseButton:BUTTON_LEFT pressed:YES];
-
-                    // Wait 100 ms to simulate a real button press
-                    usleep(100 * 1000);
-                }
-                // Review-19 A5: if a drag started during the
-                // press, it owns the button now — releasing
-                // here (and clearing isDragging) killed the
-                // drag mid-gesture. The drag's own lift
-                // releases; a drag that already ended released
-                // already, making this release a gate no-op.
-                if (!self->isDragging) {
-                    [self gpMouseButton:BUTTON_LEFT pressed:NO];
-                }
-            });
+            Log(LOG_D, @"Sending left mouse button press");
+            [self gpQueueClickButton:BUTTON_LEFT];
         }
     }
     
@@ -290,6 +349,7 @@ static dispatch_queue_t gpClickQueue(void) {
 }
 
 - (void)touchesCancelled:(NSSet *)touches withEvent:(UIEvent *)event {
+    if (_gpInvalidated) return; // Review-28: after teardown
     // Review-11 A-L7: a cancelled finger poisons the tap. One
     // of two fingers cancelling left the survivor unmoved with
     // peakTouchCount 2, so its lift fired the two-finger
@@ -349,31 +409,15 @@ static dispatch_queue_t gpClickQueue(void) {
     // one). Queueing a click then pressed/released the button
     // the drag owns, killing the drag mid-gesture. The drag's
     // own release ends it; no click is owed.
-    if (isDragging) {
+    if (_gpInvalidated || isDragging) {
         return;
     }
     // Mark this as touchMoved synchronously to avoid a
     // duplicate press on touch up — inside the queued block
     // it raced touchesEnded:'s check.
     touchMoved = true;
-    NSUInteger gpGen = _gpClickGeneration; NSUInteger gpGateGen = [GPInputGate gpGeneration];
-    dispatch_async(gpClickQueue(), ^{ // Review-13 A8 / Review-14 A-F3
-        if (gpGen != self->_gpClickGeneration || gpGateGen != [GPInputGate gpGeneration]) return;
-        // Review-20 A3: mirror the touch tap — a drag that
-        // started while this click queued/in flight owns the
-        // button; neither press nor release here.
-        if (self->isDragging) return;
-        Log(LOG_D, @"Sending left mouse button press");
-
-        [self gpMouseButton:BUTTON_LEFT pressed:YES];
-
-        // Wait 100 ms to simulate a real button press
-        usleep(100 * 1000);
-
-        if (!self->isDragging) {
-            [self gpMouseButton:BUTTON_LEFT pressed:NO];
-        }
-    });
+    Log(LOG_D, @"Sending left mouse button press");
+    [self gpQueueClickButton:BUTTON_LEFT]; // Review-28
 }
 - (void)remoteButtonLongPressed:(UILongPressGestureRecognizer*)sender {
     // Review-20 A3: the recognizer reports Began/Changed/
@@ -385,13 +429,16 @@ static dispatch_queue_t gpClickQueue(void) {
     // second release a no-op).
     switch (sender.state) {
         case UIGestureRecognizerStateBegan:
-            if (isDragging) {
+            if (_gpInvalidated || isDragging) {
                 return;
             }
             Log(LOG_D, @"Holding left mouse button");
-            _gpClickGeneration += 1; // Review-19 A5: cancel queued taps
-            isDragging = true;
-            [self gpMouseButton:BUTTON_LEFT pressed:YES];
+            // Review-28: click queue's lock, as onDragStart:.
+            @synchronized (self) {
+                _gpClickGeneration += 1; // Review-19 A5: cancel queued taps
+                isDragging = true;
+                [self gpMouseButton:BUTTON_LEFT pressed:YES];
+            }
             break;
         case UIGestureRecognizerStateEnded:
         case UIGestureRecognizerStateCancelled:

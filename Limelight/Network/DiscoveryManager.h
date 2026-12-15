@@ -12,6 +12,16 @@
 @protocol DiscoveryCallback <NSObject>
 
 - (void) updateAllHosts:(NSArray*)hosts;
+@optional
+// Review-27: the host list stamped with the discovery
+// removal generation at snapshot time. A consumer that
+// applies the list asynchronously compares the stamp
+// against gpRemovalGeneration; a mismatch means a host
+// was removed after the snapshot was taken, so the list
+// is stale and must be refreshed (gpHostsSnapshot)
+// instead of resurrecting the removed host.
+- (void) updateAllHosts:(NSArray*)hosts
+     removalGeneration:(NSUInteger)removalGeneration;
 
 @end
 
@@ -22,6 +32,10 @@
 - (void) stopDiscovery;
 - (void) stopDiscoveryBlocking;
 - (void) resetDiscoveryState;
+// Review-27: current removal generation / queue snapshot,
+// for the stamped updateAllHosts: check above.
+- (NSUInteger) gpRemovalGeneration;
+- (NSArray*) gpHostsSnapshot;
 - (BOOL) addHostToDiscovery:(TemporaryHost*)host;
 - (void) removeHostFromDiscovery:(TemporaryHost*)host;
 - (void) pauseDiscoveryForHost:(TemporaryHost *)host;

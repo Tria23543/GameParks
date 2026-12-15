@@ -109,6 +109,12 @@
     }
     _hapticEngine = engine;
     __weak typeof(self) weakSelf = self;
+    // Review-28: weak engine in its own handlers. The
+    // blocks are retained by the engine and captured it
+    // strongly (identity compare / restart below), a cycle
+    // that leaked every engine ever created — cleanup
+    // nil-ing _hapticEngine could never deallocate it.
+    __weak CHHapticEngine* weakEngine = engine;
     engine.stoppedHandler = ^(CHHapticEngineStoppedReason stoppedReason) {
         HapticContext* me = weakSelf;
         if (me == nil) {
@@ -121,7 +127,7 @@
             // a recreated engine must not be nil-ed by its
             // predecessor's late handler. The next nonzero
             // amplitude recreates (L7).
-            if (me->_hapticEngine == engine) {
+            if (me->_hapticEngine == weakEngine) {
                 me->_hapticPlayer = nil;
                 me->_hapticEngine = nil;
                 me->_playing = NO;
@@ -139,13 +145,18 @@
         }
         Log(LOG_W, @"Controller %d: Haptic engine reset", me->_playerIndex);
         @synchronized (me) { // Review-9 A-L8
-            if (me->_hapticEngine != engine) {
+            // Review-28: strong local for the restart; if
+            // the engine already deallocated (cleanup won),
+            // weakEngine is nil and this is not current.
+            CHHapticEngine* currentEngine = weakEngine;
+            if (currentEngine == nil
+                || me->_hapticEngine != currentEngine) {
                 return;
             }
             me->_hapticPlayer = nil;
             me->_playing = NO;
             NSError* resetError;
-            if (![engine startAndReturnError:&resetError]) {
+            if (![currentEngine startAndReturnError:&resetError]) {
                 // Dead after reset: drop it so the next
                 // nonzero amplitude recreates (L7) instead
                 // of playing into a stopped engine forever.

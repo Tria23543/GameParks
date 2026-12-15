@@ -1300,6 +1300,18 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
     if (!_gpConnectionEstablished) {
         return NO;
     }
+    // Review-28: a disabled OSC never (re-)announces. Disable
+    // clears reportedArrival so re-enabling re-announces, but
+    // the disable path's own zeroed updateFinished: then
+    // re-reported arrival here immediately — the host kept a
+    // gamepad the user had just turned off, and the later
+    // re-enable early-returned below with no announcement.
+    // The cleared state was already sent by setLevel:Off
+    // while still enabled, so updateFinished: sending
+    // nothing here loses nothing.
+    if (limeController == _oscController && !_oscEnabled) {
+        return NO;
+    }
     // Only report arrival once
     if (limeController.reportedArrival) {
         return YES;
@@ -1517,14 +1529,23 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
     controller.secondaryTouch = (controller_touch_context_t){0, 0, NO}; // Review-27
 }
 
-// Review-27: is a finger on the touchpad surface at all,
-// per GCControllerTouchpad.touchState (up/down/moving)?
+// Review-27/28: is THIS finger on the touchpad, per its
+// own GCControllerTouchpad.touchState (up/down/moving)?
 // That element/property postdates the deployment target
 // and the dpad axes carry no presence, so it is read by
 // runtime lookup: nil = unknown on this OS/pad (caller
-// falls back to the axes), @YES/@NO = known. The state is
-// per surface, not per finger — see the claim rule below.
--(NSNumber*) gpTouchpadSurfacePresent:(Controller*)controller
+// falls back to the axes), @YES/@NO = known for this
+// index. Review-27 aggregated every touchpad element, so
+// one finger down made the surface "present" for both
+// indices and a claim rule had to guess the owner — a
+// second finger landing exactly at centre while the
+// first was down (or both at centre) was never claimed.
+// Each index has its own touchpad element: find it by
+// its input name, else by the touchSurface dpad it wraps
+// (the very element handleControllerTouchpad: was given).
+-(NSNumber*) gpTouchpadPresent:(Controller*)controller
+                         touch:(GCControllerDirectionPad*)touch
+                         index:(int)index
 {
     if (@available(iOS 14.0, tvOS 14.0, *)) {
         id profile = controller.gamepad.physicalInputProfile;
@@ -1536,21 +1557,27 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
             || [pads count] == 0) {
             return nil;
         }
-        BOOL sawState = NO;
-        for (id pad in [pads allValues]) {
-            if (![pad respondsToSelector:NSSelectorFromString(@"touchState")]) {
-                continue;
-            }
-            NSNumber *state = [pad valueForKey:@"touchState"];
-            if (state == nil) {
-                continue;
-            }
-            sawState = YES;
-            if ([state integerValue] != 0) { // down or moving; up is 0
-                return @YES;
+        id pad = pads[index == 0 ? GCInputDualShockTouchpadOne
+                                 : GCInputDualShockTouchpadTwo];
+        if (pad == nil) {
+            for (id candidate in [pads allValues]) {
+                if ([candidate respondsToSelector:
+                        NSSelectorFromString(@"touchSurface")]
+                    && [candidate valueForKey:@"touchSurface"] == touch) {
+                    pad = candidate;
+                    break;
+                }
             }
         }
-        return sawState ? @NO : nil;
+        if (pad == nil
+            || ![pad respondsToSelector:NSSelectorFromString(@"touchState")]) {
+            return nil;
+        }
+        NSNumber *state = [pad valueForKey:@"touchState"];
+        if (state == nil) {
+            return nil;
+        }
+        return @([state integerValue] != 0); // down/moving; up is 0
     }
     return nil;
 }
@@ -1571,28 +1598,21 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
         return;
     }
     controller_touch_context_t context = index == 0 ? controller.primaryTouch : controller.secondaryTouch;
-    controller_touch_context_t other = index == 0 ? controller.secondaryTouch : controller.primaryTouch;
 
     // This magic is courtesy of SDL
     float normalizedX = (1.0f + touch.xAxis.value) * 0.5f;
     float normalizedY = 1.0f - (1.0f + touch.yAxis.value) * 0.5f;
 
-    // Review-27: presence. Nonzero axes are a touch; exact
-    // centre (0, 0) is one only if the surface says a finger
-    // is down. touchState is per surface, so a centre touch
-    // is claimed by this index only if it already owns a
-    // touch (moving through centre) or the other index is
-    // idle (down at centre) — otherwise the surface touch
-    // is the other finger's. Unknown surface state keeps
-    // the old axes-only behaviour.
-    BOOL present;
-    if (touch.xAxis.value || touch.yAxis.value) {
-        present = YES;
-    } else {
-        NSNumber *surface = [self gpTouchpadSurfacePresent:controller];
-        present = surface != nil && [surface boolValue]
-            && (context.active || !other.active);
-    }
+    // Review-28: presence is per index (see
+    // gpTouchpadPresent:touch:index:). A known touchState
+    // decides outright — down at exact centre (0, 0) is a
+    // touch the axes alone missed, and up with stale
+    // nonzero axes is a lift the axes alone stuck down.
+    // Unknown state keeps the old axes-only behaviour.
+    NSNumber *known = [self gpTouchpadPresent:controller
+                                        touch:touch index:index];
+    BOOL present = known != nil ? [known boolValue]
+        : (touch.xAxis.value || touch.yAxis.value);
 
     if (context.active && !present) {
         // If we went from a touch to no touch, generate a touch up event
@@ -1931,6 +1951,18 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
 // Review-9 A-L3: send a mouse button event and remember what
 // this mouse currently holds down.
 -(void) gpSendMouseButton:(int)button pressed:(BOOL)pressed forMouse:(GCMouse*)mouse API_AVAILABLE(ios(14.0)) {
+    // Review-28: owner only for presses — a superseded
+    // stream's handler (not yet overwritten by the new
+    // stream's registration, or on a mouse the new stream
+    // never registered) pressed into the new session, and
+    // the gate recorded it for replay. Releases still go
+    // through: the gcmouse source is device-stable, so a
+    // real release must clear a hold replayed across the
+    // swap, and a release of a press blocked above is a
+    // gate no-op.
+    if (pressed && ![GPInputGate gpIsOwner:self]) {
+        return;
+    }
     // Review-14 A-F1/F7: gate + refcount across every mouse
     // source; the associated mask stays as this mouse's record
     // for unregister, the gate source is device-stable.
@@ -1989,7 +2021,10 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
     // retain the mouse that (transitively) retains them.
     __weak GCMouse* weakMouse = mouse;
     mouse.mouseInput.mouseMovedHandler = ^(GCMouseInput * _Nonnull mouse, float deltaX, float deltaY) {
-        if (![GPInputGate gpIsEstablished]) return; // Review-14 A-F1
+        // Review-28: owner too, like the tvOS scroll handlers
+        // below — established alone is the new session's gate.
+        if (![GPInputGate gpIsOwner:self]
+            || ![GPInputGate gpIsEstablished]) return; // Review-14 A-F1
         self->accumulatedDeltaX += deltaX / MOUSE_SPEED_DIVISOR;
         self->accumulatedDeltaY += -deltaY / MOUSE_SPEED_DIVISOR;
         

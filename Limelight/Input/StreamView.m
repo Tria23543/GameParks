@@ -885,6 +885,22 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
 #endif
 
 - (void)touchesBegan:(NSSet *)touches withEvent:(UIEvent *)event {
+    // Review-28: owner only for touch forwarding. A
+    // superseded view forwarded began/moved to its OSC and
+    // mouse handler, whose gate sources (absolute:/relative:
+    // <handler>) pressed/moved into the new session and
+    // replayed at establishment; the three-finger keyboard
+    // toggle fired too. Invalidate the handler instead, so
+    // a hold begun before the swap releases now rather
+    // than replaying. Ended/cancelled below still clear
+    // the OSC, but release via invalidation, never via a
+    // forwarded tap/rearm.
+    if (![GPInputGate gpIsOwner:_gpControllerSupport]) {
+        if ([touchHandler respondsToSelector:@selector(gpInvalidateTimers)]) {
+            [(id)touchHandler gpInvalidateTimers];
+        }
+        return;
+    }
     if (_gpActiveTouches == nil) {
         _gpActiveTouches = [NSMutableSet set];
     }
@@ -1155,6 +1171,14 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
 }
 
 - (void)touchesMoved:(NSSet *)touches withEvent:(UIEvent *)event {
+    if (![GPInputGate gpIsOwner:_gpControllerSupport]) {
+        // Review-28: see touchesBegan: — no forwarding, and
+        // release any pre-swap hold instead of moving it.
+        if ([touchHandler respondsToSelector:@selector(gpInvalidateTimers)]) {
+            [(id)touchHandler gpInvalidateTimers];
+        }
+        return;
+    }
     NSSet *remaining = touches;
 #if !TARGET_OS_TV
     remaining = [self gpTouchesAfterStylus:touches];
@@ -1205,6 +1229,17 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
 }
 
 - (void)pressesBegan:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
+    // Review-28: owner only — a superseded view still in
+    // the responder chain pressed physical keys into the
+    // new session (recorded by the gate for replay). The
+    // ended/cancelled paths below stay unguarded: they are
+    // releases of the device-stable physical source, and
+    // blocking one would stick a key replayed across the
+    // swap; a release of a press blocked here is a no-op.
+    if (![GPInputGate gpIsOwner:_gpControllerSupport]) {
+        [super pressesBegan:presses withEvent:event];
+        return;
+    }
     BOOL handled = NO;
     
     if (@available(iOS 13.4, tvOS 13.4, *)) {
@@ -1294,7 +1329,14 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
     // undisturbed.
     NSSet* gpMouseTouches = [self gpMouseTouches:remaining];
     [onScreenControls handleTouchUpEvent:remaining];
-    if (gpMouseTouches.count > 0) {
+    if (![GPInputGate gpIsOwner:_gpControllerSupport]) {
+        // Review-28: release-only (see touchesBegan:) — a
+        // forwarded end could tap-click or rearm/press
+        // into the new session; invalidation just releases.
+        if ([touchHandler respondsToSelector:@selector(gpInvalidateTimers)]) {
+            [(id)touchHandler gpInvalidateTimers];
+        }
+    } else if (gpMouseTouches.count > 0) {
         [touchHandler touchesEnded:gpMouseTouches withEvent:event];
     }
 }
@@ -1319,7 +1361,12 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
 #endif
     NSSet* gpMouseTouches = [self gpMouseTouches:remaining];
     [onScreenControls handleTouchCancelledEvent:remaining];
-    if (gpMouseTouches.count > 0) {
+    if (![GPInputGate gpIsOwner:_gpControllerSupport]) {
+        // Review-28: release-only, as touchesEnded: above.
+        if ([touchHandler respondsToSelector:@selector(gpInvalidateTimers)]) {
+            [(id)touchHandler gpInvalidateTimers];
+        }
+    } else if (gpMouseTouches.count > 0) {
         [touchHandler touchesCancelled:gpMouseTouches withEvent:event];
     }
 }
@@ -1492,23 +1539,33 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
     // Using velocityInView is 0 for discrete scroll events
     // when scrolling very slowly, but translationInView does work.
     CGPoint currentScrollTranslation = [gesture translationInView:self];
-    
+
+    // Review-28: send the magnitude, not just the sign.
+    // A fast wheel spin coalesces several notches into one
+    // Changed event whose translation delta is several
+    // clicks; sending +/-1 collapsed it to a single click.
+    // Each axis advances only by the whole clicks sent, so
+    // a sub-click residual (slow wheel) accumulates into
+    // the next event instead of being truncated away by
+    // the old short cast + unconditional last= current.
     {
-        short translationDeltaY = currentScrollTranslation.y - lastScrollTranslation.y;
-        if (translationDeltaY != 0) {
-            if ([GPInputGate gpIsEstablished]) LiSendScrollEvent(translationDeltaY > 0 ? 1 : -1); // Review-14 A-F1
+        int clicksY = (int)(currentScrollTranslation.y - lastScrollTranslation.y);
+        clicksY = MAX(-127, MIN(127, clicksY));
+        if (clicksY != 0) {
+            if ([GPInputGate gpIsEstablished]) LiSendScrollEvent((signed char)clicksY); // Review-14 A-F1
+            lastScrollTranslation.y += clicksY;
         }
     }
 
     {
-        short translationDeltaX = currentScrollTranslation.x - lastScrollTranslation.x;
-        if (translationDeltaX != 0) {
+        int clicksX = (int)(currentScrollTranslation.x - lastScrollTranslation.x);
+        clicksX = MAX(-127, MIN(127, clicksX));
+        if (clicksX != 0) {
             // Direction is reversed from vertical scrolling
-            if ([GPInputGate gpIsEstablished]) LiSendHScrollEvent(translationDeltaX < 0 ? 1 : -1); // Review-14 A-F1
+            if ([GPInputGate gpIsEstablished]) LiSendHScrollEvent((signed char)-clicksX); // Review-14 A-F1
+            lastScrollTranslation.x += clicksX;
         }
     }
-    
-    lastScrollTranslation = currentScrollTranslation;
 }
 
 #endif

@@ -20,6 +20,11 @@
 #include <sys/socket.h>
 #include <netdb.h>
 
+@interface DiscoveryManager ()
+- (void) gpNotifyHosts:(NSArray*)hosts
+     removalGeneration:(NSUInteger)removalGeneration;
+@end
+
 @implementation DiscoveryManager {
     NSMutableArray* _hostQueue;
     // GP v2.8 (D-15): paused hosts are tracked by UUID string, not
@@ -79,7 +84,8 @@
     {
         [self addHostToDiscovery:host];
     }
-    [_callback updateAllHosts:_hostQueue];
+    [self gpNotifyHosts:_hostQueue
+      removalGeneration:_removalGeneration];
     
     _opQueue = [[NSOperationQueue alloc] init];
     _mdnsMan = [[MDNSManager alloc] initWithCallback:self];
@@ -942,11 +948,16 @@
     // sighting could carry the known host's codec support
     // onto a different PC.)
     NSString *knownUUIDToValidate = nil;
+    // Review-27: the sighting address that matched the
+    // known host, kept for the identity probe below.
+    NSString *matchedAddressToValidate = nil;
     @synchronized (_hostQueue) {
         TemporaryHost *known = host.uuid.length > 0
             ? [self getHostInDiscovery:host.uuid] : nil;
+        NSString *matchedAddress = nil;
         if (known == nil) {
-            NSMutableSet<NSString*> *sightingKeys = [NSMutableSet set];
+            NSMutableDictionary<NSString*, NSString*> *sightingKeys =
+                [NSMutableDictionary dictionary];
             NSMutableArray<NSString*> *sightingAddresses =
                 [NSMutableArray array];
             if (host.localAddress.length > 0) {
@@ -969,8 +980,8 @@
                     ? [NSString stringWithFormat:@"%@|%u", key,
                        [Utils addressPortStringToPort:address]]
                     : address;
-                if (key.length > 0) {
-                    [sightingKeys addObject:key];
+                if (key.length > 0 && sightingKeys[key] == nil) {
+                    sightingKeys[key] = address;
                 }
             }
             for (TemporaryHost *queued in _hostQueue) {
@@ -997,9 +1008,9 @@
                         ? [NSString stringWithFormat:@"%@|%u", key,
                            [Utils addressPortStringToPort:address]]
                         : address;
-                    if (key.length > 0
-                        && [sightingKeys containsObject:key]) {
+                    if (key.length > 0 && sightingKeys[key] != nil) {
                         known = queued;
+                        matchedAddress = sightingKeys[key];
                         break;
                     }
                 }
@@ -1029,6 +1040,7 @@
                 // Address-matched only: validate the UUID
                 // before merging (outside the lock, below).
                 knownUUIDToValidate = [known.uuid copy];
+                matchedAddressToValidate = [matchedAddress copy];
             }
         }
     }
@@ -1038,56 +1050,102 @@
         // pause still blocks the worker's populate/save of
         // the known host — it only answers "is the PC at
         // this address still the known host?" Fast-fail
-        // HTTP, no fallback: the primary already is HTTP.
+        // HTTP; the primary already is HTTP.
         NSString *probeAddress = host.activeAddress.length > 0
             ? host.activeAddress
             : (host.localAddress.length > 0
                ? host.localAddress
                : (host.gpLocalAddressCandidates.firstObject
                   ?: host.ipv6Address));
-        if (probeAddress.length == 0) {
+        // Review-27: fall back to the address that matched
+        // the known host when the primary probe is
+        // inconclusive. The primary is the sighting's
+        // first-ranked candidate, which can be a dead
+        // interface address; probing only it left a
+        // genuine sighting unvalidated (never merged)
+        // even though the matched address would have
+        // answered as the known host. A definitive answer
+        // (the known UUID, or a different one) at either
+        // address stops the loop — a different PC at the
+        // primary must not be overridden by the matched
+        // address, or its addresses would merge into the
+        // known host.
+        NSMutableArray<NSString*> *probeAddresses =
+            [NSMutableArray array];
+        if (probeAddress.length > 0) {
+            [probeAddresses addObject:probeAddress];
+        }
+        if (matchedAddressToValidate.length > 0) {
+            NSString *primaryKey = probeAddress.length > 0
+                ? [Utils gpCanonicalAddressKeyForAddressPortString:probeAddress]
+                : nil;
+            NSString *matchedKey = [Utils
+                gpCanonicalAddressKeyForAddressPortString:matchedAddressToValidate];
+            BOOL sameAddress = primaryKey != nil && matchedKey != nil
+                ? [primaryKey isEqualToString:matchedKey]
+                    && [Utils addressPortStringToPort:probeAddress]
+                        == [Utils addressPortStringToPort:matchedAddressToValidate]
+                : [probeAddress isEqualToString:matchedAddressToValidate];
+            if (!sameAddress) {
+                [probeAddresses addObject:matchedAddressToValidate];
+            }
+        }
+        if (probeAddresses.count == 0) {
             return; // unvalidated: never merge
         }
-        HttpManager *probeMan = [[HttpManager alloc]
-            initWithAddress:probeAddress httpsPort:0 serverCert:nil];
-        ServerInfoResponse *probeResp =
-            [[ServerInfoResponse alloc] init];
-        [probeMan executeRequestSynchronously:
-            [HttpRequest requestForResponse:probeResp
-                             withUrlRequest:[probeMan newHttpServerInfoRequest:true]]];
-        if ([probeResp isStatusOk]
-            && [probeResp gpIsForHostUUID:knownUUIDToValidate]) {
-            // Validated: merge under the known identity,
-            // rechecking discovery/removal and that the
-            // known host is still queued, atomically with
-            // the merge.
-            @synchronized (_hostQueue) {
-                if (!shouldDiscover
-                    || removalGeneration != _removalGeneration
-                    || [self getHostInDiscovery:knownUUIDToValidate] == nil) {
-                    return;
+        BOOL identifiedAsDifferentHost = NO;
+        for (NSString *address in probeAddresses) {
+            HttpManager *probeMan = [[HttpManager alloc]
+                initWithAddress:address httpsPort:0 serverCert:nil];
+            ServerInfoResponse *probeResp =
+                [[ServerInfoResponse alloc] init];
+            [probeMan executeRequestSynchronously:
+                [HttpRequest requestForResponse:probeResp
+                                 withUrlRequest:[probeMan newHttpServerInfoRequest:true]]];
+            if ([probeResp isStatusOk]
+                && [probeResp gpIsForHostUUID:knownUUIDToValidate]) {
+                // Validated: merge under the known identity,
+                // rechecking discovery/removal and that the
+                // known host is still queued, atomically with
+                // the merge. The answering address becomes
+                // the active one — merging the sighting's
+                // dead primary over the known host's active
+                // address would undo the fallback.
+                @synchronized (_hostQueue) {
+                    if (!shouldDiscover
+                        || removalGeneration != _removalGeneration
+                        || [self getHostInDiscovery:knownUUIDToValidate] == nil) {
+                        return;
+                    }
+                    host.uuid = knownUUIDToValidate;
+                    host.activeAddress = address;
+                    [self addHostToDiscovery:host]; // merge only
                 }
-                host.uuid = knownUUIDToValidate;
-                [self addHostToDiscovery:host]; // merge only
+                return;
             }
-            return;
+            if ([probeResp isStatusOk]
+                && [probeResp gpIsForHostUUID:nil]) {
+                // Identified as a DIFFERENT PC now at a known
+                // address: fall through to the poll below, which
+                // adds it as itself. The known host is untouched.
+                Log(LOG_I, @"mDNS sighting at %@ is a different host than %@",
+                    address, knownUUIDToValidate);
+                identifiedAsDifferentHost = YES;
+                break;
+            }
+            // No answer, or an answer with no UUID:
+            // inconclusive at this address — try the
+            // matched-address fallback before giving up.
         }
-        if (![probeResp isStatusOk]
-            || ![probeResp gpIsForHostUUID:nil]) {
-            // No answer, or an answer with no UUID: the
-            // sighting is unvalidated, so it must not merge
-            // into the known host. The known host's worker
-            // (or its resume) still polls the matched
-            // address and validates identity there.
+        // Unvalidated at every probed address: the sighting
+        // must not merge into the known host. The known
+        // host's worker (or its resume) still polls the
+        // matched address and validates identity there.
+        if (!identifiedAsDifferentHost) {
             Log(LOG_I, @"mDNS sighting at %@ not validated as %@; not merging",
-                probeAddress, knownUUIDToValidate);
+                probeAddresses.firstObject, knownUUIDToValidate);
             return;
         }
-        // Identified as a DIFFERENT PC now at a known
-        // address: fall through to the poll below, which
-        // adds it as itself. The known host is untouched.
-        Log(LOG_I, @"mDNS sighting at %@ is a different host than %@",
-            probeAddress, knownUUIDToValidate);
     }
     // Discover the hosts before adding to eliminate duplicates
     Log(LOG_D, @"Found host through MDNS: %@:", host.name);
@@ -1130,7 +1188,35 @@
         }
     }
     if (hostsSnapshot != nil) {
-        [_callback updateAllHosts:hostsSnapshot];
+        // removalGeneration was rechecked equal inside the
+        // lock above, so it is the snapshot's stamp.
+        [self gpNotifyHosts:hostsSnapshot
+          removalGeneration:removalGeneration];
+    }
+}
+
+// Review-27: stamped callback when the consumer supports
+// it, plain list otherwise (legacy UI).
+- (void) gpNotifyHosts:(NSArray*)hosts
+     removalGeneration:(NSUInteger)removalGeneration {
+    if ([_callback respondsToSelector:
+            @selector(updateAllHosts:removalGeneration:)]) {
+        [_callback updateAllHosts:hosts
+                removalGeneration:removalGeneration];
+    } else {
+        [_callback updateAllHosts:hosts];
+    }
+}
+
+- (NSUInteger) gpRemovalGeneration {
+    @synchronized (_hostQueue) {
+        return _removalGeneration;
+    }
+}
+
+- (NSArray*) gpHostsSnapshot {
+    @synchronized (_hostQueue) {
+        return [_hostQueue copy];
     }
 }
 

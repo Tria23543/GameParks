@@ -53,6 +53,8 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
 - (void)pairSuccessful:(NSData *)serverCert generation:(NSUInteger)generation;
 - (void)pairFailed:(NSString *)message generation:(NSUInteger)generation;
 - (void)alreadyPairedWithGeneration:(NSUInteger)generation;
+- (void)updateAllHosts:(NSArray *)hosts
+     removalGeneration:(NSUInteger)removalGeneration;
 @end
 
 // GP v2.5 (A-13): PairManager's callbacks carry no sender, so each
@@ -588,11 +590,88 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
 #pragma mark - DiscoveryCallback
 
 - (void)updateAllHosts:(NSArray *)hosts {
+    // Unstamped list: no snapshot generation to check.
+    [self updateAllHosts:hosts removalGeneration:NSUIntegerMax];
+}
+
+- (void)updateAllHosts:(NSArray *)hosts
+     removalGeneration:(NSUInteger)removalGeneration {
     // We must copy the array here because it could be modified
     // before our main thread dispatch happens (upstream does this).
     NSArray *hostsCopy = [NSArray arrayWithArray:hosts];
+    // Review-27: host generations as this update arrived. The
+    // list is a snapshot; a host removed while the main-queue
+    // block below waits (its generation bumped, and it is no
+    // longer in _hosts) must not be resurrected by the stale
+    // snapshot replacing the list wholesale. A removal that
+    // completed before the update arrived is in the snapshot
+    // and does not block a genuine rediscovery in the list.
+    NSDictionary<NSString *, NSNumber *> *generationsAtStart;
+    @synchronized (_hostGenerations) {
+        generationsAtStart = [_hostGenerations copy];
+    }
     dispatch_async(dispatch_get_main_queue(), ^{
-        NSArray<TemporaryHost *> *sorted = [self sortedHosts:hostsCopy];
+        // Review-27: a removal after the snapshot was taken
+        // (even before this update arrived, which the
+        // generation snapshot above cannot see) moves the
+        // discovery removal generation past the stamp —
+        // refresh from the queue instead of applying the
+        // stale list. _discMan is set by the time this
+        // block runs, including for the init-time update.
+        NSArray *effectiveHosts = hostsCopy;
+        if (removalGeneration != NSUIntegerMax
+            && self->_discMan != nil
+            && removalGeneration
+                != [self->_discMan gpRemovalGeneration]) {
+            effectiveHosts = [self->_discMan gpHostsSnapshot];
+        }
+        // Reconcile the snapshot with the current list rather
+        // than replacing it: snapshot hosts removed since the
+        // update arrived are dropped (unless re-added since,
+        // in which case the session's current instance wins
+        // over the snapshot's stale one), and hosts added
+        // since the snapshot was taken are kept — a stale
+        // list must neither resurrect the removed nor drop
+        // the newly added.
+        NSMutableArray<TemporaryHost *> *reconciled =
+            [NSMutableArray array];
+        NSMutableSet<NSString *> *seenUUIDs = [NSMutableSet set];
+        for (TemporaryHost *host in effectiveHosts) {
+            TemporaryHost *current = [self hostWithUUID:host.uuid];
+            if (current == nil
+                && [self->_hosts indexOfObjectIdenticalTo:host]
+                    != NSNotFound) {
+                current = host;
+            }
+            NSString *hostKey = [self hostKeyForHost:host];
+            if (current == nil
+                && [self generationForHostKey:hostKey]
+                    != [generationsAtStart[hostKey] unsignedIntegerValue]) {
+                continue; // removed while this update waited
+            }
+            TemporaryHost *winner = current ?: host;
+            if (winner.uuid.length > 0) {
+                if ([seenUUIDs containsObject:winner.uuid]) {
+                    continue;
+                }
+                [seenUUIDs addObject:winner.uuid];
+            }
+            if ([reconciled indexOfObjectIdenticalTo:winner]
+                    == NSNotFound) {
+                [reconciled addObject:winner];
+            }
+        }
+        for (TemporaryHost *host in self->_hosts) {
+            BOOL listed = [reconciled indexOfObjectIdenticalTo:host]
+                != NSNotFound
+                || (host.uuid.length > 0
+                    && [seenUUIDs containsObject:host.uuid]);
+            if (!listed) {
+                [reconciled addObject:host];
+            }
+        }
+        NSArray<TemporaryHost *> *sorted =
+            [self sortedHosts:reconciled];
         // GP: publish only on a real change. Discovery polls every
         // couple of seconds; notifying unconditionally would rebuild
         // the screens constantly and eat touches mid-tap.
@@ -608,18 +687,26 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
 /// Adopts a host validated by the subnet scanner. discoverHost has
 /// already added it to DiscoveryManager's queue, so this only
 /// persists it and merges it into the visible list.
-- (void)adoptScannedHost:(TemporaryHost *)host {
+/// generationsAtStart is captured when the sweep starts
+/// (Review-27): capturing at adoption time was too late — a
+/// removal landing between discoverHost adding the host and
+/// the scanner handing it over was already in the captured
+/// generation, so the adoption persisted and re-listed a PC
+/// the user had just removed.
+- (void)adoptScannedHost:(TemporaryHost *)host
+      generationsAtStart:(NSDictionary<NSString *, NSNumber *> *)generationsAtStart {
     if (host.uuid.length == 0) {
         return; // Review-13 B-L3: unmatchable, unpersistable
     }
-    // Review-26: capture the host's generation now; a
-    // removal landing before the main-queue block runs
-    // bumps it, and adopting then would persist and
-    // re-list a PC the user just removed.
     NSString *hostKey = [self hostKeyForHost:host];
-    NSUInteger generation = [self generationForHostKey:hostKey];
+    NSUInteger generation =
+        [generationsAtStart[hostKey] unsignedIntegerValue];
     dispatch_async(dispatch_get_main_queue(), ^{
         if ([self generationForHostKey:hostKey] != generation) {
+            // Removed during the sweep (or since). If it was
+            // also re-added, that path already persisted and
+            // listed it; adopting the scanned instance over
+            // it would only overwrite the re-add.
             return;
         }
         DataManager *dataMan = [[DataManager alloc] init];
@@ -656,6 +743,12 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
         && [[NSDate date] timeIntervalSinceDate:_lastScanStart] < 20) {
         return;
     }
+    // Review-27: capture host generations before the sweep
+    // starts (see adoptScannedHost:generationsAtStart:).
+    NSDictionary<NSString *, NSNumber *> *generationsAtStart;
+    @synchronized (_hostGenerations) {
+        generationsAtStart = [_hostGenerations copy];
+    }
     _scanInProgress = YES;
     _lastScanStart = [NSDate date];
     _scanGeneration += 1;
@@ -679,7 +772,8 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
         sortedArrayUsingSelector:@selector(compare:)];
     __weak typeof(self) weakSelf = self;
     [_scanner scanWithDiscoveryManager:_discMan onHost:^(TemporaryHost *host) {
-        [weakSelf adoptScannedHost:host];
+        [weakSelf adoptScannedHost:host
+                generationsAtStart:generationsAtStart];
     } completion:^(BOOL completed) {
         GPSessionController *strongSelf = weakSelf;
         if (strongSelf == nil || strongSelf->_scanGeneration != scanGeneration) {
@@ -1717,16 +1811,28 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
                 // address appeared to do nothing.
                 dispatch_async(dispatch_get_main_queue(), ^{
                     NSString *hostKey = [self hostKeyForHost:host];
-                    if ([self generationForHostKey:hostKey]
-                        != [generationsAtStart[hostKey] unsignedIntegerValue]) {
+                    // Review-27: a moved generation blocks the
+                    // add only while the host is absent. If it
+                    // was removed AND re-added during the probe
+                    // it is present again, and failing this
+                    // deliberate add (or persisting the probe's
+                    // stale instance over the re-add) is wrong —
+                    // persist/select the present instance, the
+                    // same refinement discoverHost already makes
+                    // for its queue merge.
+                    TemporaryHost *present =
+                        [self hostWithUUID:host.uuid];
+                    if (present == nil
+                        && [self generationForHostKey:hostKey]
+                            != [generationsAtStart[hostKey] unsignedIntegerValue]) {
                         completion(NO, @"That PC was removed while it was being added.");
                         return;
                     }
                     // GP: persist now; upstream relies on the
                     // discovery worker's next poll to save it.
                     DataManager *dataMan = [[DataManager alloc] init];
-                    [dataMan updateHost:host];
-                    if ([self hostWithUUID:host.uuid] == nil) {
+                    [dataMan updateHost:present ?: host];
+                    if (present == nil) {
                         NSMutableArray<TemporaryHost *> *merged = [self->_hosts mutableCopy];
                         [merged addObject:host];
                         self->_hosts = [self sortedHosts:merged];
@@ -1734,7 +1840,7 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
                     // GP v2.6 (A-55): route through the helper so
                     // focusing the newly added host supersedes any
                     // in-flight work for the previously selected one.
-                    [self setSelectedHostInternal:[self hostWithUUID:host.uuid] ?: host];
+                    [self setSelectedHostInternal:present ?: host];
                     [self postHostsChanged];
                     completion(YES, nil);
                 });

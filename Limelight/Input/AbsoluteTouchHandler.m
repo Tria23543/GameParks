@@ -49,6 +49,15 @@
     // recorded for every finger, second included.
     NSMutableDictionary<NSValue *, NSValue *> *_gpTouchOrigins;
     NSMutableSet<NSValue *> *_gpMoveCancelledTouches;
+    // Review-28: left is actually down from this handler.
+    // A gesture that STARTED with two fingers never pressed
+    // it, so the return-to-one-finger rearm below must press
+    // it then (its old comment assumed it had been down
+    // throughout) instead of arming a long-press over a
+    // button that was never down.
+    BOOL _gpLeftPressed;
+    // Review-28: teardown is terminal (see gpInvalidateTimers).
+    BOOL _gpInvalidated;
     UITouch* lastTouchDown;
     CGPoint lastTouchDownLocation;
     UITouch* lastTouchUp;
@@ -68,10 +77,18 @@
 // Review-13 A6: teardown — kill the long-press timer (it
 // retains this handler and would press the right button
 // after the stream ended) and release held buttons.
+// Review-28: and stay dead. The cleared active set meant
+// a still-down finger's next move fell into the
+// single-finger path and moved the cursor after teardown,
+// and a fresh touch-down pressed left / armed the timer
+// again — recorded by the gate and replayed into the
+// next stream. Every entry point checks _gpInvalidated.
 - (void)gpInvalidateTimers {
+    _gpInvalidated = YES;
     [longPressTimer invalidate];
     longPressTimer = nil;
     _gpLongPressFired = NO;
+    _gpLeftPressed = NO; // Review-28
     [_gpTouchOrigins removeAllObjects]; // Review-27
     [_gpMoveCancelledTouches removeAllObjects];
     if ([_gpActiveTouches count] > 0) {
@@ -96,11 +113,12 @@
     // Review-25: a timer that raced a second finger down
     // must not fire under two fingers; the return to one
     // finger rearms it.
-    if ([_gpActiveTouches count] != 1) {
+    if (_gpInvalidated || [_gpActiveTouches count] != 1) {
         longPressTimer = nil;
         return;
     }
     _gpLongPressFired = YES;
+    _gpLeftPressed = NO; // Review-28
     // Raise the left click and start a right click
     [self gpMouseButton:BUTTON_LEFT pressed:NO];
     [self gpMouseButton:BUTTON_RIGHT pressed:YES];
@@ -130,6 +148,7 @@
 }
 
 - (void)touchesBegan:(NSSet *)touches withEvent:(UIEvent *)event {
+    if (_gpInvalidated) return; // Review-28: after teardown
     if (_gpActiveTouches == nil) {
         _gpActiveTouches = [NSMutableSet set];
         _gpTouchOrigins = [NSMutableDictionary dictionary]; // Review-27
@@ -167,6 +186,7 @@
     
     // Press the left button down
     _gpLongPressFired = NO;
+    _gpLeftPressed = YES; // Review-28
     [self gpMouseButton:BUTTON_LEFT pressed:YES];
 
     // Start the long press timer
@@ -177,6 +197,7 @@
 }
 
 - (void)touchesMoved:(NSSet *)touches withEvent:(UIEvent *)event {
+    if (_gpInvalidated) return; // Review-28: after teardown
     // Review-27: track every finger's move-cancel even
     // while two are down (no cursor move then) — a drag
     // under a second finger must not rearm on its lift.
@@ -203,6 +224,7 @@
 - (void)gpTouchesEnded:(NSSet *)touches
              withEvent:(UIEvent *)event
              cancelled:(BOOL)cancelled {
+    if (_gpInvalidated) return; // Review-28: teardown released already
     // Review-10 A-L2: release only when the handler's own
     // touches have all ended (cancelled forwards here too).
     BOOL ownedTouchEnded = [_gpActiveTouches intersectsSet:touches];
@@ -219,6 +241,29 @@
     // lifted finger's own drag no longer blocks a
     // stationary remaining finger.
     UITouch *gpRemaining = [_gpActiveTouches anyObject];
+    // Review-28: left is down throughout only when the
+    // gesture started with one finger. Two fingers landing
+    // together never pressed it (touchesBegan: returns
+    // above one finger), so the rearm below armed a
+    // long-press over nothing: a quick lift clicked
+    // nothing at all, and a hold raised a left that was
+    // never down before pressing right at wherever the
+    // cursor happened to sit. A sole remaining finger is
+    // a left-button hold in absolute mode — press it now,
+    // at that finger, exactly as its touch-down would
+    // have. This is not gated on the rearm conditions
+    // below: a remaining finger that already dragged (or
+    // whose partner was cancelled) still drags with left
+    // down, it just must not arm the right-click. A fired
+    // long-press is the exception: right is down and left
+    // was deliberately raised.
+    if (ownedTouchEnded && [_gpActiveTouches count] == 1
+        && !_gpLongPressFired && !_gpLeftPressed) {
+        [view updateCursorLocation:[gpRemaining locationInView:view]
+                           isMouse:NO];
+        _gpLeftPressed = YES;
+        [self gpMouseButton:BUTTON_LEFT pressed:YES];
+    }
     if (ownedTouchEnded && [_gpActiveTouches count] == 1
         && !_gpLongPressFired
         && ![_gpMoveCancelledTouches containsObject:
@@ -229,9 +274,9 @@
         // remaining finger holding still never got its
         // right-click. Rearm from the remaining finger's
         // current position (the move-delta origin follows
-        // it, not the lifted finger). Left stays down, as
-        // it has throughout. If the long-press already
-        // fired, right is down and there is nothing to arm.
+        // it, not the lifted finger). If the long-press
+        // already fired, right is down and there is nothing
+        // to arm. (Left itself is pressed above, Review-28.)
         UITouch* remaining = gpRemaining;
         lastTouchDown = remaining;
         // Review-27: the move-delta origin is the remaining
@@ -247,6 +292,7 @@
         [longPressTimer invalidate];
         longPressTimer = nil;
         _gpLongPressFired = NO;
+        _gpLeftPressed = NO; // Review-28
         [_gpTouchOrigins removeAllObjects]; // Review-27
         [_gpMoveCancelledTouches removeAllObjects];
 
