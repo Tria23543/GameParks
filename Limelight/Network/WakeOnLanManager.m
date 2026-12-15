@@ -20,7 +20,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 #include <unistd.h>
 
 // Directed subnet broadcast candidates for Wake-on-LAN.
@@ -554,16 +553,14 @@ int LiFindExternalAddressIP4(const char *stunServer,
     request[7] = 0x42; // magic cookie
     arc4random_buf(request + 8, 12); // transaction ID
 
-    struct timespec start;
-    clock_gettime(CLOCK_MONOTONIC, &start);
+    // CFAbsoluteTime, not clock_gettime: <time.h> resolves to
+    // FFmpeg's libavutil/time.h on this project's header paths.
+    double start = CFAbsoluteTimeGetCurrent();
     const double timeoutSeconds = 3.0;
     double nextRetransmit = 0;
     int result = -2; // no usable response before the deadline
     while (result != 0) {
-        struct timespec now;
-        clock_gettime(CLOCK_MONOTONIC, &now);
-        double elapsed = (now.tv_sec - start.tv_sec)
-            + (now.tv_nsec - start.tv_nsec) / 1000000000.0;
+        double elapsed = CFAbsoluteTimeGetCurrent() - start;
         if (elapsed >= timeoutSeconds) {
             break;
         }
