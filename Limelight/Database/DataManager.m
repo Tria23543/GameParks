@@ -342,7 +342,7 @@ static NSInteger GPExactLegacyMatchScore(Host *record,
                 NSInteger sb = GPHostRecordScore(b);
                 if (sa != sb) return sa > sb ? NSOrderedAscending
                                              : NSOrderedDescending;
-                return [[[a objectID] URIRepresentation] absoluteString]
+                return [[[[a objectID] URIRepresentation] absoluteString]
                     compare:[[[b objectID] URIRepresentation] absoluteString]];
             }];
         for (Host* record in duplicates) {
