@@ -107,6 +107,12 @@ static void gpSendModifierKeys(char modifier, int action) {
     // even recorded lastMouseX/Y, so its dedupe suppressed
     // the first post-establishment report at the same spot.
     // Retain the latest of each and sync at establishment.
+    // Review-22 A3: explicit validity for lastMouseX/Y. The
+    // old (0,0) sentinel swallowed the FIRST indirect-pointer
+    // position (it only seeded lastMouseX/Y, never sent or
+    // retained), so a stationary pointer's first click landed
+    // wherever the host cursor already was.
+    BOOL _gpLastMouseValid;
     BOOL _gpPendingCursorValid;
     CGPoint _gpPendingCursorLocation; // raw view coords
     BOOL _gpPendingHoverValid;
@@ -455,6 +461,9 @@ static void gpSendModifierKeys(char modifier, int action) {
         // sync at all.
         if (event.phase == UITouchPhaseBegan
             || event.phase == UITouchPhaseMoved) {
+            // Review-22 A2: pen is down — a retained hover is
+            // stale and must not sync after the DOWN.
+            _gpPendingHoverValid = NO;
             [_gpStylusDownPending addObject:event];
         } else {
             [_gpStylusDownPending removeObject:event];
@@ -501,6 +510,14 @@ static void gpSendModifierKeys(char modifier, int action) {
                        [self getTiltFromAltitudeAngle:event.altitudeAngle]);
     } else if (type == LI_TOUCH_EVENT_DOWN) {
         [_gpStylusDownPending removeObject:event];
+        _gpPendingHoverValid = NO; // Review-22 A2
+    }
+    if (type == LI_TOUCH_EVENT_DOWN
+        || type == LI_TOUCH_EVENT_MOVE) {
+        // Review-22 A2: any live pen contact (DOWN, or the
+        // DOWN-sync preceding a MOVE) supersedes a retained
+        // hover captured before establishment.
+        _gpPendingHoverValid = NO;
     }
 
     int gpPenResult = LiSendPenEvent(type, LI_TOOL_TYPE_PEN, 0, location.x / videoSize.width, location.y / videoSize.height,
@@ -530,6 +547,11 @@ static void gpSendModifierKeys(char modifier, int action) {
         || ![GPInputGate gpIsOwner:_gpControllerSupport]) {
         return; // Review-21 A1: superseded view sends nothing
     }
+    // Review-22 A2: draining the pending set below used to
+    // defeat gpSyncPendingPositions' hover guard (it checked
+    // _gpStylusDownPending.count AFTER this drained it), so a
+    // stale retained hover synced right after the pen DOWN.
+    _gpPendingHoverValid = NO;
     CGSize videoSize = [self getVideoAreaSize];
     for (UITouch* event in [_gpStylusDownPending copy]) {
         [_gpStylusDownPending removeObject:event];
@@ -603,8 +625,13 @@ static void gpSendModifierKeys(char modifier, int action) {
         _gpPendingHoverValid = NO;
         LiSendPenEvent(type, LI_TOOL_TYPE_PEN, 0, location.x / videoSize.width, location.y / videoSize.height,
                        distance, 0.0f, 0.0f, rotationAngle, tiltAngle);
-    } else if (type == LI_TOUCH_EVENT_HOVER) {
+    } else if (type == LI_TOUCH_EVENT_HOVER
+               && _gpStylusDownPending.count == 0
+               && _gpStylusTouches.count == 0) {
         // Review-20 A1: retain for the establishment sync.
+        // Review-22 A2: never capture a hover while the pen
+        // is down — it is not hovering, and the retained
+        // hover would sync after the DOWN.
         _gpPendingHoverValid = YES;
         _gpPendingHoverLocation = [gesture locationInView:self];
         _gpPendingHoverDistance = distance;
@@ -625,23 +652,45 @@ static void gpSendModifierKeys(char modifier, int action) {
 // syncs regardless — a held button replayed by the gate
 // must land at the retained spot, not wherever the host
 // cursor happened to be.
+// Review-22 A1: cursor-only sync, callable BEFORE the gate
+// replays held mouse/keys at establishment. The retained
+// position used to sync after the replay, so a held button
+// pressed at the host cursor's old spot and only then moved.
+// Owner-guarded like the rest; deliberately not established-
+// guarded — connectionStarted (the caller) means the input
+// channel is up, and establishment/replay follows immediately
+// on the same main-queue block.
+- (void)gpSyncPendingCursorPosition {
+    if (![GPInputGate gpIsOwner:_gpControllerSupport]) {
+        _gpPendingCursorValid = NO;
+        return; // superseded view: the new stream owns input
+    }
+    if (!_gpPendingCursorValid) {
+        return;
+    }
+    _gpPendingCursorValid = NO;
+    CGSize videoSize = [self getVideoAreaSize];
+    CGPoint normalized = [self adjustCoordinatesForVideoArea:_gpPendingCursorLocation];
+    LiSendMousePositionEvent(normalized.x, normalized.y,
+                             videoSize.width, videoSize.height);
+    lastMouseX = normalized.x;
+    lastMouseY = normalized.y;
+    _gpLastMouseValid = YES; // Review-22 A3
+}
+
 - (void)gpSyncPendingPositions {
     if (![GPInputGate gpIsEstablished]
         || ![GPInputGate gpIsOwner:_gpControllerSupport]) {
         return; // superseded view: the new stream owns input
     }
     CGSize videoSize = [self getVideoAreaSize];
-    if (_gpPendingCursorValid) {
-        _gpPendingCursorValid = NO;
-        CGPoint normalized = [self adjustCoordinatesForVideoArea:_gpPendingCursorLocation];
-        LiSendMousePositionEvent(normalized.x, normalized.y,
-                                 videoSize.width, videoSize.height);
-        lastMouseX = normalized.x;
-        lastMouseY = normalized.y;
-    }
+    // Cursor normally already synced pre-replay (A1); this
+    // catches a position retained in between.
+    [self gpSyncPendingCursorPosition];
     if (_gpPendingHoverValid) {
         _gpPendingHoverValid = NO;
-        if (_gpStylusDownPending.count == 0) {
+        if (_gpStylusDownPending.count == 0
+            && _gpStylusTouches.count == 0) { // Review-22 A2
             CGPoint location = [self adjustCoordinatesForVideoArea:_gpPendingHoverLocation];
             LiSendPenEvent(LI_TOUCH_EVENT_HOVER, LI_TOOL_TYPE_PEN, 0,
                            location.x / videoSize.width,
@@ -1201,23 +1250,26 @@ static void gpSendModifierKeys(char modifier, int action) {
     // send it if the value has changed. We will receive one of these events
     // any time the user presses a modifier key, which can result in errant
     // mouse motion when using a Citrix X1 mouse.
-    if (normalizedLocation.x != lastMouseX || normalizedLocation.y != lastMouseY || !isMouse) {
-        if (lastMouseX != 0 || lastMouseY != 0 || !isMouse) {
-            if ([GPInputGate gpIsEstablished]) {
-                LiSendMousePositionEvent(normalizedLocation.x, normalizedLocation.y, videoSize.width, videoSize.height); // Review-14 A-F1
-                _gpPendingCursorValid = NO; // Review-20 A1: live position supersedes retained
-            } else {
-                // Review-20 A1: retain (absolute finger and
-                // indirect pointer share this path; latest
-                // report wins) for the establishment sync.
-                _gpPendingCursorValid = YES;
-                _gpPendingCursorLocation = location;
-            }
+    if (!_gpLastMouseValid
+        || normalizedLocation.x != lastMouseX || normalizedLocation.y != lastMouseY || !isMouse) {
+        // Review-22 A3: the first indirect position is a real
+        // position — send/retain it instead of only seeding
+        // the dedupe state (see _gpLastMouseValid).
+        if ([GPInputGate gpIsEstablished]) {
+            LiSendMousePositionEvent(normalizedLocation.x, normalizedLocation.y, videoSize.width, videoSize.height); // Review-14 A-F1
+            _gpPendingCursorValid = NO; // Review-20 A1: live position supersedes retained
+        } else {
+            // Review-20 A1: retain (absolute finger and
+            // indirect pointer share this path; latest
+            // report wins) for the establishment sync.
+            _gpPendingCursorValid = YES;
+            _gpPendingCursorLocation = location;
         }
         
         if (isMouse) {
             lastMouseX = normalizedLocation.x;
             lastMouseY = normalizedLocation.y;
+            _gpLastMouseValid = YES; // Review-22 A3
         }
     }
 }

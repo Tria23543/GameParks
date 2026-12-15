@@ -60,6 +60,7 @@
 - (void) gpResendHeldMouseButtons; // Review-12 A-L3
 - (void) gpSyncPendingPenDowns; // Review-19 A2
 - (void) gpSyncPendingPositions; // Review-20 A1
+- (void) gpSyncPendingCursorPosition; // Review-22 A1
 // Review-13 A6: invalidate timers and release held input at
 // stream teardown (the interaction/drag/long-press timers
 // retain their targets, so dealloc alone never runs).

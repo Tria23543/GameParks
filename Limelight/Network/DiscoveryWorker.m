@@ -141,29 +141,29 @@ static const float POLL_RATE = 2.0f; // Poll every 2 seconds
         [array addObject:_host.ipv6Address];
     }
     
-    // Remove duplicate addresses from the list.
-    // This is done using an array rather than a set
-    // to preserve insertion order of addresses.
-    for (int i = 0; i < [array count]; i++) {
-        NSString *addr1 = [array objectAtIndex:i];
-        
-        for (int j = 1; j < [array count]; j++) {
-            if (i == j) {
-                continue;
-            }
-            
-            NSString *addr2 = [array objectAtIndex:j];
-            
-            if ([addr1 isEqualToString:addr2]) {
-                // Remove the last address
-                [array removeObjectAtIndex:j];
-                
-                // Begin searching again from the start
-                i = -1;
-                break;
-            }
+    // Remove duplicate addresses from the list, preserving
+    // insertion order. Review-22 B2: identity is canonical
+    // IP + port, not the raw string — the same IPv6 address
+    // in expanded/compressed form (or bracketed vs not)
+    // used to be polled twice per round. Hostnames keep
+    // string identity.
+    NSMutableSet<NSString*> *seen = [NSMutableSet set];
+    NSMutableArray<NSString*> *deduped = [NSMutableArray array];
+    for (NSString *address in array) {
+        NSString *key = [Utils gpCanonicalAddressKeyForAddressPortString:address];
+        if (key != nil) {
+            key = [NSString stringWithFormat:@"%@|%u", key,
+                   [Utils addressPortStringToPort:address]];
+        } else {
+            key = address;
         }
+        if ([seen containsObject:key]) {
+            continue;
+        }
+        [seen addObject:key];
+        [deduped addObject:address];
     }
+    array = deduped;
     
     return array;
 }

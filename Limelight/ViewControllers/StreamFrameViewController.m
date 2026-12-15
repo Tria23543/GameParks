@@ -890,6 +890,12 @@
         // gpResendHeldMouseButtons here replayed them a second
         // time. (Replay is idempotent now, but the duplicate
         // call is gone rather than relying on that.)
+#if !TARGET_OS_TV
+        // Review-22 A1: retained cursor position first, so the
+        // held mouse/keys connectionEstablished replays land
+        // at the retained spot, not the host's old cursor spot.
+        [self->_streamView gpSyncPendingCursorPosition];
+#endif
         [self->_controllerSupport connectionEstablished];
 #if !TARGET_OS_TV
         [self->_streamView gpSyncPendingPenDowns]; // Review-19 A2

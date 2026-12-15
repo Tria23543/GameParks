@@ -74,7 +74,15 @@ class X1Mouse: NSObject {
     // last wheel/xy deltas, not fresh motion — replaying
     // them scrolled/moved the host cursor spuriously on
     // every (re)connect. Only its button state is wanted.
-    var readbackPending: Set<UUID> = []
+    // Review-22 A5: scoped to the exact wheel/buttons
+    // characteristic the read was issued on. A bare per-
+    // peripheral flag was cleared by ANY characteristic's
+    // error/malformed report (e.g. the xy report), letting
+    // the real read-back replay its stale wheel/xy; and a
+    // malformed report-reference descriptor on the read-back
+    // characteristic never cleared it, eating a genuine
+    // report instead.
+    var readbackPending: [UUID: ObjectIdentifier] = [:]
 
     func scheduleReconnect(_ peripheral: CBPeripheral) {
         guard !stopped else { return }
@@ -194,7 +202,7 @@ extension X1Mouse: CBCentralManagerDelegate {
         // Review-12 A-L4 / Review-13 A5: release this
         // peripheral's held buttons and reset its state.
         releaseHeldButtons(for: peripheral)
-        readbackPending.remove(peripheral.identifier) // Review-20 A2
+        readbackPending.removeValue(forKey: peripheral.identifier) // Review-20 A2
         delegate?.connectedStateDidChange(identifier: peripheral.identifier, isConnected: false)
 
         scheduleReconnect(peripheral) // Review-14 A-F9
@@ -283,7 +291,7 @@ extension X1Mouse: CBPeripheralDelegate {
                 // treated as the read-back; a genuine report
                 // racing ahead of it loses one wheel/xy
                 // delta, never a button transition.
-                readbackPending.insert(peripheral.identifier)
+                readbackPending[peripheral.identifier] = ObjectIdentifier(characteristic)
                 peripheral.readValue(for: characteristic)
             }
 
@@ -313,8 +321,14 @@ extension X1Mouse: CBPeripheralDelegate {
         // Review-21 A2: clear the pending flag on error too —
         // left set, the next genuine report was treated as
         // the read-back and its wheel/xy silently suppressed.
+        // Review-22 A5: only this characteristic's own
+        // failure discharges its read-back.
+        let isReadbackCharacteristic =
+            readbackPending[peripheral.identifier] == ObjectIdentifier(characteristic)
         guard error == nil else {
-            readbackPending.remove(peripheral.identifier)
+            if isReadbackCharacteristic {
+                readbackPending.removeValue(forKey: peripheral.identifier)
+            }
             return
         }
         guard characteristic.uuid==X1Mouse.characteristicReport else { return }
@@ -322,13 +336,27 @@ extension X1Mouse: CBPeripheralDelegate {
             // Review-21 A2: malformed report structure — the
             // read-back (if this was it) will never parse, so
             // do not leave the flag to eat a genuine report.
-            readbackPending.remove(peripheral.identifier)
+            // Review-22 A5: scoped to the read-back
+            // characteristic (wheel/buttons only).
+            if isReadbackCharacteristic {
+                readbackPending.removeValue(forKey: peripheral.identifier)
+            }
             return
         }
 
         for descriptor in descriptors where descriptor.uuid == X1Mouse.descriptorReportReference {
-            guard let value = descriptor.value as? NSData else { continue }
-            guard value.count==2 else { continue } /* report reference is 2 bytes */
+            guard let value = descriptor.value as? NSData, value.count==2 else {
+                // Review-22 A5: malformed report-reference
+                // descriptor on the read-back characteristic —
+                // it will never parse as wheel/buttons, so
+                // discharge the flag instead of eating the
+                // next genuine report. Other characteristics'
+                // malformed descriptors leave it alone.
+                if isReadbackCharacteristic {
+                    readbackPending.removeValue(forKey: peripheral.identifier)
+                }
+                continue
+            }
 
             let reportId = (UInt16(value[0]) << 8) | (UInt16(value[1]))
 
@@ -351,20 +379,29 @@ extension X1Mouse: CBPeripheralDelegate {
                 // instead of suppressing the next genuine
                 // report's wheel/xy.
                 guard let reportData = characteristic.value as NSData? else {
-                    readbackPending.remove(peripheral.identifier)
+                    if isReadbackCharacteristic {
+                        readbackPending.removeValue(forKey: peripheral.identifier)
+                    }
                     continue
                 }
 
                 var wheelByte = reportData.count - 2
 
                 if (reportData.count != 3) && (reportData.count != 5) {
-                    readbackPending.remove(peripheral.identifier)
+                    if isReadbackCharacteristic {
+                        readbackPending.removeValue(forKey: peripheral.identifier)
+                    }
                     continue
                 }
 
                 // Review-20 A2: read-back report — buttons
                 // only; its wheel/xy deltas are stale.
-                let isReadback = readbackPending.remove(peripheral.identifier) != nil
+                // Review-22 A5: consumed only by the exact
+                // characteristic the read was issued on.
+                let isReadback = isReadbackCharacteristic
+                if isReadback {
+                    readbackPending.removeValue(forKey: peripheral.identifier)
+                }
 
                 // newer mice/firmware send xy deltas in this report
 

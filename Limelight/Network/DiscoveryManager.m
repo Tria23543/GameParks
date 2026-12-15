@@ -173,7 +173,12 @@
         NSInteger resolvedRank =
             [Utils gpLocalRankForAddressPortString:resolved];
         sawAddress = YES;
-        if (!(resolvedRank <= 2
+        // Review-22 B1: rank -1 (special/loopback/mapped/
+        // unusable) satisfied "<= 2" and counted as local
+        // scope, so a hostname resolving to e.g. a
+        // documentation or mapped-loopback address qualified
+        // for STUN attribution. Local ranks are 0-2 and 4-6.
+        if (!((resolvedRank >= 0 && resolvedRank <= 2)
               || (resolvedRank >= 4 && resolvedRank <= 6))) {
             allLocal = NO;
             break;
@@ -591,6 +596,33 @@
         }
         if (host.gpLocalAddressCandidates.count > 0) {
             existingHost.gpLocalAddressCandidates = host.gpLocalAddressCandidates; // Review-20 B1
+        } else if (host.localAddress.length > 0
+                   && host.activeAddress.length > 0) {
+            // Review-22 B2: a sighting that reached the host
+            // on a local address outside the existing
+            // candidate list (canonical comparison) proves
+            // that list stale — clear it instead of merging
+            // the old candidates back into every poll. A
+            // sighting with no proven local address (empty
+            // mDNS/DB merge) leaves candidates untouched.
+            NSString *localKey = [Utils
+                gpCanonicalAddressKeyForAddressPortString:host.localAddress];
+            NSString *activeKey = [Utils
+                gpCanonicalAddressKeyForAddressPortString:host.activeAddress];
+            BOOL provenLocal = localKey != nil
+                && [localKey isEqualToString:activeKey];
+            BOOL listed = NO;
+            for (NSString *candidate in existingHost.gpLocalAddressCandidates) {
+                NSString *key = [Utils
+                    gpCanonicalAddressKeyForAddressPortString:candidate];
+                if (localKey != nil && [key isEqualToString:localKey]) {
+                    listed = YES;
+                    break;
+                }
+            }
+            if (provenLocal && !listed) {
+                existingHost.gpLocalAddressCandidates = nil;
+            }
         }
         if (host.state != StateUnknown) {
             existingHost.state = host.state;

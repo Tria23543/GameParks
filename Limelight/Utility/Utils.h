@@ -43,6 +43,11 @@ FOUNDATION_EXPORT NSString *const deviceName;
 // other usable IPv4, then IPv6 ULA > site-local > scoped
 // link-local > other usable IPv6 — the mDNS ranking order.
 + (NSInteger) gpLocalRankForAddressPortString:(NSString*)addressPort;
+// Review-22 B2: canonical identity of an address[:port]
+// string for dedupe/proven checks — inet_ntop-normalised IP
+// (plus zone, when present), port ignored. Nil for hostnames
+// and junk, so callers fall back to string comparison there.
++ (NSString*) gpCanonicalAddressKeyForAddressPortString:(NSString*)addressPort;
 
 #if !TARGET_OS_TV
 + (void) launchUrl:(NSString*)urlString;

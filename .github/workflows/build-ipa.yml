@@ -7,6 +7,7 @@ on:
     # A-108: don't spend a full macOS build on docs-only pushes.
     paths:
       - 'Limelight/**'
+      - 'X1Kit/**'
       - 'Moonlight.xcodeproj/**'
       - '.github/workflows/build-ipa.yml'
       - 'BuildScripts/check-no-self-recursion.py'

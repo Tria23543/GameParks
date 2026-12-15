@@ -87,10 +87,19 @@ static const int dynamicPorts[numDynamicPorts] = {
     // external/WAN address (and any public address) cannot wake
     // a sleeping PC, yet a packet sent there counted as success.
     // Candidates are local-scope only, deduped below.
-    NSArray<NSString*> *candidates = @[
+    // Review-22 B4: the ranked mDNS candidates are wake
+    // targets too — a host whose localAddress interface is
+    // asleep/down may still wake via another ranked LAN
+    // address, and they were never tried.
+    NSMutableArray<NSString*> *candidates = [NSMutableArray arrayWithObjects:
         host.localAddress ?: @"", host.address ?: @"",
-        host.ipv6Address ?: @"", host.activeAddress ?: @"",
-        @"255.255.255.255"];
+        host.ipv6Address ?: @"", host.activeAddress ?: @"", nil];
+    for (NSString *candidate in host.gpLocalAddressCandidates) {
+        if (candidate.length > 0) {
+            [candidates addObject:candidate];
+        }
+    }
+    [candidates addObject:@"255.255.255.255"];
     NSMutableSet<NSString*> *seenCandidates = [NSMutableSet set];
     for (NSString* address in candidates) {
         if (address.length == 0) {
@@ -113,8 +122,12 @@ static const int dynamicPorts[numDynamicPorts] = {
                 scopeId = if_nametoindex([zoneName UTF8String]);
             }
         }
+        // Review-22 B2/B4: canonical dedupe — the same IP
+        // in expanded/compressed IPv6 form is one target.
+        NSString *canonical = [Utils
+            gpCanonicalAddressKeyForAddressPortString:address];
         NSString *dedupeKey = [NSString stringWithFormat:@"%@|%u|%u",
-            literal, basePort, scopeId];
+            canonical ?: literal, basePort, scopeId];
         if ([seenCandidates containsObject:dedupeKey]) {
             continue;
         }
@@ -140,8 +153,17 @@ static const int dynamicPorts[numDynamicPorts] = {
         } else if (inet_pton(AF_INET6, [literal UTF8String], &v6->sin6_addr) == 1) {
             BOOL linkLocal = IN6_IS_ADDR_LINKLOCAL(&v6->sin6_addr);
             BOOL uniqueLocal = (v6->sin6_addr.s6_addr[0] & 0xFE) == 0xFC;
-            if (!linkLocal && !uniqueLocal) {
+            // Review-22 B4: site-local fec0::/10 is a ranked
+            // local candidate everywhere else (Utils rank 5,
+            // mDNS) but Wake rejected it, so a fec0-only host
+            // could be polled yet never woken.
+            BOOL siteLocal = v6->sin6_addr.s6_addr[0] == 0xFE
+                && (v6->sin6_addr.s6_addr[1] & 0xC0) == 0xC0;
+            if (!linkLocal && !uniqueLocal && !siteLocal) {
                 continue; // global/loopback/multicast/unspecified
+            }
+            if (linkLocal && scopeId == 0) {
+                continue; // unscoped link-local cannot be sent to
             }
             v6->sin6_family = AF_INET6;
             v6->sin6_scope_id = scopeId;

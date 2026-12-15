@@ -136,32 +136,86 @@ static BOOL GPIsUsableReportedIP(NSString *raw, BOOL isExternal) {
         // order as a fallback. With no proven address, the
         // reported address is inserted into the ranked
         // candidates by rank instead of jumping the queue.
-        NSArray<NSString*> *candidates = host.gpLocalAddressCandidates;
-        BOOL provenLocal = host.activeAddress.length > 0
-            && ([host.activeAddress isEqualToString:host.localAddress]
-                || [candidates containsObject:host.activeAddress]);
-        if (reportedLocal != nil && candidates.count > 0) {
-            NSMutableArray<NSString*> *ranked = [candidates mutableCopy];
-            if (provenLocal) {
-                [ranked removeObject:host.activeAddress];
-                [ranked insertObject:host.activeAddress atIndex:0];
+        // Review-22 B2: prune stale candidates first —
+        // entries that no longer rank as usable local
+        // candidates (special-range rules tightened, junk)
+        // and canonical duplicates (same IP in another
+        // textual form/port) used to stay in the list,
+        // outrank the fresh reported LocalIP, and burn a
+        // poll timeout each round. Identity is canonical
+        // (gpCanonicalAddressKey...), not string equality:
+        // "[0:0:0:0:0:0:0:1]:47989" and "::1" are one
+        // address, and an active address in either form
+        // proves the candidate.
+        NSMutableArray<NSString*> *ranked = [NSMutableArray array];
+        NSMutableSet<NSString*> *seenKeys = [NSMutableSet set];
+        for (NSString *candidate in host.gpLocalAddressCandidates) {
+            if ([Utils gpLocalRankForAddressPortString:candidate] < 0) {
+                continue; // stale/unusable
             }
-            NSString *reportedAddr =
-                [Utils addressPortStringToAddress:reportedLocal];
-            BOOL alreadyListed = NO;
-            for (NSString *candidate in ranked) {
-                if ([[Utils addressPortStringToAddress:candidate]
-                        isEqualToString:reportedAddr]) {
-                    alreadyListed = YES;
-                    break;
+            NSString *key =
+                [Utils gpCanonicalAddressKeyForAddressPortString:candidate]
+                ?: candidate;
+            if ([seenKeys containsObject:key]) {
+                continue; // canonical duplicate
+            }
+            [seenKeys addObject:key];
+            [ranked addObject:candidate];
+        }
+        NSString *activeKey = [Utils
+            gpCanonicalAddressKeyForAddressPortString:host.activeAddress];
+        NSString *localKey = [Utils
+            gpCanonicalAddressKeyForAddressPortString:host.localAddress];
+        NSString *reportedKey = [Utils
+            gpCanonicalAddressKeyForAddressPortString:reportedLocal];
+        NSString *provenCandidate = nil;
+        for (NSString *candidate in ranked) {
+            NSString *key = [Utils
+                gpCanonicalAddressKeyForAddressPortString:candidate];
+            if (activeKey != nil && [key isEqualToString:activeKey]) {
+                provenCandidate = candidate;
+                break;
+            }
+        }
+        // The reported LocalIP itself is proven when this
+        // response arrived on it — it then takes precedence
+        // over any stale candidate list (previously only an
+        // exact string match against localAddress/candidates
+        // counted, so reaching the host by its reported
+        // address still left a stale candidate first).
+        BOOL provenReported = activeKey != nil
+            && [activeKey isEqualToString:reportedKey];
+        BOOL provenLocal = provenCandidate != nil
+            || provenReported
+            || (host.activeAddress.length > 0
+                && ((activeKey != nil && [activeKey isEqualToString:localKey])
+                    || [host.activeAddress isEqualToString:host.localAddress]));
+        if (reportedLocal != nil && ranked.count > 0) {
+            if (provenReported) {
+                // Fresh reported form (and port) first; drop
+                // any canonical duplicate of it.
+                NSMutableArray<NSString*> *deduped = [NSMutableArray array];
+                for (NSString *candidate in ranked) {
+                    NSString *key = [Utils
+                        gpCanonicalAddressKeyForAddressPortString:candidate];
+                    if (![key isEqualToString:reportedKey]) {
+                        [deduped addObject:candidate];
+                    }
                 }
+                ranked = deduped;
+                [ranked insertObject:reportedLocal atIndex:0];
+            } else if (provenCandidate != nil) {
+                [ranked removeObject:provenCandidate];
+                [ranked insertObject:provenCandidate atIndex:0];
             }
+            BOOL alreadyListed = provenReported
+                || (reportedKey != nil && [seenKeys containsObject:reportedKey]);
             if (!alreadyListed) {
                 NSInteger reportedRank =
                     [Utils gpLocalRankForAddressPortString:reportedLocal];
                 if (reportedRank >= 0) {
                     NSUInteger insertAt = ranked.count;
-                    for (NSUInteger i = provenLocal ? 1 : 0;
+                    for (NSUInteger i = (provenCandidate != nil || provenReported) ? 1 : 0;
                          i < ranked.count; i++) {
                         if ([Utils gpLocalRankForAddressPortString:ranked[i]]
                                 > reportedRank) {
@@ -176,10 +230,27 @@ static BOOL GPIsUsableReportedIP(NSString *raw, BOOL isExternal) {
                     }
                 }
             }
+            if (ranked.count > 8) {
+                [ranked removeObjectsInRange:
+                    NSMakeRange(8, ranked.count - 8)];
+            }
             host.gpLocalAddressCandidates = [ranked copy];
-            host.localAddress = ranked.firstObject;
+            // Review-22 B2: a proven localAddress that is not
+            // itself a candidate stays localAddress — the
+            // ranked list must not overwrite the address this
+            // response actually arrived on.
+            if (!(provenLocal && provenCandidate == nil
+                  && !provenReported)) {
+                host.localAddress = ranked.firstObject;
+            }
         } else if (reportedLocal != nil && !provenLocal) {
             host.localAddress = reportedLocal;
+            // Review-22 B2: no usable candidates remain after
+            // pruning — clear the stale list instead of
+            // leaving it to be merged back later.
+            host.gpLocalAddressCandidates = nil;
+        } else if (ranked.count == 0) {
+            host.gpLocalAddressCandidates = nil; // Review-22 B2
         }
         // provenLocal with no candidates: keep the proven
         // localAddress (and its persistence) as-is.

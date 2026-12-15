@@ -227,6 +227,14 @@ NSString *const deviceName = @"roth";
     if (a == 198 && (b == 18 || b == 19)) return NO; // benchmarking 198.18/15
     if (a == 198 && b == 51 && c == 100) return NO; // TEST-NET-2
     if (a == 203 && b == 0 && c == 113) return NO; // TEST-NET-3
+    // Review-22 B3: AS112/AMT anycast blocks are globally
+    // reachable (external scope keeps them) but are never a
+    // local host address.
+    if (!external
+        && ((a == 192 && b == 31 && c == 196)   // AS112-v4 192.31.196/24
+            || (a == 192 && b == 52 && c == 193) // AMT 192.52.193/24
+            || (a == 192 && b == 12 && c == 109) // AS112 192.12.109/24
+            || (a == 192 && b == 175 && c == 48))) return NO; // direct-delegation AS112
     if (external) {
         if (a == 10 || (a == 172 && b >= 16 && b <= 31)
             || (a == 192 && b == 168)) return NO; // private
@@ -250,13 +258,38 @@ NSString *const deviceName = @"roth";
     // Special ranges are never a real host, local or external:
     if (bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x0D
         && bytes[3] == 0xB8) return NO; // documentation 2001:db8::/32
-    if (bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x00
-        && bytes[3] == 0x02) return NO; // benchmarking 2001:2::/48
-    if (bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x00
-        && (bytes[3] & 0xF0) == 0x20) return NO; // ORCHIDv2 2001:20::/28
+    // Review-22 B3: documentation 3fff::/20 (RFC 9637) —
+    // inside 2000::/3, so the external global check alone
+    // accepted it as a WAN/global address.
+    if (bytes[0] == 0x3F && bytes[1] == 0xFF
+        && (bytes[2] & 0xF0) == 0x00) return NO; // 3fff::/20
+    // Review-22 B3: 2001::/23 IETF Protocol Assignments is
+    // special-purpose except its globally-reachable
+    // subranges. Reject the whole /23 (Teredo 2001::/32,
+    // benchmarking 2001:2::/48, LISP EID 2001:5::/32,
+    // ORCHID 2001:10::/28, ORCHIDv2 2001:20::/28, drone
+    // remote ID 2001:30::/28, PCP/DNS-SD anycast
+    // 2001:1::1-3, and unassigned space) in both scopes;
+    // AMT 2001:3::/32 and AS112 2001:4:112::/48 are
+    // globally reachable, so external scope keeps them,
+    // but neither is ever a local host address.
+    if (bytes[0] == 0x20 && bytes[1] == 0x01
+        && (bytes[2] & 0xFE) == 0x00) {
+        BOOL amt = bytes[2] == 0 && bytes[3] == 0x03; // 2001:3::/32
+        BOOL as112 = bytes[2] == 0 && bytes[3] == 0x04
+            && bytes[4] == 0x01 && bytes[5] == 0x12; // 2001:4:112::/48
+        if (!external || !(amt || as112)) return NO;
+    }
+    // Direct-delegation AS112 2620:4f:8000::/48: same rule.
+    if (!external && bytes[0] == 0x26 && bytes[1] == 0x20
+        && bytes[2] == 0x00 && bytes[3] == 0x4F
+        && bytes[4] == 0x80 && bytes[5] == 0x00) return NO;
     if (bytes[0] == 0x01 && bytes[1] == 0 && bytes[2] == 0 && bytes[3] == 0
         && bytes[4] == 0 && bytes[5] == 0 && bytes[6] == 0
         && bytes[7] == 0) return NO; // discard-only 100::/64
+    if (bytes[0] == 0x01 && bytes[1] == 0 && bytes[2] == 0 && bytes[3] == 0
+        && bytes[4] == 0 && bytes[5] == 0 && bytes[6] == 0
+        && bytes[7] == 1) return NO; // dummy 100:0:0:1::/64 (Review-22 B3)
     if (bytes[0] == 0x5F && bytes[1] == 0x00) return NO; // SRv6 SIDs 5f00::/16
     // IPv4-mapped/compatible and NAT64 embed an IPv4 address
     // whose scope this check cannot see (a mapped loopback
@@ -275,8 +308,8 @@ NSString *const deviceName = @"roth";
         // Global unicast only (2000::/3), minus tunnels whose
         // embedded IPv4 decides reachability, not this address.
         if ((bytes[0] & 0xE0) != 0x20) return NO;
-        if (bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0
-            && bytes[3] == 0) return NO; // Teredo 2001::/32
+        // Teredo 2001::/32 is covered by the 2001::/23
+        // rule above (Review-22 B3).
         if (bytes[0] == 0x20 && bytes[1] == 0x02) return NO; // 6to4 2002::/16
     }
     return YES;
@@ -317,6 +350,37 @@ NSString *const deviceName = @"roth";
         return 7; // other usable IPv6
     }
     return -1;
+}
+
++ (NSString*) gpCanonicalAddressKeyForAddressPortString:(NSString*)addressPort {
+    NSString *address = [self addressPortStringToAddress:addressPort];
+    if (address.length == 0) {
+        address = addressPort;
+    }
+    if (address.length == 0) return nil;
+    struct in_addr v4;
+    if (inet_pton(AF_INET, [address UTF8String], &v4) == 1) {
+        char buf[INET_ADDRSTRLEN];
+        if (inet_ntop(AF_INET, &v4, buf, sizeof(buf)) == NULL) return nil;
+        return [NSString stringWithUTF8String:buf];
+    }
+    NSString *literal = address;
+    NSString *zone = nil;
+    NSRange zoneRange = [literal rangeOfString:@"%"];
+    if (zoneRange.location != NSNotFound) {
+        zone = [literal substringFromIndex:zoneRange.location + 1];
+        literal = [literal substringToIndex:zoneRange.location];
+    }
+    struct in6_addr v6;
+    if (inet_pton(AF_INET6, [literal UTF8String], &v6) == 1) {
+        char buf[INET6_ADDRSTRLEN];
+        if (inet_ntop(AF_INET6, &v6, buf, sizeof(buf)) == NULL) return nil;
+        NSString *canonical = [NSString stringWithUTF8String:buf];
+        return zone.length > 0
+            ? [NSString stringWithFormat:@"%@%%%@", canonical, zone]
+            : canonical;
+    }
+    return nil; // hostname/junk: no canonical IP identity
 }
 
 + (NSString*) addressPortStringToAddress:(NSString*)addressPort {

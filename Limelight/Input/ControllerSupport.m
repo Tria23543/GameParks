@@ -53,6 +53,10 @@ static NSMutableDictionary<NSNumber *, NSDictionary *> *gpKeySpecs;
 // gets the full held state exactly once.
 static NSUInteger gpSentMouseMask;
 static NSMutableSet<NSNumber *> *gpSentKeys;
+// Review-22 A4: key press order (first holder wins the slot).
+// Replay used identity order and bulk release used set order,
+// so a chord could replay/release in any sequence.
+static NSMutableArray<NSNumber *> *gpKeyOrder;
 
 + (void)gpEnsureStorage {
     if (gpMouseMasksBySource == nil) {
@@ -60,6 +64,7 @@ static NSMutableSet<NSNumber *> *gpSentKeys;
         gpKeysBySource = [NSMutableDictionary dictionary];
         gpKeySpecs = [NSMutableDictionary dictionary];
         gpSentKeys = [NSMutableSet set];
+        gpKeyOrder = [NSMutableArray array];
     }
 }
 + (void)gpClaimOwner:(id)owner {
@@ -164,7 +169,8 @@ static NSMutableSet<NSNumber *> *gpSentKeys;
 }
 + (void)gpReleaseMouseSource:(NSString *)source {
     NSUInteger mask = [self gpMouseMaskForSource:source];
-    for (int button = BUTTON_LEFT; button <= BUTTON_X2; button++) {
+    // Review-22 A4: reverse of the replay press order.
+    for (int button = BUTTON_X2; button >= BUTTON_LEFT; button--) {
         if (mask & (1u << button)) {
             [self gpMouseButton:button pressed:NO source:source];
         }
@@ -220,6 +226,7 @@ static NSMutableSet<NSNumber *> *gpSentKeys;
         }
         if (down) {
             if (before == 0) {
+                [gpKeyOrder addObject:identity]; // Review-22 A4
                 gpKeySpecs[identity] = @{@"keycode": @(keycode),
                                           @"modifier": @((int)modifier),
                                           @"nonNormalized": @(nonNormalized)};
@@ -246,6 +253,7 @@ static NSMutableSet<NSNumber *> *gpSentKeys;
             if (after == 0) {
                 [gpKeySpecs removeObjectForKey:identity];
                 [gpSentKeys removeObject:identity]; // Review-15 A2
+                [gpKeyOrder removeObject:identity]; // Review-22 A4
             }
             return;
         }
@@ -260,6 +268,7 @@ static NSMutableSet<NSNumber *> *gpSentKeys;
             }
             [gpSentKeys removeObject:identity];
             [gpKeySpecs removeObjectForKey:identity];
+            [gpKeyOrder removeObject:identity]; // Review-22 A4
         }
     }
 }
@@ -267,7 +276,16 @@ static NSMutableSet<NSNumber *> *gpSentKeys;
     NSArray<NSNumber *> *keys;
     @synchronized ([GPInputGate class]) {
         [self gpEnsureStorage];
-        keys = [gpKeysBySource[source ?: @""] allObjects];
+        // Review-22 A4: unwind in reverse press order (main
+        // key up before its modifiers), not set order.
+        NSSet<NSNumber *> *held = gpKeysBySource[source ?: @""];
+        NSMutableArray<NSNumber *> *ordered = [NSMutableArray array];
+        for (NSNumber *identity in [gpKeyOrder reverseObjectEnumerator]) {
+            if ([held containsObject:identity]) {
+                [ordered addObject:identity];
+            }
+        }
+        keys = ordered;
     }
     for (NSNumber *identity in keys) {
         [self gpKey:(short)[identity intValue] down:NO modifier:0
@@ -281,22 +299,25 @@ static NSMutableSet<NSNumber *> *gpSentKeys;
     // Review-15 A2: idempotent — only held input this host
     // session has not already been sent goes out, however many
     // times replay is called.
+    // Review-22 A4: keys before mouse buttons, in press
+    // order — a held Ctrl+click replayed mouse-first landed
+    // as a plain click before Ctrl arrived. Release unwinds
+    // in reverse (mouse first, then keys reverse-press-order;
+    // see gpReleaseMouseSource:/gpReleaseKeySource: and
+    // cleanup's ordering).
+    for (NSNumber *identity in [gpKeyOrder copy]) {
+        if ([self gpKeyCountLocked:identity] > 0
+            && gpKeySpecs[identity] != nil
+            && ![gpSentKeys containsObject:identity]) {
+            [self gpSendKeyLocked:gpKeySpecs[identity] down:YES];
+            [gpSentKeys addObject:identity];
+        }
+    }
     for (int button = BUTTON_LEFT; button <= BUTTON_X2; button++) {
         if ([self gpMouseCountLocked:button] > 0
             && !(gpSentMouseMask & (1u << button))) {
             LiSendMouseButtonEvent(BUTTON_ACTION_PRESS, button);
             gpSentMouseMask |= (1u << button);
-        }
-    }
-    // Deterministic order: modifiers (low VKs) before main keys
-    // is not guaranteed by value alone, so replay in identity
-    // order and rely on the host seeing the full held set.
-    for (NSNumber *identity in [[gpKeySpecs allKeys]
-             sortedArrayUsingSelector:@selector(compare:)]) {
-        if ([self gpKeyCountLocked:identity] > 0
-            && ![gpSentKeys containsObject:identity]) {
-            [self gpSendKeyLocked:gpKeySpecs[identity] down:YES];
-            [gpSentKeys addObject:identity];
         }
     }
 }
@@ -2130,11 +2151,11 @@ static NSMutableSet<NSNumber *> *gpSentKeys;
 -(void) cleanup
 {
     [self gpRetireAllPausedPresses]; // Review-15 A4: retire every pad
-    // Review-13 A2: release + clear held keys this stream
-    // owns (ownership-guarded: a restart swap's new stream
-    // has already claimed the set, and its keys must not be
-    // released by this late cleanup).
-    [KeyboardSupport gpReleaseHeldKeysIfOwnedBy:self];
+    // Review-22 A4: held keys release AFTER the mouse
+    // unregister below — reverse of the establishment replay
+    // (keys down, then mouse down; mouse up, then keys up),
+    // so a held Ctrl+click does not lose Ctrl first. Still
+    // before the gate closes at the end of cleanup.
     // Review-17 A1: the gate is NOT closed here. Closing it
     // first suppressed the releases below — gpReleaseTouchpads:
     // requires the gate established, and the mouse release in
@@ -2187,6 +2208,13 @@ static NSMutableSet<NSNumber *> *gpSentKeys;
             [self unregisterMouseCallbacks:mouse];
         }
     }
+
+    // Review-13 A2 + Review-22 A4: release + clear held keys
+    // this stream owns (ownership-guarded: a restart swap's
+    // new stream has already claimed the set, and its keys
+    // must not be released by this late cleanup), after the
+    // mouse release above and before the gate closes.
+    [KeyboardSupport gpReleaseHeldKeysIfOwnedBy:self];
 
     // Review-17 A1: close the gate last, after the touchpad
     // release and mouse unregister above have sent their
