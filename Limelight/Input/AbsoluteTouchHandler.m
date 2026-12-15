@@ -45,9 +45,30 @@
     LiSendMouseButtonEvent(BUTTON_ACTION_PRESS, BUTTON_RIGHT);
 }
 
+// Review-6: count only direct finger touches. [event allTouches]
+// also counts a pencil or indirect-pointer (mouse) touch, which
+// StreamView partitions out before this handler — a finger lifting
+// while the pencil was still down failed the all-ended check, the
+// pencil's own lift never reached here, and the left button stuck
+// down on the host (and a finger landing while the pencil was
+// down was ignored outright).
+- (NSUInteger)gpDirectTouchCount:(UIEvent *)event {
+    NSUInteger count = 0;
+    for (UITouch *touch in [event allTouches]) {
+        if (@available(iOS 13.4, *)) {
+            if (touch.type == UITouchTypePencil
+                || touch.type == UITouchTypeIndirectPointer) {
+                continue;
+            }
+        }
+        count++;
+    }
+    return count;
+}
+
 - (void)touchesBegan:(NSSet *)touches withEvent:(UIEvent *)event {
     // Ignore touch down events with more than one finger
-    if ([[event allTouches] count] > 1) {
+    if ([self gpDirectTouchCount:event] > 1) {
         // Review-5: a second finger cancels the pending
         // long-press right-click — it used to fire anyway
         // while both fingers were down.
@@ -82,7 +103,7 @@
 
 - (void)touchesMoved:(NSSet *)touches withEvent:(UIEvent *)event {
     // Ignore touch move events with more than one finger
-    if ([[event allTouches] count] > 1) {
+    if ([self gpDirectTouchCount:event] > 1) {
         return;
     }
     
@@ -101,7 +122,7 @@
 
 - (void)touchesEnded:(NSSet *)touches withEvent:(UIEvent *)event {
     // Only fire this logic if all touches have ended
-    if ([[event allTouches] count] == [touches count]) {
+    if ([self gpDirectTouchCount:event] == [touches count]) {
         // Cancel the long press timer
         [longPressTimer invalidate];
         longPressTimer = nil;

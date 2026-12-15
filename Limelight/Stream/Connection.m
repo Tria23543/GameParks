@@ -34,7 +34,11 @@
     // them while the old connection was still terminating, so
     // the old stream's termination/rumble landed on the new
     // screen (and its graceful termination popped it).
-    id<ConnectionCallbacks> _myCallbacks;
+    // Review-6: weak — the stream screen owns the manager that
+    // owns this connection; a strong reference back leaked the
+    // graph. While started, the published static below retains
+    // the screen until terminate clears it.
+    __weak id<ConnectionCallbacks> _myCallbacks;
     VideoDecoderRenderer* _myRenderer;
     BOOL _gpTerminated;
     BOOL _gpStarted;
@@ -410,6 +414,10 @@ void ClSetControllerLED(uint16_t controllerNumber, uint8_t r, uint8_t g, uint8_t
     // We dispatch this async to get out because this can be invoked
     // on a thread inside common and we don't want to deadlock. It also avoids
     // blocking on the caller's thread waiting to acquire initLock.
+    // Review-6: capture the identity now — _myCallbacks is weak
+    // and may nil out before the block runs if this connection
+    // never published it to the statics.
+    id<ConnectionCallbacks> myCallbacks = _myCallbacks;
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
         [initLock lock];
         BOOL wasStarted;
@@ -421,13 +429,13 @@ void ClSetControllerLED(uint16_t controllerNumber, uint8_t r, uint8_t g, uint8_t
         // if a newer connection has taken them over, stopping
         // would kill the new stream; if this one never started
         // (terminated while queued), there is nothing to stop.
-        if (wasStarted && _callbacks == _myCallbacks) {
+        if (wasStarted && myCallbacks != nil && _callbacks == myCallbacks) {
             LiStopConnection();
         }
         // Release the statics' hold on the stream screen and
         // renderer once this connection is done, so the whole
         // stream graph is not retained until the next stream.
-        if (_callbacks == _myCallbacks) {
+        if (myCallbacks != nil && _callbacks == myCallbacks) {
             _callbacks = nil;
         }
         if (renderer == _myRenderer) {
@@ -553,7 +561,9 @@ void ClSetControllerLED(uint16_t controllerNumber, uint8_t r, uint8_t g, uint8_t
         // stream nobody is watching (the terminate path's
         // LiStop may already have run, so starting now would
         // leave it running unstopped).
-        if (_gpTerminated) {
+        if (_gpTerminated || _myCallbacks == nil) {
+            // Review-6: a dead screen (weak callbacks nil) must
+            // never start an invisible stream either.
             [initLock unlock];
             return;
         }

@@ -22,8 +22,13 @@
 @implementation StreamManager {
     StreamConfiguration* _config;
 
-    UIView* _renderView;
-    id<ConnectionCallbacks> _callbacks;
+    // Review-6: weak — the stream screen owns this manager, so
+    // strong references back to it (and its view) leaked the
+    // whole stream graph on every stream. The screen is retained
+    // by the navigation stack while streaming; after it leaves,
+    // the stopped flag below suppresses every callback anyway.
+    __weak UIView* _renderView;
+    __weak id<ConnectionCallbacks> _callbacks;
     Connection* _connection;
     // Review-5: stopStream can land while the launch HTTP is
     // still in flight, before _connection exists. Without this
@@ -129,22 +134,32 @@
         // Review-5: stopped while the launch HTTP ran — never
         // create the connection (stopStream had nothing to
         // terminate at the time).
-        if ([self gpIsStopped]) {
-            return;
+        // Review-6: the check, creation and assignment are atomic
+        // against stopStream (which can land on a connection
+        // thread, not just the main queue): check-then-create
+        // left a window where stopStream saw no connection to
+        // terminate and this block then started an invisible
+        // stream.
+        @synchronized (self) {
+            if (self->_gpStopped) {
+                return;
+            }
+            VideoDecoderRenderer* renderer = [[VideoDecoderRenderer alloc] initWithView:self->_renderView callbacks:self->_callbacks streamAspectRatio:(float)self->_config.width / (float)self->_config.height useFramePacing:self->_config.useFramePacing];
+            self->_connection = [[Connection alloc] initWithConfig:self->_config renderer:renderer connectionCallbacks:self->_callbacks];
+            NSOperationQueue* opQueue = [[NSOperationQueue alloc] init];
+            [opQueue addOperation:self->_connection];
         }
-        VideoDecoderRenderer* renderer = [[VideoDecoderRenderer alloc] initWithView:self->_renderView callbacks:self->_callbacks streamAspectRatio:(float)self->_config.width / (float)self->_config.height useFramePacing:self->_config.useFramePacing];
-        self->_connection = [[Connection alloc] initWithConfig:self->_config renderer:renderer connectionCallbacks:self->_callbacks];
-        NSOperationQueue* opQueue = [[NSOperationQueue alloc] init];
-        [opQueue addOperation:self->_connection];
     });
 }
 
 - (void) stopStream
 {
+    Connection* connection;
     @synchronized (self) {
         _gpStopped = YES;
+        connection = _connection;
     }
-    [_connection terminate];
+    [connection terminate];
 }
 
 - (BOOL) launchApp:(HttpManager*)hMan receiveSessionUrl:(NSString**)sessionUrl {

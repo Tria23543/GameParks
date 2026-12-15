@@ -20,8 +20,12 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
                               int write_seq_header);
 
 @implementation VideoDecoderRenderer {
-    StreamView* _view;
-    id<ConnectionCallbacks> _callbacks;
+    // Review-6: weak — the screen owns the view and is the
+    // callbacks; strong references here completed the cycle
+    // that leaked every stream's graph. The connection (and
+    // its published static) owns this renderer while streaming.
+    __weak StreamView* _view;
+    __weak id<ConnectionCallbacks> _callbacks;
     float _streamAspectRatio;
 
     AVSampleBufferDisplayLayer* displayLayer;
@@ -51,7 +55,7 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
 // controls in the same view did refit, proving the hook fires).
 - (void)updateDisplayLayerGeometry
 {
-    if (displayLayer == nil) {
+    if (displayLayer == nil || _view == nil) {
         return;
     }
 

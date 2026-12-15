@@ -1422,6 +1422,19 @@ launchGeneration:(NSNumber *)launchGeneration
         HttpRequest *quitRequest = [HttpRequest requestForResponse:quitResponse
                                                    withUrlRequest:[hMan newQuitAppRequest]];
 
+        // Review-6: recheck immediately before the request, not
+        // only at this block's start — a relaunch beginning in
+        // between must not be quit from under itself.
+        if (launchGeneration != nil
+            && (self->_streamActive
+                || self->_gpLaunchGeneration != launchGeneration.unsignedIntegerValue)) {
+            Log(LOG_I, @"GameParks: delayed end-session quit superseded by a new launch; not quitting");
+            dispatch_async(dispatch_get_main_queue(), ^{
+                completion(NO);
+            });
+            return;
+        }
+
         // Exempt this host from discovery while handling the quit.
         [self->_discMan pauseDiscoveryForHost:host];
         [hMan executeRequestSynchronously:quitRequest];

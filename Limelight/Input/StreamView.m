@@ -28,6 +28,34 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
 static dispatch_queue_t gpKeyQueueStorage;
 static _Atomic NSUInteger gpKeyGenerationStorage;
 
+
+// Review-6: press/release EVERY modifier keycode the mask names.
+// A KeyEvent carries one modifierKeycode, so a combined chord
+// (Shift+Control+arrow from the special-key commands) physically
+// pressed only the last modifier; the mask reached the host but
+// games polling the other modifier's key state never saw it.
+static void gpSendModifierKeys(char modifier, int action) {
+    struct { char bit; short keycode; } keys[] = {
+        { MODIFIER_SHIFT, 0x10 },
+        { MODIFIER_CTRL, 0x11 },
+        { MODIFIER_ALT, 0x12 },
+        { MODIFIER_META, 0x5B },
+    };
+    if (action == KEY_ACTION_DOWN) {
+        for (int i = 0; i < 4; i++) {
+            if (modifier & keys[i].bit) {
+                LiSendKeyboardEvent(keys[i].keycode, KEY_ACTION_DOWN, modifier);
+            }
+        }
+    } else {
+        for (int i = 3; i >= 0; i--) {
+            if (modifier & keys[i].bit) {
+                LiSendKeyboardEvent(keys[i].keycode, KEY_ACTION_UP, modifier);
+            }
+        }
+    }
+}
+
 @implementation StreamView {
     OnScreenControls* onScreenControls;
     
@@ -1145,15 +1173,11 @@ static _Atomic NSUInteger gpKeyGenerationStorage;
             else {
                 event = [KeyboardSupport translateKeyEvent:c withModifierFlags:0];
             }
-            if (event.modifier != 0) {
-                LiSendKeyboardEvent(event.modifierKeycode, KEY_ACTION_DOWN, event.modifier);
-            }
+            gpSendModifierKeys(event.modifier, KEY_ACTION_DOWN);
             LiSendKeyboardEvent2(event.keycode, KEY_ACTION_DOWN, event.modifier, SS_KBE_FLAG_NON_NORMALIZED);
             usleep(50 * 1000);
             LiSendKeyboardEvent2(event.keycode, KEY_ACTION_UP, event.modifier, SS_KBE_FLAG_NON_NORMALIZED);
-            if (event.modifier != 0) {
-                LiSendKeyboardEvent(event.modifierKeycode, KEY_ACTION_UP, event.modifier);
-            }
+            gpSendModifierKeys(event.modifier, KEY_ACTION_UP);
         }
     });
 }
@@ -1180,16 +1204,12 @@ static _Atomic NSUInteger gpKeyGenerationStorage;
         }
         // When we want to send a modified key (like uppercase letters) we need to send the
         // modifier ("shift") seperately from the key itself.
-        if (event.modifier != 0) {
-            LiSendKeyboardEvent(event.modifierKeycode, KEY_ACTION_DOWN, event.modifier);
-        }
+        gpSendModifierKeys(event.modifier, KEY_ACTION_DOWN);
         // Let the host know these are not (necessarily) normalized to US English scancodes
         LiSendKeyboardEvent2(event.keycode, KEY_ACTION_DOWN, event.modifier, SS_KBE_FLAG_NON_NORMALIZED);
         usleep(50 * 1000);
         LiSendKeyboardEvent2(event.keycode, KEY_ACTION_UP, event.modifier, SS_KBE_FLAG_NON_NORMALIZED);
-        if (event.modifier != 0) {
-            LiSendKeyboardEvent(event.modifierKeycode, KEY_ACTION_UP, event.modifier);
-        }
+        gpSendModifierKeys(event.modifier, KEY_ACTION_UP);
     });
 }
 

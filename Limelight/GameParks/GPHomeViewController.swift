@@ -26,6 +26,10 @@ final class GPHomeViewController: GPBaseViewController {
     /// A-113: a pull is waiting for its first notification.
     private var refreshAwaitingNotification = false
     private var railScrollViews: [UIScrollView] = []
+    /// Review-6: the greeting label, refreshed on every rebuild —
+    /// this tab root lives for the whole process, so a greeting
+    /// computed once in viewDidLoad went stale across the day.
+    private var greetingLabel: UILabel?
 
     /// The horizontal game rails scroll independently of the page;
     /// a rebuild must also wait for them (see GPBaseViewController).
@@ -36,9 +40,9 @@ final class GPHomeViewController: GPBaseViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
 
-        let hour = Calendar.current.component(.hour, from: Date())
-        let greeting = hour < 12 ? "Good morning" : (hour < 17 ? "Good afternoon" : "Good evening")
-        contentStack.addArrangedSubview(makeHeader(title: greeting, subtitle: "Ready to play, Glenda?"))
+        let header = makeHeader(title: Self.greeting(), subtitle: "Ready to play, Glenda?")
+        greetingLabel = (header as? UIStackView)?.arrangedSubviews.compactMap { $0 as? UILabel }.first
+        contentStack.addArrangedSubview(header)
 
         dynamicStack.axis = .vertical
         dynamicStack.spacing = 16
@@ -85,7 +89,13 @@ final class GPHomeViewController: GPBaseViewController {
 
     // MARK: - Rendering
 
+    private static func greeting() -> String {
+        let hour = Calendar.current.component(.hour, from: Date())
+        return hour < 12 ? "Good morning" : (hour < 17 ? "Good afternoon" : "Good evening")
+    }
+
     override func rebuildContent() {
+        greetingLabel?.text = Self.greeting()
         dynamicStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
         let session = GPSessionController.shared()
 
