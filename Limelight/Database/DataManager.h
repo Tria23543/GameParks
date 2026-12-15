@@ -13,7 +13,8 @@
 
 @interface DataManager : NSObject
 
-- (BOOL) saveSettingsWithBitrate: // Review-14 B-F7(NSInteger)bitrate
+// Review-14 B-F7: BOOL success
+- (BOOL) saveSettingsWithBitrate:(NSInteger)bitrate
                        framerate:(NSInteger)framerate
                           height:(NSInteger)height
                            width:(NSInteger)width
