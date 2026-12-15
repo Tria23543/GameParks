@@ -839,6 +839,13 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
     // Review-3 B8: clamp the stored layout to the known values.
     NSInteger gpLayout = [[NSUserDefaults standardUserDefaults] integerForKey:@"GPControllerLayout"];
     [onScreenControls setControllerLayout:MIN(MAX(gpLayout, 0), 1)];
+    // GameParks v2.59: controller opacity (70 = shipped look
+    // when unset); the stream menu changes it live via
+    // setOnScreenControlsOpacityPercent:.
+    NSUserDefaults* gpDefaults = [NSUserDefaults standardUserDefaults];
+    CGFloat gpOpacity = [gpDefaults objectForKey:@"GPControllerOpacity"] != nil
+        ? [gpDefaults doubleForKey:@"GPControllerOpacity"] : 70.0;
+    [onScreenControls setControlsOpacityPercent:MIN(MAX(gpOpacity, 20.0), 100.0)];
     OnScreenControlsLevel level = (OnScreenControlsLevel)[settings.onscreenControls integerValue];
     if (settings.absoluteTouchMode) {
         Log(LOG_I, @"On-screen controls disabled in absolute touch mode");
@@ -974,6 +981,14 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
 - (void) setOnScreenControllerLayout:(NSInteger)layout {
 #if !TARGET_OS_TV
     [onScreenControls setControllerLayout:layout];
+#endif
+}
+
+// GameParks v2.59: forward the opacity choice to the
+// on-screen controls, which re-apply it in place.
+- (void) setOnScreenControlsOpacityPercent:(CGFloat)percent {
+#if !TARGET_OS_TV
+    [onScreenControls setControlsOpacityPercent:percent];
 #endif
 }
 

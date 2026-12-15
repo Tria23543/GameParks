@@ -47,6 +47,10 @@ typedef NS_ENUM(NSInteger, OnScreenControlsLevel) {
 // cluster high on the right). Only the centres move; the same
 // centres drive the touch handling.
 - (void) setControllerLayout:(NSInteger)layout;
+// GameParks v2.59: controller opacity percent (20-100).
+// 70 = the shipped look; below fades, above strengthens the
+// translucent artwork by compositing a second copy under it.
+- (void) setControlsOpacityPercent:(CGFloat)percent;
 - (void) show;
 // Review-13 A6: retire pending LS/RS pulse timers (teardown).
 // Review-32: also restores the stick pulse visual

@@ -122,6 +122,11 @@
     // even after the level/layout changed under them.
     int _gpPulseVisualFlags;
     BOOL _gpClearedSendOwed; // Review-19 A1
+    // GameParks v2.59: controller opacity percent + the
+    // strength-composite twin layers (sublayers of each
+    // control layer, keyed by the control layer itself).
+    float _gpOpacityPercent;
+    NSMutableDictionary<NSValue *, CALayer *> *_gpOpacityTwins;
 }
 
 static const float EDGE_WIDTH = .05;
@@ -178,6 +183,8 @@ static float L3_Y;
     _gpParkedDpadTouches = [NSMutableArray array];
     _gpParkedAbxyTouches = [NSMutableSet set];
     _swapABXY = streamConfig.swapABXYButtons;
+    _gpOpacityPercent = 70.0f; // v2.59: shipped look
+    _gpOpacityTwins = [NSMutableDictionary dictionary];
     
     _iPad = ([UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPad);
     [self computeControlArea];
@@ -331,6 +338,7 @@ static float L3_Y;
     stick.contents = (id) [UIImage imageNamed:(left ? @"GpFrostStickL" : @"GpFrostStickR")].CGImage;
     stick.borderWidth = 0.0f;
     stick.transform = CATransform3DIdentity;
+    [self gpApplyOpacity]; // v2.59: twin follows restored artwork
 }
 
 // Review-13 A6: bump both pulse generations so any pending
@@ -362,6 +370,110 @@ static float L3_Y;
     if (_visible) {
         [self updateControls];
     }
+}
+
+// GameParks v2.59: controller opacity. The frosted artwork is
+// translucent by design and every layer already sits at
+// opacity 1, so a plain opacity slider could only fade it —
+// never strengthen it, which is what she asked for. Mapping:
+// 70% = shipped look (layer opacity 1, no twin); below 70 the
+// layers fade proportionally; above 70 a twin sublayer inside
+// each control layer composites a second copy of the same
+// artwork, genuinely strengthening it (alpha a becomes
+// 1-(1-a)(1-extra*a)). The twin is a sublayer, so it follows
+// the control's frame, transform, hiding and removal for
+// free, and pressed dimming stays relative because the
+// twin's effective opacity multiplies the control's.
+// Hit-testing is untouched: touches resolve against the
+// control layers exactly as before.
+- (float) gpBaseOpacity {
+    return MIN(1.0f, _gpOpacityPercent / 70.0f);
+}
+
+- (float) gpExtraStrength {
+    return MAX(0.0f, (_gpOpacityPercent - 70.0f) / 30.0f);
+}
+
+- (NSArray<CALayer*>*) gpAllControlLayers {
+    return @[_aButton, _bButton, _xButton, _yButton,
+             _upButton, _downButton, _leftButton, _rightButton,
+             _startButton, _selectButton, _l1Button, _r1Button,
+             _l2Button, _r2Button, _l3Button, _r3Button,
+             _leftStickBackground, _leftStick,
+             _rightStickBackground, _rightStick,
+             _frostDpadBg, _frostAbxyBg, _frostGuide];
+}
+
+- (void) gpApplyOpacity {
+    float base = [self gpBaseOpacity];
+    float extra = [self gpExtraStrength];
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    for (CALayer* layer in [self gpAllControlLayers]) {
+        layer.opacity = base;
+        NSValue* key = [NSValue valueWithPointer:(__bridge const void*)layer];
+        CALayer* twin = _gpOpacityTwins[key];
+        if (extra <= 0.0f) {
+            [twin removeFromSuperlayer];
+            [_gpOpacityTwins removeObjectForKey:key];
+            continue;
+        }
+        if (twin == nil) {
+            twin = [CALayer layer];
+            twin.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
+            _gpOpacityTwins[key] = twin;
+        }
+        twin.frame = layer.bounds;
+        twin.contents = layer.contents;
+        twin.contentsGravity = layer.contentsGravity;
+        twin.cornerRadius = layer.cornerRadius;
+        twin.borderWidth = layer.borderWidth;
+        twin.borderColor = layer.borderColor;
+        twin.opacity = extra;
+        if (twin.superlayer != layer) {
+            [layer insertSublayer:twin atIndex:0];
+        }
+    }
+    [CATransaction commit];
+    // Frosted pressed dimming derives from the flag aggregate;
+    // re-apply it at the new base so a held button stays dimmed
+    // relative to the new opacity. Visual only — no flag sends
+    // (gpRecomputeButtonFlags would re-send state on paths like
+    // pulse-restore during teardown).
+    if ([self gpFrosted]) {
+        int aggregate = _gpPulseFlags;
+        for (NSNumber* flag in [_gpTouchFlags allValues]) {
+            aggregate |= [flag intValue];
+        }
+        if (l3Set) aggregate |= LS_CLK_FLAG;
+        if (r3Set) aggregate |= RS_CLK_FLAG;
+        BOOL leftTrigger = NO, rightTrigger = NO;
+        for (NSNumber* side in [_gpTouchTriggers allValues]) {
+            if ([side intValue] == 0) leftTrigger = YES; else rightTrigger = YES;
+        }
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        _aButton.opacity = base * ((aggregate & A_FLAG) ? 0.55f : 1.0f);
+        _bButton.opacity = base * ((aggregate & B_FLAG) ? 0.55f : 1.0f);
+        _xButton.opacity = base * ((aggregate & X_FLAG) ? 0.55f : 1.0f);
+        _yButton.opacity = base * ((aggregate & Y_FLAG) ? 0.55f : 1.0f);
+        _upButton.opacity = base * ((aggregate & UP_FLAG) ? 0.55f : 1.0f);
+        _downButton.opacity = base * ((aggregate & DOWN_FLAG) ? 0.55f : 1.0f);
+        _leftButton.opacity = base * ((aggregate & LEFT_FLAG) ? 0.55f : 1.0f);
+        _rightButton.opacity = base * ((aggregate & RIGHT_FLAG) ? 0.55f : 1.0f);
+        _startButton.opacity = base * ((aggregate & PLAY_FLAG) ? 0.55f : 1.0f);
+        _selectButton.opacity = base * ((aggregate & BACK_FLAG) ? 0.55f : 1.0f);
+        _l1Button.opacity = base * ((aggregate & LB_FLAG) ? 0.55f : 1.0f);
+        _r1Button.opacity = base * ((aggregate & RB_FLAG) ? 0.55f : 1.0f);
+        _l2Button.opacity = base * (leftTrigger ? 0.55f : 1.0f);
+        _r2Button.opacity = base * (rightTrigger ? 0.55f : 1.0f);
+        [CATransaction commit];
+    }
+}
+
+- (void) setControlsOpacityPercent:(CGFloat)percent {
+    _gpOpacityPercent = MIN(MAX((float)percent, 20.0f), 100.0f);
+    [self gpApplyOpacity];
 }
 
 // GameParks v2.19: the Xbox arrangement, reorganised to the
@@ -527,7 +639,7 @@ static float L3_Y;
                              _upButton, _downButton, _leftButton, _rightButton,
                              _startButton, _selectButton, _l1Button, _r1Button,
                              _l2Button, _r2Button]) {
-        layer.opacity = 1.0f;
+        layer.opacity = [self gpBaseOpacity];
     }
     if (![self gpFrosted]) {
         [_frostDpadBg removeFromSuperlayer];
@@ -692,6 +804,9 @@ static float L3_Y;
             }
         }
     }
+    // v2.59: redraws reset some layers' opacity/contents;
+    // re-apply the chosen opacity (and twin artwork) last.
+    [self gpApplyOpacity];
     if (gpHadInput || _gpClearedSendOwed) {
         _gpClearedSendOwed = NO; // Review-19 A1
         [_controllerSupport updateFinished:_controller];
@@ -897,7 +1012,7 @@ static float L3_Y;
     layer.frame = CGRectMake(cx - image.size.width / 2, cy - image.size.height / 2,
                              image.size.width, image.size.height);
     layer.contents = (id) image.CGImage;
-    layer.opacity = 1.0f;
+    layer.opacity = [self gpBaseOpacity];
     layer.transform = CATransform3DIdentity;
     [_view.layer addSublayer:layer];
 }
@@ -917,19 +1032,19 @@ static float L3_Y;
     CGRect yFrame = CGRectMake(BUTTON_CENTER_X - 25, BUTTON_CENTER_Y - dist - 25, 50, 50);
     _aButton.frame = _swapABXY ? bFrame : aFrame;
     _aButton.contents = (id) [UIImage imageNamed:@"GpFrostA"].CGImage;
-    _aButton.opacity = 1.0f;
+    _aButton.opacity = [self gpBaseOpacity];
     [_view.layer addSublayer:_aButton];
     _bButton.frame = _swapABXY ? aFrame : bFrame;
     _bButton.contents = (id) [UIImage imageNamed:@"GpFrostB"].CGImage;
-    _bButton.opacity = 1.0f;
+    _bButton.opacity = [self gpBaseOpacity];
     [_view.layer addSublayer:_bButton];
     _xButton.frame = _swapABXY ? yFrame : xFrame;
     _xButton.contents = (id) [UIImage imageNamed:@"GpFrostX"].CGImage;
-    _xButton.opacity = 1.0f;
+    _xButton.opacity = [self gpBaseOpacity];
     [_view.layer addSublayer:_xButton];
     _yButton.frame = _swapABXY ? xFrame : yFrame;
     _yButton.contents = (id) [UIImage imageNamed:@"GpFrostY"].CGImage;
-    _yButton.opacity = 1.0f;
+    _yButton.opacity = [self gpBaseOpacity];
     [_view.layer addSublayer:_yButton];
 
     // D-pad arrows on the frosted cross.
@@ -1140,7 +1255,7 @@ static float L3_Y;
     if ([self gpFrosted]) {
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
-        layer.opacity = pressed ? 0.55f : 1.0f;
+        layer.opacity = [self gpBaseOpacity] * (pressed ? 0.55f : 1.0f);
         [CATransaction commit];
     }
 }
@@ -1178,20 +1293,20 @@ static float L3_Y;
     if ([self gpFrosted]) {
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
-        _aButton.opacity = (aggregate & A_FLAG) ? 0.55f : 1.0f;
-        _bButton.opacity = (aggregate & B_FLAG) ? 0.55f : 1.0f;
-        _xButton.opacity = (aggregate & X_FLAG) ? 0.55f : 1.0f;
-        _yButton.opacity = (aggregate & Y_FLAG) ? 0.55f : 1.0f;
-        _upButton.opacity = (aggregate & UP_FLAG) ? 0.55f : 1.0f;
-        _downButton.opacity = (aggregate & DOWN_FLAG) ? 0.55f : 1.0f;
-        _leftButton.opacity = (aggregate & LEFT_FLAG) ? 0.55f : 1.0f;
-        _rightButton.opacity = (aggregate & RIGHT_FLAG) ? 0.55f : 1.0f;
-        _startButton.opacity = (aggregate & PLAY_FLAG) ? 0.55f : 1.0f;
-        _selectButton.opacity = (aggregate & BACK_FLAG) ? 0.55f : 1.0f;
-        _l1Button.opacity = (aggregate & LB_FLAG) ? 0.55f : 1.0f;
-        _r1Button.opacity = (aggregate & RB_FLAG) ? 0.55f : 1.0f;
-        _l2Button.opacity = leftTrigger ? 0.55f : 1.0f;
-        _r2Button.opacity = rightTrigger ? 0.55f : 1.0f;
+        _aButton.opacity = [self gpBaseOpacity] * (((aggregate & A_FLAG)) ? 0.55f : 1.0f);
+        _bButton.opacity = [self gpBaseOpacity] * (((aggregate & B_FLAG)) ? 0.55f : 1.0f);
+        _xButton.opacity = [self gpBaseOpacity] * (((aggregate & X_FLAG)) ? 0.55f : 1.0f);
+        _yButton.opacity = [self gpBaseOpacity] * (((aggregate & Y_FLAG)) ? 0.55f : 1.0f);
+        _upButton.opacity = [self gpBaseOpacity] * (((aggregate & UP_FLAG)) ? 0.55f : 1.0f);
+        _downButton.opacity = [self gpBaseOpacity] * (((aggregate & DOWN_FLAG)) ? 0.55f : 1.0f);
+        _leftButton.opacity = [self gpBaseOpacity] * (((aggregate & LEFT_FLAG)) ? 0.55f : 1.0f);
+        _rightButton.opacity = [self gpBaseOpacity] * (((aggregate & RIGHT_FLAG)) ? 0.55f : 1.0f);
+        _startButton.opacity = [self gpBaseOpacity] * (((aggregate & PLAY_FLAG)) ? 0.55f : 1.0f);
+        _selectButton.opacity = [self gpBaseOpacity] * (((aggregate & BACK_FLAG)) ? 0.55f : 1.0f);
+        _l1Button.opacity = [self gpBaseOpacity] * (((aggregate & LB_FLAG)) ? 0.55f : 1.0f);
+        _r1Button.opacity = [self gpBaseOpacity] * (((aggregate & RB_FLAG)) ? 0.55f : 1.0f);
+        _l2Button.opacity = [self gpBaseOpacity] * ((leftTrigger) ? 0.55f : 1.0f);
+        _r2Button.opacity = [self gpBaseOpacity] * ((rightTrigger) ? 0.55f : 1.0f);
         [CATransaction commit];
     }
 }
@@ -1234,6 +1349,7 @@ static float L3_Y;
     stick.borderWidth = 3.0f;
     stick.transform = CATransform3DMakeScale(0.92f, 0.92f, 1.0f);
     _gpPulseVisualFlags |= flag; // Review-32
+    [self gpApplyOpacity]; // v2.59: twin follows LS/RS artwork
     NSUInteger generation = left ? ++_gpPulseGenerationL : ++_gpPulseGenerationR;
     ControllerSupport* support = _controllerSupport;
     Controller* controller = _controller;

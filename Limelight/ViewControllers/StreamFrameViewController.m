@@ -81,6 +81,12 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
     // same chrome family as the menu pill; opens the iPhone
     // keyboard over the stream.
     UIButton *_keyboardButton;
+    // GameParks v2.59: small arrow tab that hides/shows the
+    // three top pills for a clean screen. Always visible, so
+    // End Stream is never more than one tap away.
+    UIButton *_gpTopToggleButton;
+    BOOL _gpTopButtonsHidden;
+    BOOL _gpTopButtonsAnimating;
     // GameParks v2.12: the XStreaming-style stats strip — a
     // full-width bar pinned to the top of the screen carrying one
     // horizontal row of stats. It replaces the v2.11 top-left
@@ -577,6 +583,35 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
     [_keyboardButton addTarget:self action:@selector(keyboardButtonPressed) forControlEvents:UIControlEventTouchUpInside];
     [self.view addSubview:_keyboardButton];
 
+    // GameParks v2.59: the arrow tab — small and subtle at the
+    // top-right, clear of the centred pills, the stats strip
+    // text and the BACK/X/START row. Tap hides the three pills
+    // (clean screen); tap again brings them back. The choice
+    // persists across streams.
+    _gpTopButtonsHidden = [[NSUserDefaults standardUserDefaults]
+        boolForKey:@"GPTopButtonsHidden"];
+    _gpTopToggleButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [_gpTopToggleButton setTitle:(_gpTopButtonsHidden ? @"⌄" : @"⌃")
+                        forState:UIControlStateNormal];
+    [_gpTopToggleButton setTitleColor:[UIColor whiteColor]
+                             forState:UIControlStateNormal];
+    _gpTopToggleButton.titleLabel.font =
+        [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    _gpTopToggleButton.backgroundColor =
+        [[UIColor blackColor] colorWithAlphaComponent:0.45];
+    _gpTopToggleButton.layer.cornerRadius = 13;
+    _gpTopToggleButton.accessibilityLabel = _gpTopButtonsHidden
+        ? @"Show stream buttons" : @"Hide stream buttons";
+    [_gpTopToggleButton addTarget:self
+                           action:@selector(gpTopTogglePressed)
+                 forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:_gpTopToggleButton];
+    if (_gpTopButtonsHidden) {
+        _menuButton.hidden = YES;
+        _keyboardButton.hidden = YES;
+        _exitButton.hidden = YES;
+    }
+
     // GameParks v2.12: the stats strip — XStreaming's PerfPanel
     // horizontal style: translucent black at 0.7 panel opacity,
     // square corners, 10 pt white text, the row centred, 2 pt
@@ -651,6 +686,62 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
 // over the stream (the same one the three-finger tap toggles).
 - (void)keyboardButtonPressed {
     [_streamView showKeyboard];
+}
+
+// GameParks v2.59: hide/show the three top pills with a
+// slide+fade. The arrow stays put and flips direction; the
+// choice persists. Layout passes respect the hidden state
+// (and never fight the animation — see viewWillLayoutSubviews).
+- (void)gpTopTogglePressed {
+    _gpTopButtonsHidden = !_gpTopButtonsHidden;
+    [[NSUserDefaults standardUserDefaults] setBool:_gpTopButtonsHidden
+                                            forKey:@"GPTopButtonsHidden"];
+    [_gpTopToggleButton setTitle:(_gpTopButtonsHidden ? @"⌄" : @"⌃")
+                        forState:UIControlStateNormal];
+    _gpTopToggleButton.accessibilityLabel = _gpTopButtonsHidden
+        ? @"Show stream buttons" : @"Hide stream buttons";
+    NSArray<UIButton*>* pills = @[_menuButton, _keyboardButton, _exitButton];
+    _gpTopButtonsAnimating = YES;
+    if (_gpTopButtonsHidden) {
+        [UIView animateWithDuration:0.25 delay:0
+                            options:UIViewAnimationOptionCurveEaseIn
+                         animations:^{
+            for (UIButton* pill in pills) {
+                pill.alpha = 0;
+                pill.transform = CGAffineTransformMakeTranslation(0, -56);
+            }
+        } completion:^(BOOL finished) {
+            self->_gpTopButtonsAnimating = NO;
+            if (self->_gpTopButtonsHidden) {
+                for (UIButton* pill in pills) {
+                    pill.hidden = YES;
+                }
+            }
+        }];
+    } else {
+        for (UIButton* pill in pills) {
+            pill.hidden = NO;
+            pill.alpha = 0;
+            pill.transform = CGAffineTransformMakeTranslation(0, -56);
+        }
+        [UIView animateWithDuration:0.25 delay:0
+                            options:UIViewAnimationOptionCurveEaseOut
+                         animations:^{
+            for (UIButton* pill in pills) {
+                pill.alpha = 1;
+                pill.transform = CGAffineTransformIdentity;
+            }
+        } completion:^(BOOL finished) {
+            self->_gpTopButtonsAnimating = NO;
+            if (!self->_gpTopButtonsHidden) {
+                for (UIButton* pill in pills) {
+                    pill.hidden = NO;
+                    pill.alpha = 1;
+                    pill.transform = CGAffineTransformIdentity;
+                }
+            }
+        }];
+    }
 }
 
 - (void)menuButtonPressed {
@@ -776,6 +867,12 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
     // The choice is already persisted by the panel; apply it to
     // the live on-screen controls, which redraw in place.
     [_streamView setOnScreenControllerLayout:layout];
+}
+
+- (void)streamPanelDidChangeControllerOpacity:(double)percent {
+    // v2.59: already persisted by the panel; apply live so the
+    // slider's effect is visible behind/after the panel.
+    [_streamView setOnScreenControlsOpacityPercent:percent];
 }
 
 - (void)streamPanelRequestsKeyboard {
@@ -966,6 +1063,31 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
         buttonFrame.origin.x = keyboardFrame.origin.x + keyboardFrame.size.width + pairGap;
         buttonFrame.origin.y = pairY;
         _exitButton.frame = buttonFrame;
+        // v2.59: arrow tab on the pills' row, top-right, clear
+        // of the centred pills and the stats text. Only its
+        // own small frame takes touches.
+        if (_gpTopToggleButton != nil) {
+            CGFloat arrowWidth = 48;
+            CGFloat arrowHeight = 26;
+            CGFloat rightInset = MAX(self.view.safeAreaInsets.right, 12);
+            _gpTopToggleButton.frame = CGRectMake(
+                bounds.size.width - rightInset - arrowWidth,
+                pairY + (44 - arrowHeight) / 2,
+                arrowWidth, arrowHeight);
+            // Respect the persisted hidden state across layout
+            // passes/rotation, without fighting the toggle
+            // animation's alpha/transform.
+            if (!_gpTopButtonsAnimating) {
+                _menuButton.hidden = _gpTopButtonsHidden;
+                _keyboardButton.hidden = _gpTopButtonsHidden;
+                _exitButton.hidden = _gpTopButtonsHidden;
+                if (!_gpTopButtonsHidden) {
+                    _menuButton.alpha = 1;
+                    _keyboardButton.alpha = 1;
+                    _exitButton.alpha = 1;
+                }
+            }
+        }
     }
 }
 #endif

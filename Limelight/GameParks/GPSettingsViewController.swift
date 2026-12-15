@@ -318,6 +318,29 @@ enum GPSettingsStore {
         set { UserDefaults.standard.set(newValue, forKey: "GPControllerLayout") }
     }
 
+    /// v2.59: on-screen controller opacity, percent 20-100.
+    /// 70 is the look GameParks has always shipped (the frosted
+    /// artwork is translucent by design, so layer opacity alone
+    /// cannot strengthen it past 70 — above 70 the controls
+    /// composite a second copy of the artwork underneath to
+    /// genuinely strengthen it; below 70 they fade). Default 70
+    /// so existing users see no change until they move it.
+    static var controllerOpacityPercent: Double {
+        get {
+            guard UserDefaults.standard.object(forKey: "GPControllerOpacity") != nil else { return 70 }
+            return min(max(UserDefaults.standard.double(forKey: "GPControllerOpacity"), 20), 100)
+        }
+        set { UserDefaults.standard.set(min(max(newValue, 20), 100), forKey: "GPControllerOpacity") }
+    }
+
+    /// v2.59: the top stream buttons (menu / keyboard / End
+    /// Stream) hidden behind the arrow tab. Persisted so the
+    /// choice survives streams; the arrow itself always shows.
+    static var topButtonsHidden: Bool {
+        get { UserDefaults.standard.bool(forKey: "GPTopButtonsHidden") }
+        set { UserDefaults.standard.set(newValue, forKey: "GPTopButtonsHidden") }
+    }
+
     /// A-18: the explicit row shown when there is no settings record.
     static func settingsUnavailableView() -> UIView {
         let view = GPMessageView()
@@ -599,6 +622,12 @@ final class GPSettingsViewController: GPBaseViewController {
         layoutControl.selectedSegmentIndex = min(max(GPSettingsStore.controllerLayout, 0), 1)
         layoutControl.addTarget(self, action: #selector(settingsLayoutChanged(_:)), for: .valueChanged)
         dynamicStack.addArrangedSubview(gpStreamPanelCard(title: "Controller layout", control: layoutControl))
+
+        // v2.59: controller opacity — same slider the stream
+        // menu offers, writing the same store value.
+        dynamicStack.addArrangedSubview(gpControllerOpacityCard { percent in
+            GPSettingsStore.controllerOpacityPercent = percent
+        })
 
         let statsRow = GPSwitchRow()
         statsRow.titleLabel.text = "Stats overlay"
@@ -1085,6 +1114,7 @@ func gpSegmented(items: [String]) -> UISegmentedControl {    let segmented = GPG
     /// (Review-9 B-L4: stats bitrate follows the restart).
     func streamPanelRequestsStreamRestart() -> Bool
     func streamPanelDidChangeControllerLayout(_ layout: Int)
+    func streamPanelDidChangeControllerOpacity(_ percent: Double)
     func streamPanelRequestsKeyboard()
     func streamPanelRequestsPaste()
 }
@@ -1238,6 +1268,14 @@ final class GPStreamPanelViewController: UIViewController {
         layout.selectedSegmentIndex = min(max(GPSettingsStore.controllerLayout, 0), 1)
         layout.addTarget(self, action: #selector(layoutChanged(_:)), for: .valueChanged)
         stack.addArrangedSubview(gpStreamPanelCard(title: "Controller layout", control: layout))
+
+        // v2.59: controller opacity applies live while the
+        // panel is open, so she can judge it against the game
+        // behind the panel and after closing it.
+        stack.addArrangedSubview(gpControllerOpacityCard { [weak self] percent in
+            GPSettingsStore.controllerOpacityPercent = percent
+            self?.delegate?.streamPanelDidChangeControllerOpacity(percent)
+        })
 
         // Typing (v2.18): the iPhone keyboard over the stream —
         // what she types is sent to the PC.
@@ -1530,4 +1568,66 @@ func gpStreamPanelCard(title: String, control: UIView) -> UIView {
         stack.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -16),
     ])
     return card
+}
+
+
+/// v2.59: the controller-opacity slider card, shared by
+/// Settings and the stream menu so both show and write the
+/// same value. 70% is the shipped look; higher strengthens
+/// the translucent artwork, lower fades it.
+func gpControllerOpacityCard(onChange: @escaping (Double) -> Void) -> UIView {
+    let card = UIView()
+    card.backgroundColor = GPColor.panelRaised
+    card.layer.cornerRadius = 16
+    let valueLabel = gpLabel("\(Int(GPSettingsStore.controllerOpacityPercent.rounded()))%",
+                             font: GPFont.body(15, weight: .semibold),
+                             color: GPColor.textPrimary, lines: 1)
+    let titleRow = UIStackView(arrangedSubviews: [
+        gpLabel("Controller opacity", font: GPFont.body(16, weight: .semibold),
+                color: GPColor.textPrimary, lines: 1),
+        valueLabel,
+    ])
+    titleRow.axis = .horizontal
+    titleRow.alignment = .center
+    titleRow.spacing = 10
+    let slider = GPOpacitySlider()
+    slider.minimumValue = 20
+    slider.maximumValue = 100
+    slider.value = Float(GPSettingsStore.controllerOpacityPercent)
+    slider.minimumTrackTintColor = GPColor.accent
+    slider.accessibilityLabel = "Controller opacity"
+    slider.onChange = { percent in
+        valueLabel.text = "\(Int(percent.rounded()))%"
+        onChange(percent)
+    }
+    let stack = UIStackView(arrangedSubviews: [
+        titleRow,
+        gpLabel("70% is the current look — higher makes the controller stronger over the game, lower makes it fainter.",
+                font: GPFont.body(13), color: GPColor.textSecondary, lines: 0),
+        slider,
+    ])
+    stack.axis = .vertical
+    stack.spacing = 10
+    stack.translatesAutoresizingMaskIntoConstraints = false
+    card.addSubview(stack)
+    NSLayoutConstraint.activate([
+        stack.topAnchor.constraint(equalTo: card.topAnchor, constant: 14),
+        stack.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -14),
+        stack.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 16),
+        stack.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -16),
+        slider.heightAnchor.constraint(equalToConstant: 36),
+    ])
+    return card
+}
+
+/// UISlider with a closure, so the shared card above needs
+/// no target object of its own.
+final class GPOpacitySlider: UISlider {
+    var onChange: ((Double) -> Void)?
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        addTarget(self, action: #selector(valueChanged), for: .valueChanged)
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    @objc private func valueChanged() { onChange?(Double(value)) }
 }

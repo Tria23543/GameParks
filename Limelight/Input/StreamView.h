@@ -48,6 +48,9 @@
 // goes as one UTF-8 text event — the on-screen keyboard's fallback.
 - (void) pasteText:(NSString *)text;
 - (void) setOnScreenControllerLayout:(NSInteger)layout;
+// GameParks v2.59: controller opacity percent (20-100, 70 =
+// shipped look), applied live from the stream menu.
+- (void) setOnScreenControlsOpacityPercent:(CGFloat)percent;
 - (OnScreenControlsLevel) getCurrentOscState;
 
 // GameParks: re-apply the on-screen-controls level from the current
