@@ -27,6 +27,9 @@
 -(void) initAutoOnScreenControlMode:(OnScreenControls*)osc;
 // Review-3 A10: update OSC-enabled state when a level is applied.
 -(void) gpSetOscEnabled:(BOOL)enabled;
+// Review-4 A-M1: leaving Auto (panel toggle / absolute touch)
+// stops auto re-evaluation resurrecting the OSC.
+-(void) gpSetOscAutoMode:(BOOL)autoMode;
 -(void) cleanup;
 -(Controller*) getOscController;
 
@@ -37,7 +40,6 @@
 -(void) updateRightTrigger:(Controller*)controller right:(unsigned char)right;
 -(void) updateTriggers:(Controller*)controller left:(unsigned char)left right:(unsigned char)right;
 
--(void) updateButtonFlags:(Controller*)controller flags:(int)flags;
 -(void) setButtonFlag:(Controller*)controller flags:(int)flags;
 -(void) clearButtonFlag:(Controller*)controller flags:(int)flags;
 

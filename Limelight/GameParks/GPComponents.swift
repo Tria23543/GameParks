@@ -140,7 +140,21 @@ class GPBaseViewController: UIViewController, UIScrollViewDelegate {
     func presentAlert(title: String, message: String, buttonTitle: String = "OK") {
         let alert = UIAlertController(title: title, message: message, preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: buttonTitle, style: .default))
-        present(alert, animated: true)
+        // Review-4 B-M4: present from the topmost controller —
+        // presenting on a covered self (a sheet/panel already
+        // up, or this screen pushed over) silently drops it.
+        var presenter: UIViewController = navigationController?.topViewController ?? self
+        while true {
+            if let presented = presenter.presentedViewController {
+                presenter = presented
+            } else if let nav = presenter as? UINavigationController,
+                      let top = nav.topViewController {
+                presenter = top
+            } else {
+                break
+            }
+        }
+        presenter.present(alert, animated: true)
     }
 
     /// Manual host add, upstream's addHostClicked pattern with

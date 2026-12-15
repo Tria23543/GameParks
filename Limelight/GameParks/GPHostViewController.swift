@@ -30,6 +30,9 @@ final class GPHostViewController: GPBaseViewController {
     private var hostUnavailable = false
     /// A-79: Reconnect feedback, cleared on the next state change.
     private var reconnectInProgress = false
+    /// Review-4 B-L3: some activation exits post nothing, so the
+    /// reconnect feedback also clears on a timeout.
+    private var reconnectTimeoutWorkItem: DispatchWorkItem?
 
     init(host: TemporaryHost) {
         self.host = host
@@ -86,6 +89,8 @@ final class GPHostViewController: GPBaseViewController {
 
     @objc private func stateChanged() {
         reconnectInProgress = false
+        reconnectTimeoutWorkItem?.cancel()
+        reconnectTimeoutWorkItem = nil
         // A-77: a nil/empty UUID is unmatchable by UUID — fall back
         // to the host's name rather than never matching.
         // C-23: the name fallback now engages whenever the UUID
@@ -123,7 +128,8 @@ final class GPHostViewController: GPBaseViewController {
         // carries the new UUID, and errors posted for it must
         // still reach this page's alert.
         guard navigationController?.topViewController === self,
-              let errorHost = note.object as? TemporaryHost, errorHost === host || errorHost.uuid == host.uuid,
+              let errorHost = note.object as? TemporaryHost,
+              errorHost === host || (!host.uuid.isEmpty && errorHost.uuid == host.uuid),
               let message = note.userInfo?[GPHostInfoErrorMessageKey] as? String else {
             return
         }
@@ -318,6 +324,18 @@ final class GPHostViewController: GPBaseViewController {
         // stateChanged rebuild clears it.
         reconnectInProgress = true
         requestContentRebuild()
+        // Review-4 B-L3: activation abandon exits (coalesced,
+        // superseded) post no hosts-changed, which left
+        // "Reconnecting…" up forever — clear it on a timeout
+        // past the activation wait either way.
+        reconnectTimeoutWorkItem?.cancel()
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self = self, self.reconnectInProgress else { return }
+            self.reconnectInProgress = false
+            self.requestContentRebuild()
+        }
+        reconnectTimeoutWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + 20, execute: workItem)
         // Review-3 B3: surface errors, but never start an invisible
         // pairing — an unpaired PC gets the Pair button instead.
         GPSessionController.shared().activateHost(host, userInitiated: true, skipFastPath: true, mayPair: false)

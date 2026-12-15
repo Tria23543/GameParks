@@ -33,6 +33,9 @@ typedef NS_ENUM(NSInteger, OnScreenControlsLevel) {
 - (BOOL) handleTouchMovedEvent:(NSSet*)touches;
 // Review-3 A11: touches in the set not claimed by the controls.
 - (NSSet*) gpUnclaimedTouches:(NSSet*)touches;
+// Review-4 A-M4: every touch the controls currently claim
+// (button/stick slots plus parked dead touches).
+- (NSSet*) gpClaimedTouches;
 - (void) setLevel:(OnScreenControlsLevel)level;
 - (OnScreenControlsLevel) getLevel;
 // GameParks: recompute the control layout from the view's current

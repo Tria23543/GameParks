@@ -75,6 +75,11 @@
     UIView *_statsStrip;
     UILabel *_statsLabel;
     BOOL _userIsInteracting;
+    // Review-4 A-M7: set when this screen is being torn down
+    // (removed from its parent / returning to the main frame),
+    // so a queued connectionStarted block cannot restart the
+    // repeating stats timer after exit and leak this screen.
+    BOOL _gpTornDown;
     CGSize _keyboardSize;
     // GameParks: last size seen by viewWillLayoutSubviews, used to
     // refit the absolute-mode scroll view only when the size changes.
@@ -479,6 +484,15 @@
         [self presentViewController:alert animated:YES completion:nil];
         return;
     }
+    UINavigationController *nav = self.navigationController;
+    NSMutableArray<UIViewController *> *stack = [nav.viewControllers mutableCopy];
+    NSUInteger index = [stack indexOfObject:self];
+    // Review-4 A-L8: bail BEFORE invalidating the timers — if
+    // this screen is not in the stack, the restart cannot
+    // proceed and the live stream must keep its stats timer.
+    if (index == NSNotFound) {
+        return;
+    }
     // The repeating stats timer retains this controller; the normal
     // exit path invalidates it in returnToMainFrame, so do the same
     // here before being removed from the stack.
@@ -487,12 +501,6 @@
     if (_inactivityTimer != nil) {
         [_inactivityTimer invalidate];
         _inactivityTimer = nil;
-    }
-    UINavigationController *nav = self.navigationController;
-    NSMutableArray<UIViewController *> *stack = [nav.viewControllers mutableCopy];
-    NSUInteger index = [stack indexOfObject:self];
-    if (index == NSNotFound) {
-        return;
     }
     stack[index] = newStream;
     [nav setViewControllers:stack animated:NO];
@@ -613,6 +621,7 @@
 - (void)willMoveToParentViewController:(UIViewController *)parent {
     // Only cleanup when we're being destroyed
     if (parent == nil) {
+        _gpTornDown = YES; // Review-4 A-M7
         [_controllerSupport cleanup];
         [UIApplication sharedApplication].idleTimerDisabled = NO;
         [_streamMan stopStream];
@@ -741,6 +750,7 @@
 }
 
 - (void) returnToMainFrame {
+    _gpTornDown = YES; // Review-4 A-M7
 #if !TARGET_OS_TV
     // GameParks v2.11: if the in-stream menu is open, it leaves
     // with the stream — popping while a modal is still presented
@@ -830,6 +840,12 @@
 - (void) connectionStarted {
     Log(LOG_I, @"Connection started");
     dispatch_async(dispatch_get_main_queue(), ^{
+        // Review-4 A-M7: the user may have left while this block
+        // queued — restarting the stats timer (or announcing
+        // controllers) for a dead screen leaks it.
+        if (self->_gpTornDown || self.parentViewController == nil) {
+            return;
+        }
         // Leave the spinner spinning until it's obscured by
         // the first frame of video.
         self->_stageLabel.hidden = YES;

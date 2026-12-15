@@ -128,6 +128,14 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
 
     BOOL _started;
     BOOL _streamActive;
+    // Review-4 B-M1: discovery mutates the SAME host instances
+    // the screens render, so updateAllHosts:' signature gate
+    // (comparing those instances against themselves) can never
+    // see a state flip. This poll keeps the previous signature
+    // STRING and posts GPHostsChanged when the live signature
+    // diverges from it.
+    NSTimer *_gpHostsSignatureTimer;
+    NSString *_gpLastHostsSignature;
     // Review-3 B4: bumped when a launch begins; a delayed
     // end-session quit scheduled under an older generation is
     // cancelled instead of quitting from under the new launch.
@@ -208,6 +216,7 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
 
     _discMan = [[DiscoveryManager alloc] initWithHosts:_hosts andCallback:self];
     [_discMan startDiscovery];
+    [self gpStartHostsSignaturePoll]; // Review-4 B-M1
 
     // GP: upstream's box-art fetcher, with this session as its
     // callback (upstream: MainFrameViewController's _appManager).
@@ -344,8 +353,8 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
 }
 
 /// Writes Glenda's settled defaults (1080p, 60 fps, 20 Mb/s, codec
-/// Auto, stats overlay on) only when the database still holds the
-/// engine's factory defaults and no earlier GameParks version has
+/// Auto, stats overlay on, Optimize game settings on) only when
+/// the database still holds the engine's factory defaults and no earlier GameParks version has
 /// seeded it — her saved settings are never overwritten.
 - (void)seedSettingsIfNeeded {
     if ([[NSUserDefaults standardUserDefaults] boolForKey:@"GPSeededSettingsV1"]) {
@@ -384,7 +393,7 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
                                width:1920
                          audioConfig:2
                     onscreenControls:1 // OnScreenControlsLevelAuto — show only with no controller connected
-                       optimizeGames:NO
+                       optimizeGames:YES
                      multiController:YES
                      swapABXYButtons:NO
                            audioOnPC:NO
@@ -464,6 +473,10 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
 #pragma mark - App lifecycle (upstream: beginForegroundRefresh / handleEnterBackground)
 
 - (void)appDidBecomeActive {
+    // Review-4 B-M1: the signature poll resumes first — it
+    // skips pairing/streaming itself, so it is safe even when
+    // the guards below return early.
+    [self gpStartHostsSignaturePoll];
     // Review-3 B2: discovery/scan/activation must not restart
     // under a pairing attempt (polling breaks pairing; its own
     // exits restart discovery).
@@ -487,6 +500,7 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
 }
 
 - (void)appWillResignActive {
+    [self gpStopHostsSignaturePoll]; // Review-4 B-M1
     [_discMan stopDiscovery];
     [self cancelScanSynchronously];
     [_assetManager stopRetrieving];
@@ -1273,14 +1287,20 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
     NSMutableArray<TemporaryHost *> *remaining = [_hosts mutableCopy];
     [remaining removeObject:host];
     _hosts = [remaining copy];
-    if (_selectedHost.uuid != nil && [_selectedHost.uuid isEqualToString:host.uuid]) {
+    // Review-4 B-L1: identity, or a non-empty UUID match — a
+    // nil/empty UUID must not leave a removed host selected
+    // (nor clear a different nil-UUID host's selection).
+    if (_selectedHost == host
+        || (host.uuid.length > 0 && [_selectedHost.uuid isEqualToString:host.uuid])) {
         _selectedHost = nil;
     }
     if (host.uuid != nil) {
         [_appListErrors removeObjectForKey:host.uuid];
         [_pingSamplesMs removeObjectForKey:host.uuid];
     }
-    if (_pairingHost != nil && [_pairingHost.uuid isEqualToString:host.uuid]) {
+    if (_pairingHost != nil
+        && (_pairingHost == host
+            || (host.uuid.length > 0 && [_pairingHost.uuid isEqualToString:host.uuid]))) {
         _pairingHost = nil;
         _pairingPINWindowEnd = nil; // GP v2.7 (C-15)
         _pairingGeneration += 1;
@@ -1302,8 +1322,9 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
     @synchronized (_fetchInFlight) {
         [_fetchInFlight removeObjectForKey:removedKey];
     }
-    if (_assetRefreshHost != nil && host.uuid != nil
-        && [_assetRefreshHost.uuid isEqualToString:host.uuid]) {
+    if (_assetRefreshHost != nil
+        && (_assetRefreshHost == host
+            || (host.uuid.length > 0 && [_assetRefreshHost.uuid isEqualToString:host.uuid]))) {
         _assetRefreshHost = nil;
     }
     // GP v2.7 (C-25): the host is gone from _hosts at this point —
@@ -1373,7 +1394,29 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
 - (void)quitApp:(TemporaryApp *)app
          onHost:(TemporaryHost *)host
      completion:(void (^)(BOOL))completion {
+    [self quitApp:app onHost:host launchGeneration:nil completion:completion];
+}
+
+// Review-4 B-M2: the delayed end-session quit carries its
+// launch generation into the quit path and rechecks it (and
+// _streamActive) immediately before the quit HTTP request —
+// the check at scheduling time left a window where a relaunch
+// could start and still be quit from under itself. A nil
+// generation is the ordinary user-requested quit (no check).
+- (void)quitApp:(TemporaryApp *)app
+         onHost:(TemporaryHost *)host
+launchGeneration:(NSNumber *)launchGeneration
+     completion:(void (^)(BOOL))completion {
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        if (launchGeneration != nil
+            && (self->_streamActive
+                || self->_gpLaunchGeneration != launchGeneration.unsignedIntegerValue)) {
+            Log(LOG_I, @"GameParks: delayed end-session quit superseded by a new launch; not quitting");
+            dispatch_async(dispatch_get_main_queue(), ^{
+                completion(NO);
+            });
+            return;
+        }
         HttpManager *hMan = [[HttpManager alloc] initWithHost:host];
         HttpResponse *quitResponse = [[HttpResponse alloc] init];
         HttpRequest *quitRequest = [HttpRequest requestForResponse:quitResponse
@@ -1480,14 +1523,14 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
         if (self->_streamActive || self->_gpLaunchGeneration != gpGeneration) {
             return;
         }
-        [self gpEndSessionForConfigNow:config];
+        [self gpEndSessionForConfigNow:config generation:gpGeneration];
     });
 }
 
 /// Resolve the config's host/app (the restart lookup's rules) and
 /// send the quit. Runs on a background queue; quitApp: does its
 /// own HTTP there and calls back on the main queue.
-- (void)gpEndSessionForConfigNow:(StreamConfiguration *)config {
+- (void)gpEndSessionForConfigNow:(StreamConfiguration *)config generation:(NSUInteger)generation {
     for (TemporaryHost *host in self.hosts) {
         if (host.serverCert == nil || ![host.serverCert isEqual:config.serverCert]) {
             continue;
@@ -1495,7 +1538,9 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
         for (TemporaryApp *app in host.appList) {
             if (app.id != nil && [app.id isEqualToString:config.appID]) {
                 app.host = host;
-                [self quitApp:app onHost:host completion:^(BOOL success) {
+                // Review-4 B-M2: generation travels into the quit
+                // path for the final recheck before the request.
+                [self quitApp:app onHost:host launchGeneration:@(generation) completion:^(BOOL success) {
                     Log(LOG_I, @"GameParks: end-session request for %@ %@", app.name, success ? @"succeeded" : @"did not complete");
                     // Poll once more, a few seconds on, when the
                     // host has finished ending the session — so
@@ -1602,6 +1647,7 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
 
         case CODEC_PREF_AUTO:
         case CODEC_PREF_HEVC:
+        default: // Review-4 B-L2: an exotic stored pref gets Auto's formats, not none
             if (VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)) {
                 streamConfig.supportedVideoFormats |= VIDEO_FORMAT_H265;
             }
@@ -1656,6 +1702,12 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
     }
     _streamActive = NO;
     if (_pairingInProgress) {
+        return;
+    }
+    // Review-4 B-L5: a stream ending into the background must
+    // not restart discovery/scan/activation there;
+    // appDidBecomeActive runs the same refresh on return.
+    if ([UIApplication sharedApplication].applicationState != UIApplicationStateActive) {
         return;
     }
     // Upstream beginForegroundRefresh.
@@ -1753,7 +1805,44 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
     return signature;
 }
 
+// Review-4 B-M1: see the ivar comment. Weak capture, stopped
+// on resign-active, skipped while pairing/streaming (the
+// baseline is left stale then, so a flip during pairing or a
+// stream still posts once the poll resumes — unless an exit
+// already posted, which refreshes the baseline below).
+- (void)gpStartHostsSignaturePoll {
+    if (_gpHostsSignatureTimer != nil) {
+        return;
+    }
+    if (_gpLastHostsSignature == nil) {
+        _gpLastHostsSignature = [self hostsSignature:_hosts];
+    }
+    __weak typeof(self) weakSelf = self;
+    _gpHostsSignatureTimer = [NSTimer scheduledTimerWithTimeInterval:2.0
+                                                             repeats:YES
+                                                               block:^(NSTimer *timer) {
+        GPSessionController *strongSelf = weakSelf;
+        if (strongSelf == nil
+            || strongSelf->_pairingInProgress
+            || strongSelf->_streamActive) {
+            return;
+        }
+        NSString *signature = [strongSelf hostsSignature:strongSelf->_hosts];
+        if (![signature isEqualToString:strongSelf->_gpLastHostsSignature]) {
+            [strongSelf postHostsChanged];
+        }
+    }];
+}
+
+- (void)gpStopHostsSignaturePoll {
+    [_gpHostsSignatureTimer invalidate];
+    _gpHostsSignatureTimer = nil;
+}
+
 - (void)postHostsChanged {
+    // Review-4 B-M1: every post refreshes the poll's baseline,
+    // so the poll only fires for mutations nobody posted about.
+    _gpLastHostsSignature = [self hostsSignature:_hosts];
     [[NSNotificationCenter defaultCenter] postNotificationName:GPHostsChangedNotification object:self];
 }
 

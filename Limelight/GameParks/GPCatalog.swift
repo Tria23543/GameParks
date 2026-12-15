@@ -29,7 +29,20 @@ enum GPCatalog {
     // MARK: - App identity
 
     static func appKey(host: TemporaryHost, app: TemporaryApp) -> String {
-        return (host.uuid ?? "") + "|" + (app.id ?? app.name ?? "")
+        // Review-4 B-L1: a nil/empty host UUID must not make
+        // every such host share one key (favourites/playtime
+        // bleeding across PCs) — fall back to the host's
+        // name + MAC/address identity.
+        let uuid = host.uuid ?? ""
+        let hostKey: String
+        if !uuid.isEmpty {
+            hostKey = uuid
+        } else {
+            let mac = host.mac ?? ""
+            let address = host.activeAddress ?? host.address ?? host.localAddress ?? ""
+            hostKey = "nouuid:" + (host.name ?? "") + "|" + (mac.isEmpty ? address : mac)
+        }
+        return hostKey + "|" + (app.id ?? app.name ?? "")
     }
 
     /// The host's visible apps, name-sorted — the one list every

@@ -15,8 +15,18 @@
 #import "RelativeTouchHandler.h"
 #import "AbsoluteTouchHandler.h"
 #import "KeyboardInputField.h"
+#include <stdatomic.h>
 
 static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
+
+// Review-4 A-L4: keystroke dispatch runs on one serial queue
+// shared by every StreamView, stamped with a session generation
+// bumped at each setupStreamView:. The old concurrent global
+// queue could reorder paste/typing, and queued keystrokes (the
+// blocks do not retain the view) could bleed into the next
+// session after this one ended.
+static dispatch_queue_t gpKeyQueueStorage;
+static _Atomic NSUInteger gpKeyGenerationStorage;
 
 @implementation StreamView {
     OnScreenControls* onScreenControls;
@@ -44,16 +54,37 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
     // portrait -> landscape resize after this view is created.
     CGSize _lastLayoutSize;
 
-    id<UserInteractionDelegate> interactionDelegate;
+    // Review-4 A-H1: weak — the stream VC owns this view and is
+    // the delegate; strong here was a cycle leaking the whole
+    // stream graph (and its session) every stream.
+    __weak id<UserInteractionDelegate> interactionDelegate;
     NSTimer* interactionTimer;
     BOOL hasUserInteracted;
     
     NSDictionary<NSString *, NSNumber *> *dictCodes;
 }
 
++ (dispatch_queue_t)gpKeyQueue {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        gpKeyQueueStorage = dispatch_queue_create("com.gameparks.keystrokes",
+                                                  DISPATCH_QUEUE_SERIAL);
+        dispatch_set_target_queue(gpKeyQueueStorage,
+                                  dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0));
+    });
+    return gpKeyQueueStorage;
+}
+
++ (NSUInteger)gpCurrentKeyGeneration {
+    return atomic_load(&gpKeyGenerationStorage);
+}
+
 - (void) setupStreamView:(ControllerSupport*)controllerSupport
      interactionDelegate:(id<UserInteractionDelegate>)interactionDelegate
                   config:(StreamConfiguration*)streamConfig {
+    // Review-4 A-L4: a new stream session retires any keystrokes
+    // still queued from the previous one.
+    atomic_fetch_add(&gpKeyGenerationStorage, 1);
     self->interactionDelegate = interactionDelegate;
     self->streamAspectRatio = (float)streamConfig.width / (float)streamConfig.height;
     
@@ -89,6 +120,7 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
     OnScreenControlsLevel level = (OnScreenControlsLevel)[settings.onscreenControls integerValue];
     if (settings.absoluteTouchMode) {
         Log(LOG_I, @"On-screen controls disabled in absolute touch mode");
+        [controllerSupport gpSetOscAutoMode:NO];
         [onScreenControls setLevel:OnScreenControlsLevelOff];
     }
     else if (level == OnScreenControlsLevelAuto) {
@@ -96,10 +128,14 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
     }
     else {
         Log(LOG_I, @"Setting manual on-screen controls level: %d", (int)level);
+        [controllerSupport gpSetOscAutoMode:NO];
         [onScreenControls setLevel:level];
     }
+    // Review-4 A-M1: pass the RESOLVED level, not the stored
+    // setting — Auto with a keyboard/mouse resolves to Off and
+    // must not announce the OSC gamepad.
     [controllerSupport gpSetOscEnabled:(!settings.absoluteTouchMode
-                                        && level != OnScreenControlsLevelOff)];
+                                        && [onScreenControls getLevel] != OnScreenControlsLevelOff)];
     
     // It would be nice to just use GCMouse on iOS 14+ and the older API on iOS 13
     // but unfortunately that isn't possible today. GCMouse doesn't recognize many
@@ -230,17 +266,23 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
     TemporarySettings* settings = [[[DataManager alloc] init] getSettings];
     OnScreenControlsLevel level = (OnScreenControlsLevel)[settings.onscreenControls integerValue];
     if (settings.absoluteTouchMode) {
+        [controllerSupport gpSetOscAutoMode:NO];
         [onScreenControls setLevel:OnScreenControlsLevelOff];
     }
     else if (level == OnScreenControlsLevelAuto) {
         [controllerSupport initAutoOnScreenControlMode:onScreenControls];
     }
     else {
+        // Review-4 A-M1: leaving Auto (panel toggle to Off/Full)
+        // must stop the auto re-evaluation resurrecting the OSC
+        // on the next keyboard/mouse/controller change.
+        [controllerSupport gpSetOscAutoMode:NO];
         [onScreenControls setLevel:level];
     }
     // Review-3 A10: the panel toggle path keeps _oscEnabled current.
+    // Review-4 A-M1: resolved level, not the stored setting.
     [controllerSupport gpSetOscEnabled:(!settings.absoluteTouchMode
-                                        && level != OnScreenControlsLevelOff)];
+                                        && [onScreenControls getLevel] != OnScreenControlsLevelOff)];
 }
 
 - (CGSize) getVideoAreaSize {
@@ -385,40 +427,113 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
 
 #endif
 
+// Review-4 A-M4/A-L5: the touches the mouse handler owns —
+// everything the on-screen controls have not claimed. (No OSC on
+// tvOS, and the OSC is forced Off in absolute-touch mode, whose
+// handler needs the full set for its all-touches-ended check:
+// every touch is the mouse handler's there.)
+- (NSSet *)gpMouseTouches:(NSSet *)touches {
+    if (onScreenControls == nil
+        || [touchHandler isKindOfClass:[AbsoluteTouchHandler class]]) {
+        return touches;
+    }
+    return [onScreenControls gpUnclaimedTouches:touches];
+}
+
+#if !TARGET_OS_TV
+// Review-4 A-L5: send the pencil touches in the set as stylus
+// events and return what remains, instead of returning early and
+// dropping the OSC/mouse touches that shared the set. A pencil
+// the host cannot take as a stylus stays in the set and is
+// handled as a normal touch, as before.
+- (NSSet *)gpTouchesAfterStylus:(NSSet *)touches {
+    if (@available(iOS 13.4, *)) {
+        NSMutableSet *remaining = [touches mutableCopy];
+        for (UITouch* touch in touches) {
+            if (touch.type == UITouchTypePencil && [self sendStylusEvent:touch]) {
+                [remaining removeObject:touch];
+            }
+        }
+        return remaining;
+    }
+    return touches;
+}
+
+// Review-4 A-L5: split indirect-pointer (mouse) touches out of
+// a set; the caller handles them as mouse-button events and
+// continues with the direct touches that remain.
+- (NSSet *)gpDirectTouches:(NSSet *)touches indirect:(NSMutableSet *)indirect {
+    if (@available(iOS 13.4, *)) {
+        NSMutableSet *direct = [touches mutableCopy];
+        for (UITouch* touch in touches) {
+            if (touch.type == UITouchTypeIndirectPointer) {
+                [indirect addObject:touch];
+                [direct removeObject:touch];
+            }
+        }
+        return direct;
+    }
+    return touches;
+}
+#endif
+
 - (void)touchesBegan:(NSSet *)touches withEvent:(UIEvent *)event {
+    NSSet *remaining = touches;
+#if !TARGET_OS_TV
+    NSMutableSet *indirect = [NSMutableSet set];
+    remaining = [self gpDirectTouches:touches indirect:indirect];
+    if (indirect.count > 0) {
+        [self handleMouseButtonEvent:BUTTON_ACTION_PRESS
+                          forTouches:indirect
+                           withEvent:event];
+    }
+    if (remaining.count == 0) {
+        return;
+    }
+#else
     if ([self handleMouseButtonEvent:BUTTON_ACTION_PRESS
                           forTouches:touches
                            withEvent:event]) {
-        // If it's a mouse event, we're done
         return;
     }
-    
+#endif
+
     Log(LOG_D, @"Touch down");
-    
+
     // Notify of user interaction and start expiration timer
     [self startInteractionTimer];
-    
+
 #if !TARGET_OS_TV
-    if (@available(iOS 13.4, *)) {
-        for (UITouch* touch in touches) {
-            if (touch.type == UITouchTypePencil) {
-                if ([self sendStylusEvent:touch]) {
-                    return;
+    remaining = [self gpTouchesAfterStylus:remaining];
+#endif
+
+    // Review-4 A-M4: partition instead of aggregate — the OSC
+    // claims its fingers, the mouse handler gets only its own,
+    // so a mixed OSC+mouse gesture is counted by mouse fingers
+    // alone (no phantom right-click / scroll). We still inform
+    // the touch handler even if we're going to trigger the
+    // keyboard activation gesture, so it has a consistent view
+    // of touch events; the three-finger gesture likewise counts
+    // mouse fingers only.
+    [onScreenControls handleTouchDownEvent:remaining];
+    NSSet *mouseTouches = [self gpMouseTouches:remaining];
+    if (mouseTouches.count > 0) {
+        [touchHandler touchesBegan:mouseTouches withEvent:event];
+
+        // Pencil/indirect touches in allTouches are not mouse
+        // fingers for the three-finger gesture either.
+        NSMutableSet *allMouseTouches = [[self gpMouseTouches:[event allTouches]] mutableCopy];
+#if !TARGET_OS_TV
+        if (@available(iOS 13.4, *)) {
+            for (UITouch *touch in [allMouseTouches copy]) {
+                if (touch.type == UITouchTypePencil
+                    || touch.type == UITouchTypeIndirectPointer) {
+                    [allMouseTouches removeObject:touch];
                 }
             }
         }
-    }
 #endif
-    
-    if (![onScreenControls handleTouchDownEvent:touches]) {
-        // We still inform the touch handler even if we're going trigger the
-        // keyboard activation gesture. This is important to ensure the touch
-        // handler has a consistent view of touch events to correctly suppress
-        // activation of one or two finger gestures when a three finger gesture
-        // is triggered.
-        [touchHandler touchesBegan:touches withEvent:event];
-        
-        if ([[event allTouches] count] == 3) {
+        if (allMouseTouches.count == 3) {
             [self toggleKeyboard];
         }
     }
@@ -591,41 +706,44 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
 }
 
 - (void)touchesMoved:(NSSet *)touches withEvent:(UIEvent *)event {
+    NSSet *remaining = touches;
 #if !TARGET_OS_TV
+    remaining = [self gpTouchesAfterStylus:touches];
     if (@available(iOS 13.4, *)) {
-        for (UITouch* touch in touches) {
-            if (touch.type == UITouchTypePencil) {
-                if ([self sendStylusEvent:touch]) {
-                    return;
+        // Review-4 A-L5: indirect-pointer touches are partitioned
+        // out, not allowed to swallow the rest of the set.
+        NSMutableSet *direct = [remaining mutableCopy];
+        for (UITouch* touch in remaining) {
+            if (touch.type == UITouchTypeIndirectPointer) {
+                [direct removeObject:touch];
+                if (@available(iOS 14.0, *)) {
+                    if ([GCMouse current] != nil) {
+                        // We'll handle this with GCMouse.
+                        continue;
+                    }
                 }
+                // We must handle this event to properly support
+                // drags while the middle, X1, or X2 mouse buttons
+                // are held down. For some reason, left and right
+                // buttons don't require this, but we do it anyway
+                // for them too. Cursor movement without a button
+                // held down is handled in
+                // pointerInteraction:regionForRequest:defaultRegion.
+                [self updateCursorLocation:[touch locationInView:self] isMouse:YES];
             }
         }
-        
-        UITouch *touch = [touches anyObject];
-        if (touch.type == UITouchTypeIndirectPointer) {
-            if (@available(iOS 14.0, *)) {
-                if ([GCMouse current] != nil) {
-                    // We'll handle this with GCMouse. Do nothing here.
-                    return;
-                }
-            }
-            
-            // We must handle this event to properly support
-            // drags while the middle, X1, or X2 mouse buttons are
-            // held down. For some reason, left and right buttons
-            // don't require this, but we do it anyway for them too.
-            // Cursor movement without a button held down is handled
-            // in pointerInteraction:regionForRequest:defaultRegion.
-            [self updateCursorLocation:[touch locationInView:self] isMouse:YES];
-            return;
-        }
+        remaining = direct;
     }
 #endif
-    
+
     hasUserInteracted = YES;
-    
-    if (![onScreenControls handleTouchMovedEvent:touches]) {
-        [touchHandler touchesMoved:touches withEvent:event];
+
+    // Review-4 A-M4: OSC fingers and mouse fingers each get
+    // their own moved events (see touchesBegan:).
+    [onScreenControls handleTouchMovedEvent:remaining];
+    NSSet *mouseTouches = [self gpMouseTouches:remaining];
+    if (mouseTouches.count > 0) {
+        [touchHandler touchesMoved:mouseTouches withEvent:event];
     }
 }
 
@@ -667,64 +785,81 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
     }
 }
 
-- (void)touchesEnded:(NSSet *)touches withEvent:(UIEvent *)event {
-    if ([self handleMouseButtonEvent:BUTTON_ACTION_RELEASE
-                          forTouches:touches
-                           withEvent:event]) {
-        // If it's a mouse event, we're done
-        return;
-    }
-    
-    Log(LOG_D, @"Touch up");
-    
-    hasUserInteracted = YES;
-    
-#if !TARGET_OS_TV
-    if (@available(iOS 13.4, *)) {
-        for (UITouch* touch in touches) {
-            if (touch.type == UITouchTypePencil) {
-                if ([self sendStylusEvent:touch]) {
-                    return;
-                }
+// Review-4 A-M6: a cancelled press (system gesture, focus loss)
+// must release the key exactly like an ended one, or it sticks
+// down on the host.
+- (void)pressesCancelled:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
+    BOOL handled = NO;
+
+    if (@available(iOS 13.4, tvOS 13.4, *)) {
+        for (UIPress* press in presses) {
+            if ([KeyboardSupport sendKeyEventForPress:press down:NO]) {
+                handled = YES;
             }
         }
     }
+
+    if (!handled) {
+        [super pressesCancelled:presses withEvent:event];
+    }
+}
+
+- (void)touchesEnded:(NSSet *)touches withEvent:(UIEvent *)event {
+    Log(LOG_D, @"Touch up");
+
+    hasUserInteracted = YES;
+
+    // Review-4 A-L5: partition the set by kind instead of the old
+    // early returns — a pencil or indirect-pointer touch ending
+    // in the same set as OSC touches used to drop the OSC
+    // releases, leaving buttons stuck on the host.
+    NSSet *remaining = touches;
+#if !TARGET_OS_TV
+    NSMutableSet *indirect = [NSMutableSet set];
+    remaining = [self gpDirectTouches:touches indirect:indirect];
+    if (indirect.count > 0) {
+        [self handleMouseButtonEvent:BUTTON_ACTION_RELEASE
+                          forTouches:indirect
+                           withEvent:event];
+    }
+    remaining = [self gpTouchesAfterStylus:remaining];
 #endif
-    
+    if (remaining.count == 0) {
+        return;
+    }
+
     // Review-3 A11: forward the touches the OSC did not claim, even
     // when it claimed others in the same set — otherwise a mouse
     // touch ending alongside an OSC touch never reaches the mouse
     // handler and its drag timer / drag state sticks. OSC-only
     // endings forward nothing, so a still-held mouse touch is
-    // undisturbed. (Began/moved are not partitioned: the mouse
-    // handler counts [event allTouches], so a subset there would
-    // be misread as a two-finger gesture.)
-    // (No OSC on tvOS, and the OSC is forced Off in absolute-touch
-    // mode, whose handler needs the full set for its
-    // all-touches-ended check: every touch is the mouse handler's.)
-    NSSet* gpMouseTouches = (onScreenControls
-                             && ![touchHandler isKindOfClass:[AbsoluteTouchHandler class]])
-        ? [onScreenControls gpUnclaimedTouches:touches] : touches;
-    [onScreenControls handleTouchUpEvent:touches];
+    // undisturbed.
+    NSSet* gpMouseTouches = [self gpMouseTouches:remaining];
+    [onScreenControls handleTouchUpEvent:remaining];
     if (gpMouseTouches.count > 0) {
         [touchHandler touchesEnded:gpMouseTouches withEvent:event];
     }
 }
 
 - (void)touchesCancelled:(NSSet *)touches withEvent:(UIEvent *)event {
-    NSSet* gpMouseTouches = (onScreenControls
-                             && ![touchHandler isKindOfClass:[AbsoluteTouchHandler class]])
-        ? [onScreenControls gpUnclaimedTouches:touches] : touches;
-    [onScreenControls handleTouchCancelledEvent:touches];
+    NSSet *remaining = touches;
+#if !TARGET_OS_TV
+    NSMutableSet *indirect = [NSMutableSet set];
+    remaining = [self gpDirectTouches:touches indirect:indirect];
+    if (indirect.count > 0) {
+        [self handleMouseButtonEvent:BUTTON_ACTION_RELEASE
+                          forTouches:indirect
+                           withEvent:event];
+    }
+#endif
+    NSSet* gpMouseTouches = [self gpMouseTouches:remaining];
+    [onScreenControls handleTouchCancelledEvent:remaining];
     if (gpMouseTouches.count > 0) {
         [touchHandler touchesCancelled:gpMouseTouches withEvent:event];
     }
-    [self handleMouseButtonEvent:BUTTON_ACTION_RELEASE
-                      forTouches:touches
-                       withEvent:event];
 #if !TARGET_OS_TV
     if (@available(iOS 13.4, *)) {
-        for (UITouch* touch in touches) {
+        for (UITouch* touch in remaining) {
             if (touch.type == UITouchTypePencil) {
                 [self sendStylusEvent:touch];
             }
@@ -883,6 +1018,10 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
 }
 
 - (void)textFieldDidEndEditing:(UITextField *)textField {
+    // Review-4 A-L3: editing can end without toggleKeyboard /
+    // the toolbar Done path (focus loss, dismissal) — the flag
+    // must not stay set or the next keyboard open is swallowed.
+    isInputingText = false;
     for (NSNumber* keyCode in keysDown) {
         LiSendKeyboardEvent([keyCode shortValue], KEY_ACTION_UP, 0);
     }
@@ -891,7 +1030,13 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
 
 - (void)onKeyboardPressed:(UITextField *)textField {
     NSString* inputText = textField.text;
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
+    // Review-4 A-L4: serial queue + session generation (see the
+    // queue's comment at the top of the file).
+    NSUInteger gpGeneration = [StreamView gpCurrentKeyGeneration];
+    dispatch_async([StreamView gpKeyQueue], ^{
+        if (gpGeneration != [StreamView gpCurrentKeyGeneration]) {
+            return;
+        }
         // If the text became empty, we know the user pressed the backspace key.
         if ([inputText isEqual:@""]) {
             LiSendKeyboardEvent(0x08, KEY_ACTION_DOWN, 0);
@@ -917,7 +1062,10 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
             for (int i = 1; i < [inputText length]; i++) {
                 struct KeyEvent event = [KeyboardSupport translateKeyEvent:[inputText characterAtIndex:i] withModifierFlags:0];
                 assert(event.keycode != 0);
-                [self sendLowLevelEvent:event];
+                // Carry this block's generation: re-reading the
+                // current one inside sendLowLevelEvent: would let
+                // a retired session's keys into the new one.
+                [self sendLowLevelEvent:event generation:gpGeneration];
             }
         }
     });
@@ -937,10 +1085,9 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
 // password fields, which ignore text events. Longer text, or any
 // character with no key on a US layout, goes as one UTF-8 text
 // event: the same fallback onKeyboardPressed uses, instant and
-// exact for desktop apps. Sending happens inline in one block so
-// characters can never arrive out of order (sendLowLevelEvent
-// dispatches per key, which is fine for single presses but would
-// scramble a paste).
+// exact for desktop apps. Sending happens inline in one block on
+// the serial keystroke queue (Review-4 A-L4) so characters can
+// never arrive out of order or bleed into the next session.
 - (void)pasteText:(NSString *)text {
     if (text.length == 0) {
         return;
@@ -954,7 +1101,11 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
         NSUInteger gpCut = NSMaxRange(gpLastSeq) > 4096 ? gpLastSeq.location : 4096;
         normalized = [normalized substringToIndex:gpCut];
     }
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
+    NSUInteger gpGeneration = [StreamView gpCurrentKeyGeneration];
+    dispatch_async([StreamView gpKeyQueue], ^{
+        if (gpGeneration != [StreamView gpCurrentKeyGeneration]) {
+            return;
+        }
         BOOL sendAsKeys = normalized.length <= 64;
         if (sendAsKeys) {
             for (NSUInteger i = 0; i < normalized.length; i++) {
@@ -977,6 +1128,11 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
             return;
         }
         for (NSUInteger i = 0; i < normalized.length; i++) {
+            // Review-4 A-L4: stop mid-paste if the session this
+            // paste belonged to has been replaced.
+            if (gpGeneration != [StreamView gpCurrentKeyGeneration]) {
+                return;
+            }
             unichar c = [normalized characterAtIndex:i];
             struct KeyEvent event;
             if (c == '\n') {
@@ -1012,7 +1168,14 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
 }
 
 - (void)sendLowLevelEvent:(struct KeyEvent)event {
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
+    [self sendLowLevelEvent:event generation:[StreamView gpCurrentKeyGeneration]];
+}
+
+- (void)sendLowLevelEvent:(struct KeyEvent)event generation:(NSUInteger)gpGeneration {
+    dispatch_async([StreamView gpKeyQueue], ^{
+        if (gpGeneration != [StreamView gpCurrentKeyGeneration]) {
+            return;
+        }
         // When we want to send a modified key (like uppercase letters) we need to send the
         // modifier ("shift") seperately from the key itself.
         if (event.modifier != 0) {

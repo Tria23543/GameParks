@@ -53,6 +53,20 @@ final class GPPairingViewController: UIViewController {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
+    deinit {
+        // Review-4 B-L4: if the sheet leaves without
+        // cleanupAndDismiss (dismissed by a presenter, stack
+        // reset), hand the callback slots back under the same
+        // token check, or they keep pointing at this dead sheet.
+        pinTimeoutWorkItem?.cancel()
+        let session = GPSessionController.shared()
+        if session.pairingCallbackOwner === callbackToken {
+            session.onPairingPIN = savedOnPairingPIN
+            session.onPairingResult = savedOnPairingResult
+            session.pairingCallbackOwner = nil
+        }
+    }
+
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask { .portrait }
 
     override func viewDidLoad() {
@@ -137,8 +151,12 @@ final class GPPairingViewController: UIViewController {
     }
 
     @objc private func hostsChanged() {
+        // Review-4 B-L1: identity or a non-empty UUID match — an
+        // empty UUID must not match some other empty-UUID host.
         guard !finished,
-              let current = GPSessionController.shared().hosts.first(where: { $0.uuid == host.uuid }),
+              let current = GPSessionController.shared().hosts.first(where: {
+                  $0 === host || (!host.uuid.isEmpty && $0.uuid == host.uuid)
+              }),
               current.pairState == .paired else {
             return
         }
@@ -147,7 +165,8 @@ final class GPPairingViewController: UIViewController {
 
     @objc private func hostInfoError(_ note: Notification) {
         guard !finished,
-              let errorHost = note.object as? TemporaryHost, errorHost.uuid == host.uuid,
+              let errorHost = note.object as? TemporaryHost,
+              errorHost === host || (!host.uuid.isEmpty && errorHost.uuid == host.uuid),
               let message = note.userInfo?[GPHostInfoErrorMessageKey] as? String else {
             return
         }

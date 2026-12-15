@@ -487,6 +487,24 @@ final class GPConnectingViewController: GPBaseViewController {
             showFailure(message: "The stream couldn't be set up for \(app.name ?? "this game"). Try again, or restart Sunshine on the PC.")
             return
         }
+        // Review-4 B-L7 (partial): validate what the stream
+        // config needs before building it, with GameParks
+        // wording instead of the engine's downstream alert.
+        if host.pairState != .paired {
+            setStep(2, state: .failed)
+            showFailure(message: "This phone isn't paired with \(host.name ?? "your PC") yet. Pair with your PC first, then try again.")
+            return
+        }
+        if (host.activeAddress ?? "").isEmpty {
+            setStep(2, state: .failed)
+            showFailure(message: "GameParks doesn't have an address for \(host.name ?? "your PC") yet. Open the PC page and reconnect, then try again.")
+            return
+        }
+        if (app.id ?? "").isEmpty {
+            setStep(2, state: .failed)
+            showFailure(message: "\(app.name ?? "This game") has no launch ID from Sunshine, so it can't be started. Check it in Sunshine's app list on the PC.")
+            return
+        }
         app.host = host
         let session = GPSessionController.shared()
         guard let streamVC = session.streamViewController(for: app) else {

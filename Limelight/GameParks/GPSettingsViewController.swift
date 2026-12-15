@@ -27,7 +27,12 @@ enum GPSettingsStore {
     }
 
     static func codecPref(of settings: TemporarySettings) -> UInt32 {
-        return (settings.value(forKey: "preferredCodec") as? NSNumber)?.uint32Value ?? 0
+        // Review-4 B-L2: clamp an exotic stored value to Auto on
+        // read, like the other settings clamps — an unknown pref
+        // must not reach the stream config (no formats) or be
+        // preserved forever by saves.
+        let raw = (settings.value(forKey: "preferredCodec") as? NSNumber)?.uint32Value ?? 0
+        return raw <= 3 ? raw : 0
     }
 
     static func codecName(_ pref: UInt32) -> String {
@@ -294,7 +299,7 @@ final class GPSettingsViewController: GPBaseViewController {
         let optimizeRow = GPSwitchRow()
         optimizeRow.titleLabel.text = "Optimize game settings"
         optimizeRow.subtitle = "Host matches stream resolution"
-        optimizeRow.isOn = cur?.optimizeGames ?? false
+        optimizeRow.isOn = cur?.optimizeGames ?? true // v2.30: on by default (fresh-install seed)
         optimizeRow.onToggle = { isOn in GPSettingsStore.save(optimizeGames: isOn) }
         dynamicStack.addArrangedSubview(optimizeRow)
 

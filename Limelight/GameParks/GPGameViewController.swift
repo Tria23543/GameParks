@@ -34,6 +34,11 @@ final class GPGameViewController: GPBaseViewController {
     private var headerSubtitleLabel: UILabel?
     /// A-24: set once re-resolution has failed.
     private var appUnavailable = false
+    /// Review-4 B-M3: a quit-and-start is in flight — Play is
+    /// disabled and the completion may only act while this page
+    /// is still topmost.
+    private var quitInFlight = false
+    private weak var playButton: UIButton?
 
     init(host: TemporaryHost, app: TemporaryApp) {
         self.host = host
@@ -238,6 +243,9 @@ final class GPGameViewController: GPBaseViewController {
         } else {
             let running = session.runningApp(for: host)
             let playButton = gpPrimaryButton(isThisApp(running) ? "Resume on \(host.name ?? "your PC")" : "Play on \(host.name ?? "your PC")")
+            playButton.isEnabled = !quitInFlight // Review-4 B-M3
+            playButton.alpha = quitInFlight ? 0.5 : 1.0
+            self.playButton = playButton
             playButton.addTarget(self, action: #selector(playTapped(_:)), for: .touchUpInside)
             dynamicStack.addArrangedSubview(playButton)
             if let running = running, !isThisApp(running) {
@@ -319,6 +327,7 @@ final class GPGameViewController: GPBaseViewController {
     // MARK: - Actions
 
     @objc private func playTapped(_ sender: UIButton) {
+        guard !quitInFlight else { return } // Review-4 B-M3
         let session = GPSessionController.shared()
         guard let running = session.runningApp(for: host) else {
             pushConnecting(app: app)
@@ -336,11 +345,25 @@ final class GPGameViewController: GPBaseViewController {
             self?.pushConnecting(app: running)
         })
         sheet.addAction(UIAlertAction(title: "Quit and start \(app.name ?? "this game")", style: .destructive) { [weak self] _ in
-            guard let self = self else { return }
-            GPSessionController.shared().quitApp(running, on: self.host) { success in
+            guard let self = self, !self.quitInFlight else { return }
+            // Review-4 B-M3: one quit at a time, Play disabled
+            // while it runs, and the completion acts only if
+            // this page is still topmost (the user may have
+            // navigated away during the quit).
+            self.quitInFlight = true
+            self.playButton?.isEnabled = false
+            self.playButton?.alpha = 0.5
+            GPSessionController.shared().quitApp(running, on: self.host) { [weak self] success in
+                guard let self = self else { return }
+                self.quitInFlight = false
+                guard self.navigationController?.topViewController === self else {
+                    self.requestContentRebuild()
+                    return
+                }
                 if success {
                     self.pushConnecting(app: self.app)
                 } else {
+                    self.requestContentRebuild()
                     self.presentAlert(title: "Quitting failed",
                                       message: "Failed to quit the running game. If it was started by another device, you'll need to quit it from that device.")
                 }

@@ -19,6 +19,12 @@ static const int REFERENCE_HEIGHT = 720;
     BOOL isDragging;
     NSTimer* dragTimer;
     NSUInteger peakTouchCount;
+    // Review-4 A-M4: the mouse touches currently down, tracked
+    // here because StreamView now forwards only the mouse
+    // subset — [event allTouches] also counts OSC fingers, which
+    // turned a mixed OSC+mouse tap into a right-click and a
+    // mouse drag into a two-finger scroll.
+    NSMutableSet* _gpActiveMouseTouches;
     
 #if TARGET_OS_TV
     UIGestureRecognizer* remotePressRecognizer;
@@ -61,9 +67,13 @@ static const int REFERENCE_HEIGHT = 720;
 
 - (void)touchesBegan:(NSSet *)touches withEvent:(UIEvent *)event {
     touchMoved = false;
-    peakTouchCount = [[event allTouches] count];
-    if ([[event allTouches] count] == 1) {
-        UITouch *touch = [[event allTouches] anyObject];
+    if (_gpActiveMouseTouches == nil) {
+        _gpActiveMouseTouches = [NSMutableSet set];
+    }
+    [_gpActiveMouseTouches unionSet:touches];
+    peakTouchCount = [_gpActiveMouseTouches count];
+    if ([_gpActiveMouseTouches count] == 1) {
+        UITouch *touch = [_gpActiveMouseTouches anyObject];
         originalLocation = touchLocation = [touch locationInView:view];
         if (!isDragging) {
             dragTimer = [NSTimer scheduledTimerWithTimeInterval:0.650
@@ -73,17 +83,21 @@ static const int REFERENCE_HEIGHT = 720;
                                                     repeats:NO];
         }
     }
-    else if ([[event allTouches] count] == 2) {
-        CGPoint firstLocation = [[[[event allTouches] allObjects] objectAtIndex:0] locationInView:view];
-        CGPoint secondLocation = [[[[event allTouches] allObjects] objectAtIndex:1] locationInView:view];
-        
+    else if ([_gpActiveMouseTouches count] == 2) {
+        CGPoint firstLocation = [[[_gpActiveMouseTouches allObjects] objectAtIndex:0] locationInView:view];
+        CGPoint secondLocation = [[[_gpActiveMouseTouches allObjects] objectAtIndex:1] locationInView:view];
+
         originalLocation = touchLocation = CGPointMake((firstLocation.x + secondLocation.x) / 2, (firstLocation.y + secondLocation.y) / 2);
     }
 }
 
 - (void)touchesMoved:(NSSet *)touches withEvent:(UIEvent *)event {
-    if ([[event allTouches] count] == 1) {
-        UITouch *touch = [[event allTouches] anyObject];
+    // Review-4 A-M4: mouse touches only (see the ivar comment);
+    // fall back to the forwarded set if no began was seen.
+    NSSet *mouseTouches = [_gpActiveMouseTouches count] > 0
+        ? _gpActiveMouseTouches : touches;
+    if ([mouseTouches count] == 1) {
+        UITouch *touch = [mouseTouches anyObject];
         CGPoint currentLocation = [touch locationInView:view];
         
         if (touchLocation.x != currentLocation.x ||
@@ -103,9 +117,9 @@ static const int REFERENCE_HEIGHT = 720;
                 }
             }
         }
-    } else if ([[event allTouches] count] == 2) {
-        CGPoint firstLocation = [[[[event allTouches] allObjects] objectAtIndex:0] locationInView:view];
-        CGPoint secondLocation = [[[[event allTouches] allObjects] objectAtIndex:1] locationInView:view];
+    } else if ([mouseTouches count] == 2) {
+        CGPoint firstLocation = [[[mouseTouches allObjects] objectAtIndex:0] locationInView:view];
+        CGPoint secondLocation = [[[mouseTouches allObjects] objectAtIndex:1] locationInView:view];
         
         CGPoint avgLocation = CGPointMake((firstLocation.x + secondLocation.x) / 2, (firstLocation.y + secondLocation.y) / 2);
         if (touchLocation.y != avgLocation.y) {
@@ -156,19 +170,21 @@ static const int REFERENCE_HEIGHT = 720;
         }
     }
     
-    // We we're moving from 2+ touches to 1. Synchronize the current position
-    // of the active finger so we don't jump unexpectedly on the next touchesMoved
-    // callback when finger 1 switches on us.
-    if ([[event allTouches] count] - [touches count] == 1) {
-        NSMutableSet *activeSet = [[NSMutableSet alloc] initWithCapacity:[[event allTouches] count]];
-        [activeSet unionSet:[event allTouches]];
-        [activeSet minusSet:touches];
+    // We're moving from 2+ mouse touches to 1. Synchronize the
+    // current position of the active finger so we don't jump
+    // unexpectedly on the next touchesMoved callback when
+    // finger 1 switches on us. (Review-4 A-M4: mouse touches
+    // only — an OSC finger still down is not the survivor.)
+    NSMutableSet *activeSet = [NSMutableSet setWithSet:_gpActiveMouseTouches ?: @[]];
+    [activeSet minusSet:touches];
+    if ([activeSet count] == 1) {
         touchLocation = [[activeSet anyObject] locationInView:view];
-        
+
         // Mark this touch as moved so we don't send a left mouse click if the user
         // right clicks without moving their other finger.
         touchMoved = true;
     }
+    [_gpActiveMouseTouches minusSet:touches];
 }
 
 - (void)touchesCancelled:(NSSet *)touches withEvent:(UIEvent *)event {
@@ -179,6 +195,7 @@ static const int REFERENCE_HEIGHT = 720;
         LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_LEFT);
     }
     peakTouchCount = 0;
+    [_gpActiveMouseTouches minusSet:touches];
 }
 
 #if TARGET_OS_TV

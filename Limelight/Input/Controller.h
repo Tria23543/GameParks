@@ -48,6 +48,9 @@ typedef struct {
 @property (nonatomic)                   float lastBatteryLevel;
 
 @property (nonatomic)                   BOOL reportedArrival;
-@property (nonatomic)                   Controller* _Nullable mergedWithController;
+// Review-4 A-M3: weak — the owners are ControllerSupport's
+// _controllers dictionary and its _oscController; a strong merge
+// both ways was a retain cycle leaking both controllers.
+@property (nonatomic, weak)             Controller* _Nullable mergedWithController;
 
 @end
