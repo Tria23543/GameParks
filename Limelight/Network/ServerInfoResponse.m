@@ -508,18 +508,22 @@ static NSMutableArray<NSString*> *GPPrunedLocalCandidates(
         host.serverCodecModeSupport = (int)codecMode;
     }
 
-    // v2.60 group C: Apollo extensions. Only a response
-    // carrying the tags updates them — an unauthenticated
-    // HTTP answer (no Permission tag) must not clear what
-    // paired HTTPS reported, and stock Sunshine simply
+    // v2.60 group C: Apollo extensions. Only a paired-
+    // HTTPS response carrying the tags updates them — an
+    // unauthenticated HTTP answer must neither clear what
+    // paired HTTPS reported nor plant its own permission
+    // bitmask / command list (the indices would later run
+    // against the real host), and stock Sunshine simply
     // never sets them.
-    NSNumber *apolloPermission = [self gpApolloPermission];
-    if (apolloPermission != nil) {
-        host.gpApolloPermission = apolloPermission;
-    }
-    NSArray<NSString*> *serverCommands = [self gpServerCommands];
-    if (serverCommands != nil) {
-        host.gpServerCommands = serverCommands;
+    if (self.gpFromHttps) {
+        NSNumber *apolloPermission = [self gpApolloPermission];
+        if (apolloPermission != nil) {
+            host.gpApolloPermission = apolloPermission;
+        }
+        NSArray<NSString*> *serverCommands = [self gpServerCommands];
+        if (serverCommands != nil) {
+            host.gpServerCommands = serverCommands;
+        }
     }
 
     // This populate may have repopulated a field that was

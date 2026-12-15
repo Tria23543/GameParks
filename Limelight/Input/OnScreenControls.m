@@ -2205,8 +2205,13 @@ static float L3_Y;
         NSDictionary* persisted = [self gpPersistedOffsetsForBucket:bucket];
         for (NSString* group in persisted) {
             id pair = persisted[group];
+            // Element types too: the drag/save paths send
+            // floatValue to both entries, and the store is
+            // user defaults, not a trusted source.
             if ([pair isKindOfClass:[NSArray class]]
-                && [pair count] == 2) {
+                && [pair count] == 2
+                && [pair[0] isKindOfClass:[NSNumber class]]
+                && [pair[1] isKindOfClass:[NSNumber class]]) {
                 working[group] = [pair mutableCopy];
             }
         }

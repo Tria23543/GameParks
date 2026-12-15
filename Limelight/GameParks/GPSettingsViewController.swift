@@ -427,16 +427,23 @@ enum GPHostProfiles {
 
     /// Apply a bundle to the globals, clamped to the same
     /// ranges the Settings controls offer. Returns false
-    /// only when the settings record itself is missing
-    /// (the device preferences are still applied).
+    /// only when the settings record itself is missing —
+    /// then nothing is applied, device preferences
+    /// included, so the globals still wholly belong to
+    /// the previously active profile and the next switch
+    /// can retry without cross-contaminating either.
     @discardableResult
     private static func applyBundle(_ bundle: [String: Double]) -> Bool {
         func intField(_ name: String, _ fallback: Int,
                       _ range: ClosedRange<Int>) -> Int {
             guard let value = bundle[name], value.isFinite
             else { return fallback }
-            return min(max(Int(value.rounded()), range.lowerBound),
-                       range.upperBound)
+            // Clamp as Double first: Int(1e30) traps, and
+            // the store is user defaults, not trusted.
+            let clamped = min(max(value.rounded(),
+                                  Double(range.lowerBound)),
+                              Double(range.upperBound))
+            return Int(clamped)
         }
         let saved = GPSettingsStore.save(
             width: intField("width", 1920, 320...7680),
@@ -445,6 +452,7 @@ enum GPHostProfiles {
             bitrateKbps: intField("bitrateKbps", 20000, 1000...200000),
             optimizeGames: (bundle["optimize"] ?? 1) != 0,
             absoluteTouchMode: (bundle["touchAbsolute"] ?? 0) != 0)
+        guard saved else { return false }
         GPSettingsStore.controllerLayout =
             intField("layout", GPSettingsStore.controllerLayout, 0...1)
         if let opacity = bundle["opacity"], opacity.isFinite {
@@ -453,7 +461,7 @@ enum GPHostProfiles {
         if let size = bundle["size"], size.isFinite {
             GPSettingsStore.controllerSizePercent = size
         }
-        return saved
+        return true
     }
 
     /// The explicit-switch hook (Home/Settings host
@@ -463,6 +471,12 @@ enum GPHostProfiles {
     /// that host's settings and are snapshotted to it
     /// before the new host's bundle is applied or seeded.
     static func switchTo(host: TemporaryHost, previous: TemporaryHost?) {
+        // No settings record (the A-18 state): the globals
+        // cannot be read or written, so snapshotting or
+        // seeding now would overwrite a real bundle with
+        // shipped defaults. Leave profiles untouched; the
+        // next explicit switch retries.
+        guard GPSettingsStore.current() != nil else { return }
         let newKey = gpHostProfileKey(host)
         var all = store()
         let active = activeProfileKey
@@ -673,7 +687,7 @@ final class GPSettingsViewController: GPBaseViewController {
         let level = GPSettingsStore.current()?.onscreenControls?.intValue ?? 3
         editor.initialLevel = level == 2 ? 2 : 3
         editor.modalPresentationStyle = .fullScreen
-        present(editor, animated: true)
+        gpPresentOnce(editor)
     }
 
     override func rebuildContent() {

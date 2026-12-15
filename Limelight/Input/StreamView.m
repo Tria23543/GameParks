@@ -25,6 +25,7 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
 - (void)sendLowLevelEvent:(struct KeyEvent)event;
 - (void)gpDispatchToolbarMomentary:(short)keyCode;
 - (void)gpDispatchToolbarMomentary:(short)keyCode cancelPaste:(BOOL)cancelPaste;
+- (void)gpDispatchToolbarMomentary:(short)keyCode modifier:(char)modifier cancelPaste:(BOOL)cancelPaste;
 - (void)gpDispatchTypedText:(NSString *)inputText;
 - (void)gpDispatchTypedText:(NSString *)inputText cancelPaste:(BOOL)cancelPaste;
 - (void)sendLowLevelEvent:(struct KeyEvent)event
@@ -573,7 +574,9 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
                         cancelPaste:NO];
         } else if ([type isEqualToString:@"toolbar"]) {
             [self gpDispatchToolbarMomentary:
-                [item[@"keycode"] shortValue] cancelPaste:NO];
+                [item[@"keycode"] shortValue]
+                modifier:(char)[item[@"modifier"] intValue]
+                cancelPaste:NO];
         } else if ([type isEqualToString:@"paste"]) {
             [self pasteText:item[@"text"]];
         } else if ([type isEqualToString:@"typed"]) {
@@ -860,7 +863,7 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
     NSUserDefaults *gpLayoutDefaults = [NSUserDefaults standardUserDefaults];
     NSNumber *gpPerGameLayout =
         [gpLayoutDefaults objectForKey:@"GPActiveStreamLayout"];
-    NSInteger gpLayout = gpPerGameLayout != nil
+    NSInteger gpLayout = [gpPerGameLayout isKindOfClass:[NSNumber class]]
         ? gpPerGameLayout.integerValue
         : [gpLayoutDefaults integerForKey:@"GPControllerLayout"];
     [onScreenControls setControllerLayout:MIN(MAX(gpLayout, 0), 1)];
@@ -2009,6 +2012,18 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
 }
 - (void)gpDispatchToolbarMomentary:(short)keyCode
                        cancelPaste:(BOOL)cancelPaste {
+    [self gpDispatchToolbarMomentary:keyCode modifier:0
+                         cancelPaste:cancelPaste];
+}
+// v2.60: modifier-carrying variant for the PC keyboard's
+// pre-establishment chords — the queued momentary must
+// replay WITH its modifier mask, or Ctrl+C queued before
+// connection lands as a plain C (the latched modifier's
+// gate record is released on the key's lift, before
+// establishment ever replays it).
+- (void)gpDispatchToolbarMomentary:(short)keyCode
+                          modifier:(char)modifier
+                       cancelPaste:(BOOL)cancelPaste {
     [self gpCheckModalPresentation]; // Review-31: modal lag
     if (![GPInputGate gpIsOwner:_gpControllerSupport]
         || _gpInputSuspendedApplied) {
@@ -2021,7 +2036,8 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
     }
     if (![GPInputGate gpIsEstablished]) {
         [self gpQueuePendingMomentary:
-            @{@"type": @"toolbar", @"keycode": @(keyCode)}];
+            @{@"type": @"toolbar", @"keycode": @(keyCode),
+              @"modifier": @((int)modifier)}];
         return;
     }
     NSUInteger gpGeneration = [StreamView gpCurrentKeyGeneration];
@@ -2037,13 +2053,13 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
             || ![GPInputGate gpIsEstablished]) {
             return; // queued before a panel: never lands after
         }
-        if (![GPInputGate gpKey:keyCode down:YES modifier:0
+        if (![GPInputGate gpKey:keyCode down:YES modifier:modifier
             nonNormalized:NO source:source
             onlyIfGeneration:gpGateGeneration]) {
             return;
         }
         usleep(50 * 1000);
-        [GPInputGate gpKey:keyCode down:NO modifier:0
+        [GPInputGate gpKey:keyCode down:NO modifier:modifier
             nonNormalized:NO source:source];
     });
 }
@@ -2351,7 +2367,7 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
             [self gpPcSendKey:vk down:YES modifier:0];
             [self gpPcSendKey:vk down:NO modifier:0];
         } else {
-            [self gpDispatchToolbarMomentary:(short)vk];
+            [self gpDispatchToolbarMomentary:(short)(0x8000 | vk)];
         }
         [self gpPcRefreshKeyVisuals];
         return;
@@ -2385,11 +2401,14 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
         _gpPcKeyDownMask[@(vk)] = @(mask);
         [self gpPcSendKey:vk down:YES modifier:mask];
     } else {
-        // Pre-establishment tap: queue the momentary pair
-        // like a toolbar tap instead of losing it (a held
-        // key still records through the gate if latched
-        // modifiers are involved — those already sent).
-        _gpPcKeyDownMask[@(vk)] = @(-1);
+        // Pre-establishment tap: on lift, queue the
+        // momentary pair like a toolbar tap instead of
+        // losing it. The 0x100 bit marks "not yet sent"
+        // and the low byte keeps the chord mask, so the
+        // queued pair replays with its modifiers even
+        // though the latched modifiers' gate records are
+        // released on lift, before establishment.
+        _gpPcKeyDownMask[@(vk)] = @(0x100 | (unsigned char)mask);
     }
     [self gpPcRefreshKeyVisuals];
 }
@@ -2405,6 +2424,13 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
         return; // Caps acted on touch-down
     }
     if (mod != 0) {
+        // A lift whose press never registered (refused
+        // down, keyboard reset under a held finger) must
+        // not latch a modifier that was never sent down.
+        if (![_gpPcHeldMods containsObject:vkNum]
+            && _gpPcModTapAction[vkNum] == nil) {
+            return;
+        }
         [_gpPcHeldMods removeObject:vkNum];
         NSString* action = _gpPcModTapAction[vkNum];
         [_gpPcModTapAction removeObjectForKey:vkNum];
@@ -2433,15 +2459,13 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
     if (downMask == nil) {
         return; // down was refused (modal/owner); nothing held
     }
-    if ([downMask intValue] < 0) {
-        if ([GPInputGate gpIsEstablished]) {
-            // Established mid-hold: send the pair now.
-            char mask = [self gpPcModifierMask] | extBit;
-            [self gpPcSendKey:vk down:YES modifier:mask];
-            [self gpPcSendKey:vk down:NO modifier:mask];
-        } else {
-            [self gpDispatchToolbarMomentary:(short)vk];
-        }
+    if ([downMask intValue] & 0x100) {
+        // Pressed before establishment: dispatch the
+        // momentary pair with the chord mask captured at
+        // press time (queues if still unestablished).
+        [self gpDispatchToolbarMomentary:(short)(0x8000 | vk)
+                                modifier:(char)([downMask intValue] & 0xFF)
+                             cancelPaste:NO];
     } else {
         [self gpPcSendKey:vk down:NO modifier:(char)[downMask intValue]];
     }
@@ -2456,9 +2480,22 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
     if (mode == 1) {
         keyInputField.inputView = [self gpPcKeyboardView];
     } else {
-        // No invisible latched modifiers in phone mode.
+        // No invisible held/latched keys in phone mode:
+        // release everything the PC keyboard sent down
+        // (a finger can hold a key while another taps
+        // this toggle), then reset the latch state.
+        for (NSNumber* vkNum in [_gpPcKeyDownMask copy]) {
+            int downMask = [_gpPcKeyDownMask[vkNum] intValue];
+            if (!(downMask & 0x100)) {
+                [self gpPcSendKey:[vkNum intValue] down:NO
+                         modifier:(char)downMask];
+            }
+        }
         [self gpPcReleaseLatchedMods];
         for (NSNumber* vkNum in [_gpPcLockedMods copy]) {
+            [self gpPcSendKey:[vkNum intValue] down:NO modifier:0];
+        }
+        for (NSNumber* vkNum in [_gpPcHeldMods copy]) {
             [self gpPcSendKey:[vkNum intValue] down:NO modifier:0];
         }
         [self gpPcKeyboardResetState];

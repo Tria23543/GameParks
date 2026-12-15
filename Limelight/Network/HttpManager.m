@@ -516,6 +516,12 @@ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
     [urlSession invalidateAndCancel];
 
     if (!respError && request.response) {
+        // v2.60 group C: Apollo fields are trusted only
+        // from cert-pinned HTTPS (see ServerInfoResponse).
+        if ([request.response isKindOfClass:[ServerInfoResponse class]]) {
+            ((ServerInfoResponse*)request.response).gpFromHttps =
+                [request.request.URL.scheme isEqualToString:@"https"];
+        }
         [request.response populateWithData:requestResp];
 
         // GP v2.5 (A-02): AppAssetResponse's body is binary, so its

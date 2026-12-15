@@ -39,6 +39,13 @@
 // A UUID-less known host is proved by any identified
 // response (populateHost: then assigns the UUID).
 - (BOOL) gpIsForHostUUID:(nullable NSString*)hostUUID;
+// v2.60 group C: set by HttpManager when this response
+// arrived over (cert-pinned) HTTPS. The Apollo fields
+// below are only populated onto a host from such a
+// response — an unauthenticated HTTP answer must not
+// plant a permission bitmask or a server-command list
+// whose indices later run against the real host.
+@property (nonatomic) BOOL gpFromHttps;
 // v2.60 group C: Apollo Permission bitmask, or nil when
 // the tag is absent/junk (stock Sunshine sends none).
 - (nullable NSNumber*) gpApolloPermission;

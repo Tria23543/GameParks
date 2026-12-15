@@ -827,7 +827,12 @@ final class GPConnectingViewController: GPBaseViewController {
         GPStats.shared.beginPendingSession(appKey: GPCatalog.appKey(host: host, app: app),
                                     appName: app.gpDisplayName(),
                                     hostName: host.gpDisplayName(),
-                                    bitrateKbps: settings?.bitrate?.intValue ?? 20000)
+                                    // v2.60 group C: the bitrate this
+                                    // game actually streams at, so
+                                    // the data estimate follows a
+                                    // per-game override.
+                                    bitrateKbps: GPPerGameSettings.override(host: host, app: app)?.bitrateKbps
+                                        ?? settings?.bitrate?.intValue ?? 20000)
         GPSessionController.shared().noteStreamStarted()
     }
 

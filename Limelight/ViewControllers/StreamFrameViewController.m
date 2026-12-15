@@ -1252,7 +1252,11 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
         return;
     }
     if (_scrollView != nil) {
-        _scrollView.zoomScale = 1.0; // editor coords are screen coords
+        // Editor coords are screen coords: unzoom AND
+        // unpan, or a panned absolute-mode view offsets
+        // every drag from the artwork under the finger.
+        _scrollView.zoomScale = 1.0;
+        _scrollView.contentOffset = CGPointZero;
     }
     [self.view endEditing:YES]; // keyboard must not cover the editor
     GPPositionEditorViewController *editor =
@@ -1262,7 +1266,7 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
     // actually using (per-game override when present).
     NSNumber *perGameLayout = [[NSUserDefaults standardUserDefaults]
         objectForKey:@"GPActiveStreamLayout"];
-    NSInteger layout = perGameLayout != nil
+    NSInteger layout = [perGameLayout isKindOfClass:[NSNumber class]]
         ? perGameLayout.integerValue
         : [[NSUserDefaults standardUserDefaults]
             integerForKey:@"GPControllerLayout"];
@@ -1324,7 +1328,7 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
         } else {
             NSNumber *perGameLayout = [[NSUserDefaults standardUserDefaults]
                 objectForKey:@"GPActiveStreamLayout"];
-            NSInteger stored = perGameLayout != nil
+            NSInteger stored = [perGameLayout isKindOfClass:[NSNumber class]]
                 ? perGameLayout.integerValue
                 : [[NSUserDefaults standardUserDefaults]
                     integerForKey:@"GPControllerLayout"];
