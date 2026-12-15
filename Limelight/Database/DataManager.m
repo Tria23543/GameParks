@@ -382,7 +382,7 @@
     // which duplicate's cert/address/settings won.
     return [fetchedRecords sortedArrayUsingComparator:
         ^NSComparisonResult(NSManagedObject *a, NSManagedObject *b) {
-            return [[[a objectID] URIRepresentation] absoluteString]
+            return [[[[a objectID] URIRepresentation] absoluteString]
                 compare:[[[b objectID] URIRepresentation] absoluteString]];
         }];
 }
