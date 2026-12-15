@@ -490,7 +490,8 @@ final class GPConnectingViewController: GPBaseViewController {
         // Review-4 B-L7 (partial): validate what the stream
         // config needs before building it, with GameParks
         // wording instead of the engine's downstream alert.
-        if host.pairState != .paired {
+        // Review-13 B-M1: paired without a pinned cert must re-pair.
+        if host.pairState != .paired || (host.serverCert?.isEmpty ?? true) {
             setStep(2, state: .failed)
             showFailure(message: "This phone isn't paired with \(host.name ?? "your PC") yet. Pair with your PC first, then try again.")
             return
@@ -533,6 +534,17 @@ final class GPConnectingViewController: GPBaseViewController {
     private func launch(streamVC: UIViewController) {
         // Review-12 B-M2: never push a second stream screen.
         guard !launched else { return }
+        // Review-13 B-L4: push FIRST, side effects after. The
+        // stats session and noteStreamStarted (discovery stop,
+        // stream-active latch) used to run before gpPushOnce —
+        // when the push was refused (transition running, not
+        // topmost) a phantom session ran and discovery stayed
+        // stopped with no stream on screen.
+        guard gpPushOnce(streamVC) else {
+            setStep(2, state: .failed)
+            showFailure(message: "The stream couldn't be started just now. Try again.")
+            return
+        }
         launched = true
         let settings = DataManager().getSettings()
         // A-43: the stats session starts at the last responsible
@@ -542,7 +554,6 @@ final class GPConnectingViewController: GPBaseViewController {
                                     appName: app.name ?? "Game",
                                     bitrateKbps: settings?.bitrate?.intValue ?? 20000)
         GPSessionController.shared().noteStreamStarted()
-        gpPushOnce(streamVC) // Review-12 B-M2
     }
 
     private func refreshHost() {

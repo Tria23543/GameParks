@@ -69,16 +69,24 @@
             // Review-7: an empty <appversion/> element parses as
             // @"" (not nil) and substringToIndex:1 below raised.
             if (appversion.length == 0) {
-                [_callback pairFailed:@"Missing XML element"];
+                [_callback pairFailed:@"Your PC sent an unexpected reply. Make sure Sunshine is running and up to date on the PC, then try pairing again."];
                 return;
             }            
             // Review-12 B-L8: parse the whole major number —
             // substringToIndex:1 read version "10.x" as 1 and
             // picked the wrong hash for pairing.
+            // Review-13 B-L14: major must be digits then '.'
+            // or end, in range — "7junk" parsed as 7 and a
+            // huge value truncated in the (int) cast.
             NSScanner *versionScanner = [NSScanner scannerWithString:appversion];
             NSInteger majorVersion = 0;
-            if (![versionScanner scanInteger:&majorVersion] || majorVersion < 0) {
-                [_callback pairFailed:@"Missing XML element"];
+            BOOL versionOk = [versionScanner scanInteger:&majorVersion]
+                && majorVersion >= 0 && majorVersion <= 999
+                && ([versionScanner isAtEnd]
+                    || [[appversion substringFromIndex:[versionScanner scanLocation]]
+                        hasPrefix:@"."]);
+            if (!versionOk) {
+                [_callback pairFailed:@"Your PC sent an unexpected reply. Make sure Sunshine is running and up to date on the PC, then try pairing again."];
                 return;
             }
             [self initiatePairWithPin:PIN forServerMajorVersion:(int)majorVersion withState:[serverInfoResp getStringTag:@"state"]];
@@ -158,10 +166,10 @@
     if (![self verifyResponseStatus:pairResp]) {
         // GFE does not allow pairing while a server is busy, but Sunshine does. We give it a try and display the busy error if it fails.
         if ([state hasSuffix:@"_SERVER_BUSY"]) {
-            [self finishPairing:bgId forResponse:pairResp withFallbackError:@"You cannot pair while a previous session is still running on the host PC. Quit any running games or reboot the host PC, then try pairing again."];
+            [self finishPairing:bgId forResponse:pairResp withFallbackError:@"A game or stream is still running on your PC. Quit it (or restart the PC), then try pairing again."];
         }
         else {
-            [self finishPairing:bgId forResponse:pairResp withFallbackError:@"Pairing was declined by the target."];
+            [self finishPairing:bgId forResponse:pairResp withFallbackError:@"Pairing was declined on the PC. Tap Pair and enter the new PIN in Sunshine."];
         }
         return;
     }
@@ -181,7 +189,7 @@
     if (derCertBytes.length == 0
         || [CryptoManager getSignatureFromCert:[Utils hexToBytes:plainCert]] == nil
         || [CryptoManager getSignatureFromCert:_clientCert] == nil) {
-        [self finishPairing:bgId forResponse:pairResp withFallbackError:@"Server certificate invalid"];
+        [self finishPairing:bgId forResponse:pairResp withFallbackError:@"The PC's certificate couldn't be verified. If you reinstalled Sunshine, remove this PC in GameParks and pair again."];
         return;
     }
     [_httpManager setServerCert:derCertBytes];
@@ -213,7 +221,7 @@
         return;
     }
     if (![self verifyResponseStatus:challengeResp]) {
-        [self finishPairing:bgId forResponse:challengeResp withFallbackError:@"Pairing stage #2 failed"];
+        [self finishPairing:bgId forResponse:challengeResp withFallbackError:@"Pairing didn't finish — the PC stopped answering. Check Sunshine is running, then try again."];
         return;
     }
     
@@ -222,7 +230,7 @@
     // Review-7: a short/malformed challenge response must fail
     // the stage, not raise in subdataWithRange: below.
     if (decServerChallengeResp.length < (NSUInteger)(hashLength + 16)) {
-        [self finishPairing:bgId forResponse:challengeResp withFallbackError:@"Pairing stage #2 failed"];
+        [self finishPairing:bgId forResponse:challengeResp withFallbackError:@"Pairing didn't finish — the PC stopped answering. Check Sunshine is running, then try again."];
         return;
     }
 
@@ -255,7 +263,7 @@
         return;
     }
     if (![self verifyResponseStatus:secretResp]) {
-        [self finishPairing:bgId forResponse:secretResp withFallbackError:@"Pairing stage #3 failed"];
+        [self finishPairing:bgId forResponse:secretResp withFallbackError:@"Pairing didn't finish — the PC stopped answering. Check Sunshine is running, then try again."];
         return;
     }
     
@@ -263,14 +271,14 @@
     // Review-7: same guard as stage #2 — a short pairingsecret
     // must fail the stage, not raise in subdataWithRange:.
     if (serverSecretResp.length < 16) {
-        [self finishPairing:bgId forResponse:secretResp withFallbackError:@"Pairing stage #3 failed"];
+        [self finishPairing:bgId forResponse:secretResp withFallbackError:@"Pairing didn't finish — the PC stopped answering. Check Sunshine is running, then try again."];
         return;
     }
     NSData* serverSecret = [serverSecretResp subdataWithRange:NSMakeRange(0, 16)];
     NSData* serverSignature = [serverSecretResp subdataWithRange:NSMakeRange(16, serverSecretResp.length - 16)];
     
     if (![cryptoMan verifySignature:serverSecret withSignature:serverSignature andCert:[Utils hexToBytes:plainCert]]) {
-        [self finishPairing:bgId forResponse:secretResp withFallbackError:@"Server certificate invalid"];
+        [self finishPairing:bgId forResponse:secretResp withFallbackError:@"The PC's certificate couldn't be verified. If you reinstalled Sunshine, remove this PC in GameParks and pair again."];
         return;
     }
     
@@ -283,7 +291,7 @@
         serverChallengeRespHash = [cryptoMan SHA1HashData: serverChallengeRespHashInput];
     }
     if (![serverChallengeRespHash isEqual:serverResponse]) {
-        [self finishPairing:bgId forResponse:secretResp withFallbackError:@"Incorrect PIN"];
+        [self finishPairing:bgId forResponse:secretResp withFallbackError:@"The PIN entered on the PC didn't match. Tap Pair and enter the new PIN exactly as shown."];
         return;
     }
     
@@ -291,7 +299,7 @@
     // file; appendData:nil would raise.
     NSData* clientSignature = [cryptoMan signData:clientSecret withKey:[CryptoManager readKeyFromFile]];
     if (clientSignature == nil) {
-        [self finishPairing:bgId forResponse:secretResp withFallbackError:@"Pairing stage #4 failed"];
+        [self finishPairing:bgId forResponse:secretResp withFallbackError:@"Pairing didn't finish — the PC stopped answering. Check Sunshine is running, then try again."];
         return;
     }
     NSData* clientPairingSecret = [self concatData:clientSecret with:clientSignature];
@@ -305,7 +313,7 @@
         return;
     }
     if (![self verifyResponseStatus:clientSecretResp]) {
-        [self finishPairing:bgId forResponse:clientSecretResp withFallbackError:@"Pairing stage #4 failed"];
+        [self finishPairing:bgId forResponse:clientSecretResp withFallbackError:@"Pairing didn't finish — the PC stopped answering. Check Sunshine is running, then try again."];
         return;
     }
     
@@ -319,7 +327,7 @@
         return;
     }
     if (![self verifyResponseStatus:clientPairChallengeResp]) {
-        [self finishPairing:bgId forResponse:clientPairChallengeResp withFallbackError:@"Pairing stage #5 failed"];
+        [self finishPairing:bgId forResponse:clientPairChallengeResp withFallbackError:@"Pairing didn't finish — the PC stopped answering. Check Sunshine is running, then try again."];
         return;
     }
     

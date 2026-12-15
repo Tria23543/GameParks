@@ -21,5 +21,11 @@ struct KeyEvent {
 + (struct KeyEvent) translateKeyEvent:(unichar) inputChar withModifierFlags:(UIKeyModifierFlags)modifierFlags;
 // Review-12 A-L3: replay physically-held keys after (re)connect.
 + (void) gpResendHeldKeys;
+// Review-13 A2: held-key ownership + release/clear. The set is
+// process-global; the newest stream claims it, and only the
+// owner's cleanup (or a keyboard disconnect) releases it.
++ (void) gpClaimHeldKeys:(id)owner;
++ (void) gpReleaseHeldKeys;
++ (void) gpReleaseHeldKeysIfOwnedBy:(id)owner;
 
 @end

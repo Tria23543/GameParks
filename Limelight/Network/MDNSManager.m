@@ -82,14 +82,21 @@ static NSString* NV_SERVICE_TYPE = @"_nvstream._tcp";
 }
 
 + (NSString*)sockAddrToString:(NSData*)addrData {
+    // Review-13 B-L14: never cast a short/unknown-family
+    // buffer to sockaddr_in6 and read past its end.
+    if (addrData.length < sizeof(struct sockaddr)) {
+        return nil;
+    }
     char addrStr[INET6_ADDRSTRLEN];
     struct sockaddr* addr = (struct sockaddr*)[addrData bytes];
-    if (addr->sa_family == AF_INET) {
+    if (addr->sa_family == AF_INET
+        && addrData.length >= sizeof(struct sockaddr_in)) {
         inet_ntop(addr->sa_family, &((struct sockaddr_in*)addr)->sin_addr, addrStr, sizeof(addrStr));
         unsigned short port = ntohs(((struct sockaddr_in*)addr)->sin_port);
         return [NSString stringWithFormat: @"%s:%u", addrStr, port];
     }
-    else {
+    else if (addr->sa_family == AF_INET6
+             && addrData.length >= sizeof(struct sockaddr_in6)) {
         struct sockaddr_in6* sin6 = (struct sockaddr_in6*)addr;
         inet_ntop(addr->sa_family, &sin6->sin6_addr, addrStr, sizeof(addrStr));
         unsigned short port = ntohs(((struct sockaddr_in6*)addr)->sin6_port);
@@ -101,6 +108,7 @@ static NSString* NV_SERVICE_TYPE = @"_nvstream._tcp";
             return [NSString stringWithFormat: @"[%s]:%u", addrStr, port];
         }
     }
+    return nil;
 }
 
 + (BOOL)isAddress:(uint8_t*)address inSubnet:(uint8_t*)subnet netmask:(int)bits {
@@ -114,6 +122,9 @@ static NSString* NV_SERVICE_TYPE = @"_nvstream._tcp";
 }
 
 + (BOOL)isLocalIpv6Address:(NSData*)addrData {
+    if (addrData.length < sizeof(struct sockaddr_in6)) {
+        return NO; // Review-13 B-L14
+    }
     struct sockaddr_in6* sin6 = (struct sockaddr_in6*)[addrData bytes];
     if (sin6->sin6_family != AF_INET6) {
         return NO;
@@ -153,11 +164,14 @@ static NSString* NV_SERVICE_TYPE = @"_nvstream._tcp";
 
 + (NSString*)getBestIpv6Address:(NSArray<NSData*>*)addresses {
     for (NSData* addrData in addresses) {
+        if (addrData.length < sizeof(struct sockaddr_in6)) {
+            continue; // Review-13 B-L14
+        }
         struct sockaddr_in6* sin6 = (struct sockaddr_in6*)[addrData bytes];
         if (sin6->sin6_family != AF_INET6) {
             continue;
         }
-        
+
         if ([MDNSManager isLocalIpv6Address:addrData]) {
             // Skip non-global addresses
             continue;
@@ -209,6 +223,9 @@ static NSString* NV_SERVICE_TYPE = @"_nvstream._tcp";
         
         // First, look for an IPv4 record for the local address
         for (NSData* addrData in addresses) {
+            if (addrData.length < sizeof(struct sockaddr_in)) {
+                continue; // Review-13 B-L14
+            }
             struct sockaddr_in* sin = (struct sockaddr_in*)[addrData bytes];
             if (sin->sin_family != AF_INET) {
                 continue;

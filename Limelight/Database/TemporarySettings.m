@@ -37,13 +37,17 @@
     }
     [[NSUserDefaults standardUserDefaults] registerDefaults:defaultsToRegister];
     
-    self.bitrate = [NSNumber numberWithInteger:[[NSUserDefaults standardUserDefaults] integerForKey:@"bitrate"]];
-    assert([self.bitrate intValue] != 0);
-    self.framerate = [NSNumber numberWithInteger:[[NSUserDefaults standardUserDefaults] integerForKey:@"framerate"]];
-    assert([self.framerate intValue] != 0);
-    self.audioConfig = [NSNumber numberWithInteger:[[NSUserDefaults standardUserDefaults] integerForKey:@"audioConfig"]];
-    assert([self.audioConfig intValue] != 0);
-    self.preferredCodec = (typeof(self.preferredCodec))[[NSUserDefaults standardUserDefaults] integerForKey:@"preferredCodec"];
+    // Review-13 B-L9: clamp, never assert/abort on a stored
+    // value (asserts are compiled out in Release anyway).
+    NSInteger gpBitrate = [[NSUserDefaults standardUserDefaults] integerForKey:@"bitrate"];
+    self.bitrate = @(gpBitrate <= 0 ? 20000 : MIN(MAX(gpBitrate, 1000), 200000));
+    NSInteger gpFps = [[NSUserDefaults standardUserDefaults] integerForKey:@"framerate"];
+    self.framerate = @(gpFps <= 0 ? 60 : MIN(MAX(gpFps, 1), 240));
+    NSInteger gpAudio = [[NSUserDefaults standardUserDefaults] integerForKey:@"audioConfig"];
+    self.audioConfig = @(gpAudio >= 8 ? 8 : (gpAudio >= 6 ? 6 : 2));
+    NSInteger gpCodec = [[NSUserDefaults standardUserDefaults] integerForKey:@"preferredCodec"];
+    self.preferredCodec = (typeof(self.preferredCodec))
+        ((gpCodec < 0 || gpCodec > CODEC_PREF_AV1) ? CODEC_PREF_AUTO : gpCodec);
     self.useFramePacing = [[NSUserDefaults standardUserDefaults] integerForKey:@"useFramePacing"] != 0;
     self.playAudioOnPC = [[NSUserDefaults standardUserDefaults] boolForKey:@"audioOnPC"];
     self.enableHdr = [[NSUserDefaults standardUserDefaults] boolForKey:@"enableHdr"];
@@ -72,16 +76,33 @@
             self.width = [NSNumber numberWithInteger:2560];
             break;
         default:
-            abort();
+            self.height = [NSNumber numberWithInteger:1080];
+            self.width = [NSNumber numberWithInteger:1920];
+            break;
     }
     self.onscreenControls = [NSNumber numberWithInteger:OnScreenControlsLevelOff];
 #else
-    self.bitrate = settings.bitrate;
-    self.framerate = settings.framerate;
-    self.height = settings.height;
-    self.width = settings.width;
-    self.audioConfig = settings.audioConfig;
-    self.preferredCodec = settings.preferredCodec;
+    // Review-13 B-L9: clamp every exotic stored value on
+    // read. Only the OSC level was clamped; a corrupt/exotic
+    // bitrate, fps, size, channel count or codec flowed into
+    // the stream config and the settings UI (which then
+    // appended it as its own segment) unchecked.
+    NSInteger gpBitrate = [settings.bitrate integerValue];
+    self.bitrate = @(gpBitrate <= 0 ? 20000 : MIN(MAX(gpBitrate, 1000), 200000));
+    NSInteger gpFps = [settings.framerate integerValue];
+    self.framerate = @(gpFps <= 0 ? 60 : MIN(MAX(gpFps, 1), 240));
+    NSInteger gpWidth = [settings.width integerValue];
+    NSInteger gpHeight = [settings.height integerValue];
+    if (gpWidth < 320 || gpWidth > 7680 || gpHeight < 240 || gpHeight > 4320) {
+        gpWidth = 1920;
+        gpHeight = 1080;
+    }
+    self.width = @(gpWidth);
+    self.height = @(gpHeight);
+    NSInteger gpAudio = [settings.audioConfig integerValue];
+    self.audioConfig = @(gpAudio >= 8 ? 8 : (gpAudio >= 6 ? 6 : 2));
+    self.preferredCodec = settings.preferredCodec > CODEC_PREF_AV1
+        ? CODEC_PREF_AUTO : settings.preferredCodec;
     self.useFramePacing = settings.useFramePacing;
     self.playAudioOnPC = settings.playAudioOnPC;
     self.enableHdr = settings.enableHdr;

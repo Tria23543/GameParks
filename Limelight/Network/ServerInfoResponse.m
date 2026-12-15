@@ -7,6 +7,38 @@
 //
 
 #import "ServerInfoResponse.h"
+#import "WakeOnLanManager.h"
+#include <arpa/inet.h>
+
+// Review-13 B-L14: server-supplied identity text is shown in
+// UI and used as keys — strip controls, cap length.
+static NSString* GPCleanServerString(NSString *raw, NSUInteger cap) {
+    if (raw == nil) return nil;
+    NSString *clean = [[raw componentsSeparatedByCharactersInSet:
+        [NSCharacterSet controlCharacterSet]] componentsJoinedByString:@" "];
+    clean = [clean stringByTrimmingCharactersInSet:
+        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    return clean.length > cap ? [clean substringToIndex:cap] : clean;
+}
+// Review-13 B-L14: a reported IP must parse as a literal and
+// not be unspecified; a "local" address must not be loopback.
+static BOOL GPIsUsableReportedIP(NSString *raw, BOOL rejectLoopback) {
+    struct in_addr v4;
+    struct in6_addr v6;
+    if (inet_pton(AF_INET, [raw UTF8String], &v4) == 1) {
+        uint32_t host = ntohl(v4.s_addr);
+        if (host == 0) return NO;
+        if (rejectLoopback && (host >> 24) == 127) return NO;
+        return YES;
+    }
+    if (inet_pton(AF_INET6, [raw UTF8String], &v6) == 1) {
+        static const uint8_t zero[16] = {0};
+        if (memcmp(&v6, zero, 16) == 0) return NO;
+        if (rejectLoopback && IN6_IS_ADDR_LOOPBACK(&v6)) return NO;
+        return YES;
+    }
+    return NO;
+}
 #import <libxml2/libxml/xmlreader.h>
 
 @implementation ServerInfoResponse
@@ -22,22 +54,28 @@
     // known identity fields with nil (a nil UUID breaks host
     // identity/pairing matching). Keep the existing value when
     // the tag is absent or empty.
-    NSString *name = [[self getStringTag:TAG_HOSTNAME] trim];
+    NSString *name = GPCleanServerString([self getStringTag:TAG_HOSTNAME], 128);
     if (name.length > 0) {
         host.name = name;
     }
-    NSString *uuid = [[self getStringTag:TAG_UNIQUE_ID] trim];
+    NSString *uuid = GPCleanServerString([self getStringTag:TAG_UNIQUE_ID], 128);
     if (uuid.length > 0) {
         host.uuid = uuid;
     }
     NSString *mac = [[self getStringTag:TAG_MAC_ADDRESS] trim];
-    if (mac.length > 0) {
+    // Review-13 B-L14: only a valid MAC overwrites the known
+    // one (junk broke Wake-on-LAN silently).
+    if (mac.length > 0 && [WakeOnLanManager isValidMacAddress:mac]) {
         host.mac = mac;
     }
     // Review-12 B-L11: preserve the known current game when
     // the tag is missing (nil overwrote it).
     NSString *currentGame = [[self getStringTag:TAG_CURRENT_GAME] trim];
-    if (currentGame != nil) {
+    // Review-13 B-L14: digits only ("0" = none); junk/empty
+    // preserves the known value instead of overwriting it.
+    if (currentGame.length > 0
+        && [currentGame rangeOfCharacterFromSet:
+            [[NSCharacterSet decimalDigitCharacterSet] invertedSet]].location == NSNotFound) {
         host.currentGame = currentGame;
     }
     
@@ -61,7 +99,7 @@
     // Review-7: a missing/empty LocalIP fell into this branch
     // (nil hasPrefix: is NO) and stored "(null):47989" / ":47989"
     // as the local address, which every later poll then tried.
-    if (lanAddr.length > 0 && ![lanAddr hasPrefix:@"127."]) {
+    if (lanAddr.length > 0 && GPIsUsableReportedIP(lanAddr, YES)) {
         unsigned short localPort;
         
         // If we reached this host through this port, store our port there
@@ -103,7 +141,7 @@
     // Modern GFE versions don't actually give us a WAN address anymore
     // so we leave the one that we populated from mDNS discovery via STUN.
     NSString *wanAddr = [[self getStringTag:TAG_EXTERNAL_IP] trim];
-    if (wanAddr.length > 0) {
+    if (wanAddr.length > 0 && GPIsUsableReportedIP(wanAddr, NO)) {
         host.externalAddress = [Utils addressAndPortToAddressPortString:wanAddr port:externalHttpPort];
     }
     else if (host.externalAddress) {
@@ -134,7 +172,11 @@
     NSInteger pairStatus;
     if ([self getIntTag:TAG_PAIR_STATUS value:&pairStatus]
         && (pairStatus == 0 || pairStatus == 1)) {
-        host.pairState = pairStatus ? PairStatePaired : PairStateUnpaired;
+        // Review-13 B-M1: the server saying "paired" is not
+        // enough — without the pinned cert there is nothing to
+        // verify TLS against, so this phone must pair again.
+        host.pairState = (pairStatus && host.serverCert.length > 0)
+            ? PairStatePaired : PairStateUnpaired;
     } else if (host.pairState == PairStateUnknown) {
         // Review-12 B-L11: missing/junk PairStatus preserves a
         // known pair state instead of resetting it to Unknown.

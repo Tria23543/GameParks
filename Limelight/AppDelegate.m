@@ -9,6 +9,8 @@
 #import "AppDelegate.h"
 #if !TARGET_OS_TV
 #import "GPBootstrap.h"
+#import "GPSessionController.h"
+#import "Moonlight-Swift.h"
 #endif
 
 @implementation AppDelegate
@@ -37,14 +39,58 @@ static NSString* DB_NAME = @"Limelight_iOS.sqlite";
     if (self.window != nil) {
         [GPBootstrap installInWindow:self.window];
     }
+    [self gpConsumeShortcut]; // Review-13 B-L20
 #endif
     return YES;
 }
 
 #if !TARGET_OS_TV
+// Review-13 B-L20: consume the home-screen shortcut. The
+// GameParks UI replaced MainFrameViewController — the only
+// consumer of pcUuidToLoad — so the shortcut did nothing and
+// its completion handler was never called. Select the PC and
+// open its page when the tab root is topmost; always clear
+// the pending UUID and answer the completion exactly once.
+- (void)gpConsumeShortcut {
+    NSString *uuid = _pcUuidToLoad;
+    void (^completion)(BOOL) = _shortcutCompletionHandler;
+    _pcUuidToLoad = nil;
+    _shortcutCompletionHandler = nil;
+    if (uuid.length == 0) {
+        if (completion != nil) completion(NO);
+        return;
+    }
+    GPSessionController *session = [GPSessionController sharedController];
+    TemporaryHost *found = nil;
+    for (TemporaryHost *host in session.hosts) {
+        if ([host.uuid isEqualToString:uuid]) {
+            found = host;
+            break;
+        }
+    }
+    if (found == nil) {
+        if (completion != nil) completion(NO);
+        return;
+    }
+    [session selectHost:found];
+    UIViewController *root = self.window.rootViewController;
+    if ([root isKindOfClass:[UINavigationController class]]) {
+        UINavigationController *nav = (UINavigationController *)root;
+        if ([nav.topViewController isKindOfClass:[GPTabBarController class]]) {
+            GPHostViewController *page =
+                [[GPHostViewController alloc] initWithHost:found];
+            [nav pushViewController:page animated:NO];
+        }
+    }
+    if (completion != nil) completion(YES);
+}
+#endif
+
+#if !TARGET_OS_TV
 - (void)application:(UIApplication *)application performActionForShortcutItem:(UIApplicationShortcutItem *)shortcutItem completionHandler:(void (^)(BOOL succeeded))completionHandler {
     _pcUuidToLoad = (NSString*)[shortcutItem.userInfo objectForKey:@"UUID"];
     _shortcutCompletionHandler = completionHandler;
+    [self gpConsumeShortcut]; // Review-13 B-L20
 }
 
 // GameParks: orientation follows the visible screen — the GameParks UI
@@ -106,7 +152,11 @@ static NSString* DB_NAME = @"Limelight_iOS.sqlite";
 {
     NSManagedObjectContext *managedObjectContext = [self managedObjectContext];
     if (managedObjectContext != nil) {
-        [managedObjectContext performBlock:^{
+        // Review-13 B-L18: synchronous parent save. The async
+        // performBlock meant DataManager's saveData returned
+        // before anything reached disk — a kill in that window
+        // lost the just-paired cert / settings / host removal.
+        [managedObjectContext performBlockAndWait:^{
             if (![managedObjectContext hasChanges]) {
                 return;
             }

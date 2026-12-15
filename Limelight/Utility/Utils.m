@@ -104,9 +104,8 @@ NSString *const deviceName = @"roth";
             return FALSE;
         }
         NSString *inside = [addressPort substringWithRange:NSMakeRange(1, closing - 1)];
-        if (![inside containsString:@":"]
-            || [inside rangeOfCharacterFromSet:[[NSCharacterSet characterSetWithCharactersInString:@"0123456789abcdefABCDEF:.%"] invertedSet]].location != NSNotFound) {
-            return FALSE;
+        if (![inside containsString:@":"] || ![self gpIsValidIPv6String:inside]) {
+            return FALSE; // Review-13 B-L14
         }
         *address = NSMakeRange(1, closing - 1);
         NSString *rest = [addressPort substringFromIndex:closing + 1];
@@ -135,8 +134,8 @@ NSString *const deviceName = @"roth";
     }
     if (colons > 1) {
         // Unbracketed IPv6 literal with no port.
-        if ([addressPort rangeOfCharacterFromSet:[[NSCharacterSet characterSetWithCharactersInString:@"0123456789abcdefABCDEF:.%"] invertedSet]].location != NSNotFound) {
-            return FALSE;
+        if (![self gpIsValidIPv6String:addressPort]) {
+            return FALSE; // Review-13 B-L14
         }
         *address = NSMakeRange(0, [addressPort length]);
         *port = NSMakeRange(NSNotFound, 0);
@@ -154,13 +153,51 @@ NSString *const deviceName = @"roth";
 }
 
 + (BOOL) gpIsValidHostString:(NSString*)host {
+    // Review-13 B-L14: real label/IP rules. "..", "-x-",
+    // "a..b", 64-char labels and "999.999.999.999" all passed
+    // the old charset check and were stored/polled forever.
     if (host.length == 0 || host.length > 253) {
         return FALSE;
     }
-    // Hostname / IPv4: letters, digits, hyphen, dot, underscore.
-    return [host rangeOfCharacterFromSet:
+    if ([host rangeOfCharacterFromSet:
         [[NSCharacterSet characterSetWithCharactersInString:
-            @"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._"] invertedSet]].location == NSNotFound;
+            @"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._"] invertedSet]].location != NSNotFound) {
+        return FALSE;
+    }
+    // IP-looking (digits and dots only) must really parse.
+    if ([host rangeOfCharacterFromSet:
+        [[NSCharacterSet characterSetWithCharactersInString:@"0123456789."] invertedSet]].location == NSNotFound) {
+        struct in_addr addr;
+        return inet_pton(AF_INET, [host UTF8String], &addr) == 1;
+    }
+    for (NSString *label in [host componentsSeparatedByString:@"."]) {
+        if (label.length == 0 || label.length > 63
+            || [label hasPrefix:@"-"] || [label hasSuffix:@"-"]
+            || [label hasPrefix:@"_"] || [label hasSuffix:@"_"]) {
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
++ (BOOL) gpIsValidIPv6String:(NSString*)host {
+    // Review-13 B-L14: ":::", "1::2::3", "%zone junk" passed
+    // the charset check; inet_pton is the authority. A zone
+    // suffix (%en0 / %12) is stripped before parsing.
+    NSString *literal = host;
+    NSRange zone = [literal rangeOfString:@"%"];
+    if (zone.location != NSNotFound) {
+        NSString *zoneName = [literal substringFromIndex:zone.location + 1];
+        if (zoneName.length == 0 || zoneName.length > 16
+            || [zoneName rangeOfCharacterFromSet:
+                [[NSCharacterSet characterSetWithCharactersInString:
+                    @"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"] invertedSet]].location != NSNotFound) {
+            return FALSE;
+        }
+        literal = [literal substringToIndex:zone.location];
+    }
+    struct in6_addr addr;
+    return inet_pton(AF_INET6, [literal UTF8String], &addr) == 1;
 }
 
 + (BOOL) gpIsValidPortString:(NSString*)portString {

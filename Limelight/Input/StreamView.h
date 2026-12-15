@@ -58,6 +58,10 @@
 // the new level has been saved to the settings store.
 - (void) gpApplyOnScreenControlsFromSettings:(ControllerSupport*)controllerSupport;
 - (void) gpResendHeldMouseButtons; // Review-12 A-L3
+// Review-13 A6: invalidate timers and release held input at
+// stream teardown (the interaction/drag/long-press timers
+// retain their targets, so dealloc alone never runs).
+- (void) gpTeardown;
 
 #if !TARGET_OS_TV
 - (void) updateCursorLocation:(CGPoint)location isMouse:(BOOL)isMouse;

@@ -114,9 +114,10 @@
         return NO;
     }
     
-    if (result->ai_family != AF_INET) {
-        // This should never happen due to our hints
-        assert(result->ai_family == AF_INET);
+    if (result->ai_family != AF_INET || result->ai_addr == NULL
+        || result->ai_addrlen < sizeof(struct sockaddr_in)) {
+        // Review-13 B-L14: family/length checked before the
+        // sockaddr_in cast (assert compiled out in Release).
         Log(LOG_W, @"Unexpected address family: %d", result->ai_family);
         freeaddrinfo(result);
         return NO;
@@ -159,6 +160,14 @@
         host.activeAddress = host.address = hostAddress;
         host.state = StateOnline;
         [serverInfoResponse populateHost:host];
+        if (host.uuid.length == 0) {
+            // Review-13 B-L3: a UUID-less host cannot be
+            // persisted or matched — reporting success added
+            // a phantom PC that vanished (or duplicated) on
+            // the next launch.
+            callback(nil, @"That address answered, but didn't identify itself as a Sunshine PC. Check Sunshine is running there, then try again.");
+            return;
+        }
         
         // Check if this is a new PC
         if (![self getHostInDiscovery:host.uuid]) {
@@ -382,21 +391,28 @@
         // not have accurate pair state. The fields explicitly copied below
         // are accurate though.
         
-        // Update address of existing host
-        if (host.address != nil) {
+        // Update address of existing host. Review-13 B-L12:
+        // only non-empty values overwrite — an mDNS sighting
+        // with empty fields used to blank the known addresses,
+        // the active address and the online state.
+        if (host.address.length > 0) {
             existingHost.address = host.address;
         }
-        if (host.localAddress != nil) {
+        if (host.localAddress.length > 0) {
             existingHost.localAddress = host.localAddress;
         }
-        if (host.ipv6Address != nil) {
+        if (host.ipv6Address.length > 0) {
             existingHost.ipv6Address = host.ipv6Address;
         }
-        if (host.externalAddress != nil) {
+        if (host.externalAddress.length > 0) {
             existingHost.externalAddress = host.externalAddress;
         }
-        existingHost.activeAddress = host.activeAddress;
-        existingHost.state = host.state;
+        if (host.activeAddress.length > 0) {
+            existingHost.activeAddress = host.activeAddress;
+        }
+        if (host.state != StateUnknown) {
+            existingHost.state = host.state;
+        }
         return NO;
     }
     else {
@@ -501,6 +517,30 @@
             return;
         }
         removalGeneration = _removalGeneration;
+    }
+    // Review-13 B-L12: if this host is already queued with a
+    // worker running, merge the sighting's addresses and stop
+    // — the off-queue poll below otherwise ran concurrently
+    // with the queued worker, both populating/saving the same
+    // host. (UUID unknown yet for a fresh mDNS sighting: the
+    // poll is what learns it, so only known hosts merge.)
+    if (host.uuid.length > 0) {
+        @synchronized (_hostQueue) {
+            TemporaryHost *known = [self getHostInDiscovery:host.uuid];
+            if (known != nil) {
+                BOOL workerRunning = NO;
+                for (DiscoveryWorker* worker in [_opQueue operations]) {
+                    if (![worker isCancelled] && [self worker:worker matchesHost:known]) {
+                        workerRunning = YES;
+                        break;
+                    }
+                }
+                if (workerRunning) {
+                    [self addHostToDiscovery:host]; // merge only
+                    return;
+                }
+            }
+        }
     }
     // Discover the hosts before adding to eliminate duplicates
     Log(LOG_D, @"Found host through MDNS: %@:", host.name);

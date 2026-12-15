@@ -90,6 +90,16 @@ static const int MAX_REQUEST_COUNT = 4;
         return [NSString stringWithFormat:@"%08lx",
                 (unsigned long)[AppAssetManager stableHashOfString:component ?: @""]];
     }
+    // Review-13 B-L15: sanitising must not COLLIDE distinct
+    // components ("a/b" vs "a_b" shared one cache directory,
+    // one host's art served for another). When sanitisation
+    // changed anything, suffix a stable hash of the raw value.
+    // Real UUIDs / numeric ids pass through unchanged, so the
+    // existing cache survives.
+    if (![safe isEqualToString:component]) {
+        return [NSString stringWithFormat:@"%@-%08lx", safe,
+                (unsigned long)[AppAssetManager stableHashOfString:component ?: @""]];
+    }
     return safe;
 }
 
@@ -189,7 +199,7 @@ static const int MAX_REQUEST_COUNT = 4;
 // (keys are "<host UUID>|...") and drop their keys; every other
 // host's queued/running retrievers are left untouched.
 - (void) cancelInFlightRetrieversForHostKey:(NSString*)hostKey {
-    NSString *prefix = [hostKey stringByAppendingString:@"|"];
+    NSString *prefix = [NSString stringWithFormat:@"%lu:%@|", (unsigned long)hostKey.length, hostKey]; // Review-13 B-L15
     @synchronized (_inFlightRetrievers) {
         NSMutableArray<NSString*> *mine = [NSMutableArray array];
         for (NSString *key in _inFlightRetrievers) {
@@ -275,7 +285,7 @@ static NSString * const GPBoxArtSignatureDefaultsKey = @"GPBoxArtListSignaturesV
         // at a cover path after the change.
         [self bumpArtEpochForHostKey:hostKey];
         @synchronized (_noArtAppKeys) {
-            NSString *prefix = [hostKey stringByAppendingString:@"|"];
+            NSString *prefix = [NSString stringWithFormat:@"%lu:%@|", (unsigned long)hostKey.length, hostKey]; // Review-13 B-L15
             NSMutableArray<NSString*> *mine = [NSMutableArray array];
             for (NSString *noArtKey in _noArtAppKeys) {
                 if ([noArtKey hasPrefix:prefix]) {
@@ -333,7 +343,10 @@ static NSString * const GPBoxArtSignatureDefaultsKey = @"GPBoxArtListSignaturesV
         if (exists) {
             continue;
         }
-        NSString *key = [NSString stringWithFormat:@"%@|%@|%08lx", hostKey, app.id ?: @"",
+        // Review-13 B-L15: length-prefix the host key so a
+        // '|' inside it cannot alias another host/app pair.
+        NSString *key = [NSString stringWithFormat:@"%lu:%@|%@|%08lx",
+            (unsigned long)hostKey.length, hostKey, app.id ?: @"",
                          (unsigned long)[AppAssetManager stableHashOfString:app.name ?: @""]];
         if (signatureChanged) {
             // GP v2.7 (C-01): an in-flight retriever for this key is

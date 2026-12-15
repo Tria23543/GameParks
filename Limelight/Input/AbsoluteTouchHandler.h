@@ -13,6 +13,8 @@ NS_ASSUME_NONNULL_BEGIN
 @interface AbsoluteTouchHandler : UIResponder
 
 -(id)initWithView:(StreamView*)view;
+// Review-13 A6: invalidate the long-press timer + release buttons.
+-(void)gpInvalidateTimers;
 
 @end
 

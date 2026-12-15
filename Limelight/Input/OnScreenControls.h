@@ -48,5 +48,7 @@ typedef NS_ENUM(NSInteger, OnScreenControlsLevel) {
 // centres drive the touch handling.
 - (void) setControllerLayout:(NSInteger)layout;
 - (void) show;
+// Review-13 A6: retire pending LS/RS pulse timers (teardown).
+- (void) gpInvalidatePulseTimers;
 
 @end

@@ -56,7 +56,11 @@ static const char* TAG_APP_INSTALL_PATH = "AppInstallPath";
         NSString *statusString = [NSString stringWithUTF8String:(const char*)statusStr];
         NSScanner *scanner = [NSScanner scannerWithString:statusString ?: @""];
         NSInteger status = 0;
-        if ([scanner scanInteger:&status] && [scanner isAtEnd]) {
+        // Review-13 B-L14: status must be a plausible code —
+        // 0 / 99999 / huge values truncated into nonsense
+        // states. Known negatives (-1) stay allowed.
+        if ([scanner scanInteger:&status] && [scanner isAtEnd]
+            && ((status >= 100 && status <= 599) || status == -1)) {
             self.statusCode = (int)status;
         }
         xmlFree(statusStr);
@@ -119,13 +123,31 @@ static const char* TAG_APP_INSTALL_PATH = "AppInstallPath";
             // host UUID + id and host is unset here, so
             // duplicate ids from the server both landed and
             // showed as two entries for one game.
-            if (appId.length > 0 && ![_seenAppIds containsObject:appId]) {
+            // Review-13 B-L14: id must be a positive integer,
+            // name/path trimmed, control-stripped and capped,
+            // HDR strictly 0/1 — junk ids/names reached the
+            // library, favourites keys and launch requests.
+            appId = [appId stringByTrimmingCharactersInSet:
+                [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            NSScanner *idScanner = [NSScanner scannerWithString:appId ?: @""];
+            NSInteger parsedId = 0;
+            BOOL idOk = [idScanner scanInteger:&parsedId] && [idScanner isAtEnd]
+                && parsedId >= 1 && parsedId <= INT_MAX;
+            if (idOk && ![_seenAppIds containsObject:appId]) {
                 [_seenAppIds addObject:appId];
+                NSString *cleanName = [[appName componentsSeparatedByCharactersInSet:
+                    [NSCharacterSet controlCharacterSet]] componentsJoinedByString:@" "];
+                cleanName = [cleanName stringByTrimmingCharactersInSet:
+                    [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                if (cleanName.length > 256) {
+                    cleanName = [cleanName substringToIndex:256];
+                }
                 TemporaryApp* app = [[TemporaryApp alloc] init];
-                app.name = appName;
+                app.name = cleanName;
                 app.id = appId;
-                app.hdrSupported = [hdrSupported intValue] != 0;
-                app.installPath = appInstallPath;
+                app.hdrSupported = [hdrSupported isEqualToString:@"1"];
+                app.installPath = appInstallPath.length > 1024
+                    ? [appInstallPath substringToIndex:1024] : appInstallPath;
                 [_appList addObject:app];
             }
         }

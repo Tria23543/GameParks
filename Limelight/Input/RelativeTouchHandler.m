@@ -13,6 +13,22 @@
 static const int REFERENCE_WIDTH = 1280;
 static const int REFERENCE_HEIGHT = 720;
 
+// Review-13 A8: tap clicks run on ONE serial queue. The old
+// concurrent global queue let two quick taps interleave
+// press/release (press, press, release, release — a stuck or
+// double click), and a click could overtake a drag release.
+static dispatch_queue_t gpClickQueue(void) {
+    static dispatch_queue_t queue;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        queue = dispatch_queue_create("com.gameparks.clicks",
+                                      DISPATCH_QUEUE_SERIAL);
+        dispatch_set_target_queue(queue,
+            dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0));
+    });
+    return queue;
+}
+
 @implementation RelativeTouchHandler {
     CGPoint touchLocation, originalLocation;
     BOOL touchMoved;
@@ -63,6 +79,20 @@ static const int REFERENCE_HEIGHT = 720;
         isDragging = true;
         LiSendMouseButtonEvent(BUTTON_ACTION_PRESS, BUTTON_LEFT);
     }
+}
+
+// Review-13 A6: teardown — kill the drag timer (it retains
+// this handler and would press the left button after the
+// stream ended) and release a live drag.
+- (void)gpInvalidateTimers {
+    [dragTimer invalidate];
+    dragTimer = nil;
+    if (isDragging) {
+        isDragging = false;
+        LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_LEFT);
+    }
+    [_gpActiveMouseTouches removeAllObjects];
+    peakTouchCount = 0;
 }
 
 - (void)touchesBegan:(NSSet *)touches withEvent:(UIEvent *)event {
@@ -201,7 +231,7 @@ static const int REFERENCE_HEIGHT = 720;
         LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_LEFT);
     } else if (!touchMoved) {
         if (peakTouchCount == 2) {
-            dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
+            dispatch_async(gpClickQueue(), ^{ // Review-13 A8
                 Log(LOG_D, @"Sending right mouse button press");
                 
                 LiSendMouseButtonEvent(BUTTON_ACTION_PRESS, BUTTON_RIGHT);
@@ -212,7 +242,7 @@ static const int REFERENCE_HEIGHT = 720;
                 LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_RIGHT);
             });
         } else if (peakTouchCount == 1) {
-            dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
+            dispatch_async(gpClickQueue(), ^{ // Review-13 A8
                 if (!self->isDragging){
                     Log(LOG_D, @"Sending left mouse button press");
                     
@@ -288,7 +318,7 @@ static const int REFERENCE_HEIGHT = 720;
 
 #if TARGET_OS_TV
 - (void)remoteButtonPressed:(id)sender {
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
+    dispatch_async(gpClickQueue(), ^{ // Review-13 A8
         Log(LOG_D, @"Sending left mouse button press");
         
         // Mark this as touchMoved to avoid a duplicate press on touch up

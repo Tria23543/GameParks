@@ -75,7 +75,11 @@
         NSString *statusString = [NSString stringWithUTF8String:(const char*)statusStr];
         NSScanner *scanner = [NSScanner scannerWithString:statusString ?: @""];
         NSInteger status = 0;
-        if ([scanner scanInteger:&status] && [scanner isAtEnd]) {
+        // Review-13 B-L14: status must be a plausible code —
+        // 0 / 99999 / huge values truncated into nonsense
+        // states. Known negatives (-1) stay allowed.
+        if ([scanner scanInteger:&status] && [scanner isAtEnd]
+            && ((status >= 100 && status <= 599) || status == -1)) {
             self.statusCode = (int)status;
         }
         xmlFree(statusStr);
@@ -83,7 +87,12 @@
     
     xmlChar* statusMsgXml = xmlGetProp(node, (const xmlChar*)[TAG_STATUS_MESSAGE UTF8String]);
     if (statusMsgXml != NULL) {
-        self.statusMessage = [NSString stringWithUTF8String:(const char*)statusMsgXml];
+        // Review-13 B-L14: server text shown in UI — strip
+        // control characters and cap the length.
+        NSString *raw = [NSString stringWithUTF8String:(const char*)statusMsgXml] ?: @"";
+        raw = [[raw componentsSeparatedByCharactersInSet:
+            [NSCharacterSet controlCharacterSet]] componentsJoinedByString:@" "];
+        self.statusMessage = raw.length > 256 ? [raw substringToIndex:256] : raw;
         xmlFree(statusMsgXml);
     }
     else {
@@ -100,6 +109,13 @@
     node = node->children;
     
     while (node != NULL) {
+        // Review-13 B-L14: element nodes only (text/comment
+        // nodes became junk keys), first duplicate wins (a
+        // repeated tag overwrote the real value), values capped.
+        if (node->type != XML_ELEMENT_NODE) {
+            node = node->next;
+            continue;
+        }
         xmlChar* nodeVal = xmlNodeListGetString(docPtr, node->xmlChildrenNode, 1);
         
         NSString* value;
@@ -113,7 +129,11 @@
         // initWithCString:encoding: return nil, and
         // setObject:nil (or a nil key) raises. Skip the element
         // instead — callers already treat a missing tag as absent.
-        if (value != nil && key != nil) {
+        if (value != nil && key != nil
+            && [_elements objectForKey:key] == nil) {
+            if (value.length > 8192) {
+                value = [value substringToIndex:8192];
+            }
             [_elements setObject:value forKey:key];
         }
         xmlFree(nodeVal);

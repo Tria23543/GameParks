@@ -470,9 +470,12 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
 -(void) cleanupControllerMotion:(Controller*) controller
 {
     if (@available(iOS 14.0, tvOS 14.0, *)) {
-        // Stop sensor sampling timers
+        // Stop sensor sampling timers (Review-13 A6: nil them
+        // too, so no stale timer object outlives teardown).
         [controller.gyroTimer invalidate];
+        controller.gyroTimer = nil;
         [controller.accelTimer invalidate];
+        controller.accelTimer = nil;
         
         // Disable motion sensors if they require manual activation
         if (controller.gamepad && controller.gamepad.motion && controller.gamepad.motion.sensorsRequireManualActivation) {
@@ -826,6 +829,89 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
     }
 }
 
+// Review-13 A1: sample a pad's CURRENT held state. Assign/connect
+// only registered valueChanged, so a button/stick/trigger already
+// held at that moment (and simply staying held) was never sent —
+// arrival went out with a zeroed state. Sampling at assign, and
+// again at connectionEstablished, makes the held state the state
+// arrival reports.
+-(void) gpSampleGamepadState:(Controller*)limeController
+{
+    GCController* controller = limeController.gamepad;
+    if (controller == nil || controller.extendedGamepad == NULL) {
+        return;
+    }
+    GCExtendedGamepad* gamepad = controller.extendedGamepad;
+    @synchronized(limeController) {
+        limeController.physicalButtonFlags = 0;
+    }
+    if (_swapABXYButtons) {
+        UPDATE_BUTTON_FLAG(limeController, B_FLAG, gamepad.buttonA.pressed);
+        UPDATE_BUTTON_FLAG(limeController, A_FLAG, gamepad.buttonB.pressed);
+        UPDATE_BUTTON_FLAG(limeController, Y_FLAG, gamepad.buttonX.pressed);
+        UPDATE_BUTTON_FLAG(limeController, X_FLAG, gamepad.buttonY.pressed);
+    } else {
+        UPDATE_BUTTON_FLAG(limeController, A_FLAG, gamepad.buttonA.pressed);
+        UPDATE_BUTTON_FLAG(limeController, B_FLAG, gamepad.buttonB.pressed);
+        UPDATE_BUTTON_FLAG(limeController, X_FLAG, gamepad.buttonX.pressed);
+        UPDATE_BUTTON_FLAG(limeController, Y_FLAG, gamepad.buttonY.pressed);
+    }
+    UPDATE_BUTTON_FLAG(limeController, UP_FLAG, gamepad.dpad.up.pressed);
+    UPDATE_BUTTON_FLAG(limeController, DOWN_FLAG, gamepad.dpad.down.pressed);
+    UPDATE_BUTTON_FLAG(limeController, LEFT_FLAG, gamepad.dpad.left.pressed);
+    UPDATE_BUTTON_FLAG(limeController, RIGHT_FLAG, gamepad.dpad.right.pressed);
+    UPDATE_BUTTON_FLAG(limeController, LB_FLAG, gamepad.leftShoulder.pressed);
+    UPDATE_BUTTON_FLAG(limeController, RB_FLAG, gamepad.rightShoulder.pressed);
+    if (@available(iOS 12.1, tvOS 12.1, *)) {
+        if (gamepad.leftThumbstickButton != nil) {
+            UPDATE_BUTTON_FLAG(limeController, LS_CLK_FLAG, gamepad.leftThumbstickButton.pressed);
+        }
+        if (gamepad.rightThumbstickButton != nil) {
+            UPDATE_BUTTON_FLAG(limeController, RS_CLK_FLAG, gamepad.rightThumbstickButton.pressed);
+        }
+    }
+    if (@available(iOS 13.0, tvOS 13.0, *)) {
+        if (gamepad.buttonOptions != nil) {
+            UPDATE_BUTTON_FLAG(limeController, BACK_FLAG, gamepad.buttonOptions.pressed);
+            UPDATE_BUTTON_FLAG(limeController, PLAY_FLAG, gamepad.buttonMenu.pressed);
+        }
+    }
+    if (@available(iOS 14.0, tvOS 14.0, *)) {
+        if (gamepad.buttonHome != nil) {
+            UPDATE_BUTTON_FLAG(limeController, SPECIAL_FLAG, gamepad.buttonHome.pressed);
+        }
+        if (controller.physicalInputProfile.buttons[GCInputXboxPaddleOne]) {
+            UPDATE_BUTTON_FLAG(limeController, PADDLE1_FLAG, controller.physicalInputProfile.buttons[GCInputXboxPaddleOne].pressed);
+        }
+        if (controller.physicalInputProfile.buttons[GCInputXboxPaddleTwo]) {
+            UPDATE_BUTTON_FLAG(limeController, PADDLE2_FLAG, controller.physicalInputProfile.buttons[GCInputXboxPaddleTwo].pressed);
+        }
+        if (controller.physicalInputProfile.buttons[GCInputXboxPaddleThree]) {
+            UPDATE_BUTTON_FLAG(limeController, PADDLE3_FLAG, controller.physicalInputProfile.buttons[GCInputXboxPaddleThree].pressed);
+        }
+        if (controller.physicalInputProfile.buttons[GCInputXboxPaddleFour]) {
+            UPDATE_BUTTON_FLAG(limeController, PADDLE4_FLAG, controller.physicalInputProfile.buttons[GCInputXboxPaddleFour].pressed);
+        }
+        if (@available(iOS 15.0, tvOS 15.0, *)) {
+            if (controller.physicalInputProfile.buttons[GCInputButtonShare]) {
+                UPDATE_BUTTON_FLAG(limeController, MISC_FLAG, controller.physicalInputProfile.buttons[GCInputButtonShare].pressed);
+            }
+        }
+        if (controller.physicalInputProfile.buttons[GCInputDualShockTouchpadButton]) {
+            UPDATE_BUTTON_FLAG(limeController, TOUCHPAD_FLAG, controller.physicalInputProfile.buttons[GCInputDualShockTouchpadButton].pressed);
+        }
+    }
+    [self updateLeftStick:limeController
+                        x:(short)(gamepad.leftThumbstick.xAxis.value * 0x7FFE)
+                        y:(short)(gamepad.leftThumbstick.yAxis.value * 0x7FFE)];
+    [self updateRightStick:limeController
+                         x:(short)(gamepad.rightThumbstick.xAxis.value * 0x7FFE)
+                         y:(short)(gamepad.rightThumbstick.yAxis.value * 0x7FFE)];
+    [self updateTriggers:limeController
+                    left:(unsigned char)(gamepad.leftTrigger.value * 0xFF)
+                   right:(unsigned char)(gamepad.rightTrigger.value * 0xFF)];
+}
+
 -(void) registerControllerCallbacks:(GCController*) controller
 {
     if (controller != NULL) {
@@ -1013,6 +1099,14 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
     }
     objc_setAssociatedObject(mouse, GPMousePressedMaskKey, @(mask),
                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    // Review-13 A1: before this stream's connection exists the
+    // event would land on the previous stream's host (restart
+    // swap) or into the void; the mask is replayed at
+    // connectionEstablished, and a release before then simply
+    // clears the mask so nothing replays.
+    if (!_gpConnectionEstablished) {
+        return;
+    }
     LiSendMouseButtonEvent(pressed ? BUTTON_ACTION_PRESS : BUTTON_ACTION_RELEASE, button);
 }
 
@@ -1101,6 +1195,28 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
         }
     }
     
+    // Review-13 A1: sample buttons already held at connect/
+    // register — pressedChanged only fires on a change, so a
+    // held button was invisible until re-pressed. The mask is
+    // recorded either way; the press itself is gated above
+    // until the connection exists, then replayed.
+    if (mouse.mouseInput.leftButton.pressed) {
+        [self gpSendMouseButton:BUTTON_LEFT pressed:YES forMouse:mouse];
+    }
+    if (mouse.mouseInput.middleButton.pressed) {
+        [self gpSendMouseButton:BUTTON_MIDDLE pressed:YES forMouse:mouse];
+    }
+    if (mouse.mouseInput.rightButton.pressed) {
+        [self gpSendMouseButton:BUTTON_RIGHT pressed:YES forMouse:mouse];
+    }
+    if (mouse.mouseInput.auxiliaryButtons.count >= 1
+        && mouse.mouseInput.auxiliaryButtons[0].pressed) {
+        [self gpSendMouseButton:BUTTON_X1 pressed:YES forMouse:mouse];
+    }
+    if (mouse.mouseInput.auxiliaryButtons.count >= 2
+        && mouse.mouseInput.auxiliaryButtons[1].pressed) {
+        [self gpSendMouseButton:BUTTON_X2 pressed:YES forMouse:mouse];
+    }
     // We use UIPanGestureRecognizer on iPadOS because it allows us to distinguish
     // between discrete and continuous scroll events and also works around a bug
     // in iPadOS 15 where discrete scroll events are dropped. tvOS only supports
@@ -1264,6 +1380,7 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
             [self initializeControllerHaptics:limeController];
 
             [_controllers setObject:limeController forKey:[NSNumber numberWithInteger:controller.playerIndex]];
+            [self gpSampleGamepadState:limeController]; // Review-13 A1
             
             Log(LOG_I, @"Assigning controller index: %d", i);
             return limeController;
@@ -1346,6 +1463,10 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
 
     _oscController = [[Controller alloc] init];
     _oscController.playerIndex = 0;
+    // Review-13 A2: this stream owns the held-key set from
+    // here; a previous stream's late cleanup must not release
+    // keys this stream is about to replay (restart swap).
+    [KeyboardSupport gpClaimHeldKeys:self];
 
     DataManager* dataMan = [[DataManager alloc] init];
     TemporarySettings* gpSettings = [dataMan getSettings];
@@ -1550,13 +1671,22 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
         }];
         _keyboardConnectObserver = [[NSNotificationCenter defaultCenter] addObserverForName:GCKeyboardDidConnectNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
             Log(LOG_I, @"Keyboard connected!");
-            
+            // Review-13 A1: keys tracked as held (pressed
+            // before the connection existed) go out now if
+            // the connection is already up.
+            if (self->_gpConnectionEstablished) {
+                [KeyboardSupport gpResendHeldKeys];
+            }
             // Re-evaluate the on-screen control mode
             [self updateAutoOnScreenControlMode];
         }];
         _keyboardDisconnectObserver = [[NSNotificationCenter defaultCenter] addObserverForName:GCKeyboardDidDisconnectNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
             Log(LOG_I, @"Keyboard disconnected!");
-
+            // Review-13 A2: a keyboard disconnecting with keys
+            // held never sends their releases — send them and
+            // clear the set, or they stick on the host and
+            // replay into the next stream.
+            [KeyboardSupport gpReleaseHeldKeys];
             // Re-evaluate the on-screen control mode
             [self updateAutoOnScreenControlMode];
         }];
@@ -1577,6 +1707,15 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
     _oscController.reportedArrival = NO;
     for (Controller* controller in [_controllers allValues]) {
         controller.reportedArrival = NO;
+        // Review-13 A3: touchpad contexts must re-zero before
+        // re-arrival. A touch held stationary across the
+        // reconnect compared equal to the stale context and
+        // synced as MOVE (no DOWN ever reached the new host);
+        // one released while disconnected synced as UP with
+        // no preceding DOWN.
+        controller.primaryTouch = (controller_touch_context_t){0, 0};
+        controller.secondaryTouch = (controller_touch_context_t){0, 0};
+        [self gpSampleGamepadState:controller]; // Review-13 A1
         // Review-11 A-L2: state held across the (re)connect —
         // accumulated while arrival was gated — goes out now,
         // not whenever the user next moves something.
@@ -1655,6 +1794,12 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
 
 -(void) cleanup
 {
+    // Review-13 A2: release + clear held keys this stream
+    // owns (ownership-guarded: a restart swap's new stream
+    // has already claimed the set, and its keys must not be
+    // released by this late cleanup).
+    [KeyboardSupport gpReleaseHeldKeysIfOwnedBy:self];
+    _gpConnectionEstablished = NO;
     [[NSNotificationCenter defaultCenter] removeObserver:_controllerConnectObserver];
     [[NSNotificationCenter defaultCenter] removeObserver:_controllerDisconnectObserver];
     [[NSNotificationCenter defaultCenter] removeObserver:_mouseConnectObserver];

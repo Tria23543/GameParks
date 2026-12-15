@@ -11,7 +11,7 @@
 import UIKit
 import GameController
 
-final class GPHostViewController: GPBaseViewController {
+@objc(GPHostViewController) final class GPHostViewController: GPBaseViewController { // Review-13 B-L20
     private var session: GPSessionController { GPSessionController.shared() }
 
     private let hostUUID: String
@@ -34,7 +34,7 @@ final class GPHostViewController: GPBaseViewController {
     /// reconnect feedback also clears on a timeout.
     private var reconnectTimeoutWorkItem: DispatchWorkItem?
 
-    init(host: TemporaryHost) {
+    @objc init(host: TemporaryHost) { // Review-13 B-L20
         self.host = host
         self.hostUUID = host.uuid ?? ""
         self.hostName = host.name ?? ""
@@ -399,7 +399,7 @@ final class GPHostViewController: GPBaseViewController {
         guard let key = sender.appKey,
               let app = GPCatalog.sortedApps(for: host).first(where: { GPCatalog.appKey(host: host, app: $0) == key })
         else { return }
-        navigationController?.pushViewController(GPGameViewController(host: host, app: app), animated: true)
+        gpPushOnce(GPGameViewController(host: host, app: app)) // Review-13 B-L10
     }
 
     @objc private func retryAppList() {

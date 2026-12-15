@@ -19,8 +19,16 @@ void mkcert(X509 **x509p, EVP_PKEY **pkeyp, int bits, int serial, int years) {
     // Review-12 B-L15: every allocation/result checked before
     // use — a NULL cert/ctx/key fed straight into the X509_*
     // setters and signer crashed instead of failing cleanly.
+    // Review-13 B-L7: NULL out-params and absurd parameters
+    // (years overflowed the seconds multiplication) too.
+    if (x509p == NULL || pkeyp == NULL) {
+        return;
+    }
     *x509p = NULL;
     *pkeyp = NULL;
+    if (bits < 512 || bits > 8192 || years < 0 || years > 100) {
+        return;
+    }
 
     X509* cert = X509_new();
     if (cert == NULL) {
@@ -45,8 +53,16 @@ void mkcert(X509 **x509p, EVP_PKEY **pkeyp, int bits, int serial, int years) {
     }
     EVP_PKEY_CTX_free(ctx);
 
-    X509_set_version(cert, 2);
-    ASN1_INTEGER_set(X509_get_serialNumber(cert), serial);
+    // Review-13 B-L7: setter results checked — a failed
+    // version/serial write produced a malformed cert that
+    // only failed much later, at pairing/TLS.
+    if (X509_set_version(cert, 2) == 0
+        || X509_get_serialNumber(cert) == NULL
+        || ASN1_INTEGER_set(X509_get_serialNumber(cert), serial) == 0) {
+        EVP_PKEY_free(pk);
+        X509_free(cert);
+        return;
+    }
 #if OPENSSL_VERSION_NUMBER < 0x10100000L
     X509_gmtime_adj(X509_get_notBefore(cert), 0);
     X509_gmtime_adj(X509_get_notAfter(cert), 60 * 60 * 24 * 365 * years);
@@ -61,11 +77,16 @@ void mkcert(X509 **x509p, EVP_PKEY **pkeyp, int bits, int serial, int years) {
         return;
     }
 
-    X509_gmtime_adj(before, 0);
-    X509_gmtime_adj(after, 60 * 60 * 24 * 365 * years);
-
-    X509_set1_notBefore(cert, before);
-    X509_set1_notAfter(cert, after);
+    if (X509_gmtime_adj(before, 0) == NULL
+        || X509_gmtime_adj(after, (long)60 * 60 * 24 * 365 * years) == NULL
+        || X509_set1_notBefore(cert, before) == 0
+        || X509_set1_notAfter(cert, after) == 0) {
+        ASN1_STRING_free(before);
+        ASN1_STRING_free(after);
+        EVP_PKEY_free(pk);
+        X509_free(cert);
+        return;
+    }
 
     ASN1_STRING_free(before);
     ASN1_STRING_free(after);
@@ -113,11 +134,21 @@ struct CertKeyPair generateCertKeyPair(void) {
                         2048,
                         -1, // disable the automatic MAC
                         0);
-    // MAC it ourselves with SHA1 since iOS refuses to load anything else.
-    PKCS12_set_mac(p12, pass, -1, NULL, 0, 1, EVP_sha1());
-    
     if (p12 == NULL) {
+        // Review-13 B-L7: PKCS12_set_mac ran on the NULL p12
+        // before this check — a crash, not an error message.
         printf("Error generating a valid PKCS12 certificate.\n");
+        X509_free(x509);
+        EVP_PKEY_free(pkey);
+        return (CertKeyPair){NULL, NULL, NULL};
+    }
+    // MAC it ourselves with SHA1 since iOS refuses to load anything else.
+    if (PKCS12_set_mac(p12, pass, -1, NULL, 0, 1, EVP_sha1()) == 0) {
+        printf("Error setting PKCS12 MAC.\n");
+        PKCS12_free(p12);
+        X509_free(x509);
+        EVP_PKEY_free(pkey);
+        return (CertKeyPair){NULL, NULL, NULL};
     }
     
     return (CertKeyPair){x509, pkey, p12};

@@ -78,17 +78,25 @@
         if (settingsToSave == nil) {
             return; // Review-12 B-M1: no store, nothing to write
         }
-        settingsToSave.framerate = [NSNumber numberWithInteger:framerate];
-        settingsToSave.bitrate = [NSNumber numberWithInteger:bitrate];
-        settingsToSave.height = [NSNumber numberWithInteger:height];
-        settingsToSave.width = [NSNumber numberWithInteger:width];
-        settingsToSave.audioConfig = [NSNumber numberWithInteger:audioConfig];
-        settingsToSave.onscreenControls = [NSNumber numberWithInteger:onscreenControls];
+        // Review-13 B-L9: clamp on save too, so an exotic
+        // value never reaches the store in the first place.
+        settingsToSave.framerate = [NSNumber numberWithInteger:
+            framerate <= 0 ? 60 : MIN(MAX(framerate, 1), 240)];
+        settingsToSave.bitrate = [NSNumber numberWithInteger:
+            bitrate <= 0 ? 20000 : MIN(MAX(bitrate, 1000), 200000)];
+        BOOL gpSizeOk = width >= 320 && width <= 7680
+            && height >= 240 && height <= 4320;
+        settingsToSave.height = [NSNumber numberWithInteger:gpSizeOk ? height : 1080];
+        settingsToSave.width = [NSNumber numberWithInteger:gpSizeOk ? width : 1920];
+        settingsToSave.audioConfig = [NSNumber numberWithInteger:
+            audioConfig >= 8 ? 8 : (audioConfig >= 6 ? 6 : 2)];
+        settingsToSave.onscreenControls = [NSNumber numberWithInteger:
+            (onscreenControls < 0 || onscreenControls > 3) ? 1 : onscreenControls];
         settingsToSave.optimizeGames = optimizeGames;
         settingsToSave.multiController = multiController;
         settingsToSave.swapABXYButtons = swapABXYButtons;
         settingsToSave.playAudioOnPC = audioOnPC;
-        settingsToSave.preferredCodec = preferredCodec;
+        settingsToSave.preferredCodec = preferredCodec > 3 ? 0 : preferredCodec;
         settingsToSave.useFramePacing = useFramePacing;
         settingsToSave.enableHdr = enableHdr;
         settingsToSave.btMouseSupport = btMouseSupport;
@@ -124,9 +132,17 @@
             parent = [[Host alloc] initWithEntity:entity insertIntoManagedObjectContext:self->_managedObjectContext];
         }
         
+        // Review-13 B-L5: delete duplicate records for this
+        // UUID — display dedupe left them in the store to
+        // resurface (stale cert/addresses) on a later fetch.
+        for (Host* record in hostRecords) {
+            if (record != parent && [record.uuid isEqualToString:host.uuid]) {
+                [self->_managedObjectContext deleteObject:record];
+            }
+        }
         // Push changes from the temp host to the persistent one
         [host propagateChangesToParent:parent];
-        
+
         [self saveData];
     }];
 }
@@ -170,13 +186,15 @@
             }
         }
         for (App *record in appRecords) {
-            if (record.host == parent
-                && record.id.length > 0
-                && [keptIds containsObject:record.id]
-                && ![applist containsObject:record]) {
+            // Review-13 B-L5: any record of this host not in
+            // the kept set is a duplicate or an orphan left
+            // by parent.appList reassignment — delete it, or
+            // it resurfaces on the next fetch.
+            if (record.host == parent && ![applist containsObject:record]) {
                 [self->_managedObjectContext deleteObject:record];
             }
         }
+        (void)keptIds;
 
         parent.appList = applist;
         
@@ -212,16 +230,34 @@
         
         return settings;
     } else {
-        // we should only ever have 1 settings object stored
+        // We should only ever have 1 settings object stored.
+        // Review-13 B-L5: delete duplicates instead of
+        // ignoring them — a later fetch could return a
+        // different first record and settings would flip.
+        if (fetchedRecords.count > 1) {
+            for (NSUInteger i = 1; i < fetchedRecords.count; i++) {
+                [_managedObjectContext deleteObject:fetchedRecords[i]];
+            }
+            [self saveData];
+        }
         return [fetchedRecords objectAtIndex:0];
     }
 }
 
 - (void) removeApp:(TemporaryApp*)app {
     [_managedObjectContext performBlockAndWait:^{
-        App* managedApp = [self getAppForTemporaryApp:app withAppRecords:[self fetchRecords:@"App"]];
-        if (managedApp != nil) {
-            [self->_managedObjectContext deleteObject:managedApp];
+        // Review-13 B-L5: delete EVERY matching record — a
+        // duplicate left behind resurrects the removed app.
+        BOOL deleted = NO;
+        for (App* record in [self fetchRecords:@"App"] ?: @[]) {
+            if (app.id.length > 0 && app.host.uuid.length > 0
+                && [record.id isEqualToString:app.id]
+                && [record.host.uuid isEqualToString:app.host.uuid]) {
+                [self->_managedObjectContext deleteObject:record];
+                deleted = YES;
+            }
+        }
+        if (deleted) {
             [self saveData];
         }
     }];
@@ -229,9 +265,15 @@
 
 - (void) removeHost:(TemporaryHost*)host {
     [_managedObjectContext performBlockAndWait:^{
-        Host* managedHost = [self getHostForTemporaryHost:host withHostRecords:[self fetchRecords:@"Host"]];
-        if (managedHost != nil) {
-            [self->_managedObjectContext deleteObject:managedHost];
+        // Review-13 B-L5: delete EVERY record with this UUID.
+        BOOL deleted = NO;
+        for (Host* record in [self fetchRecords:@"Host"] ?: @[]) {
+            if (host.uuid.length > 0 && [record.uuid isEqualToString:host.uuid]) {
+                [self->_managedObjectContext deleteObject:record];
+                deleted = YES;
+            }
+        }
+        if (deleted) {
             [self saveData];
         }
     }];
@@ -256,14 +298,21 @@
         // fetch yields no hosts here, but update paths above
         // refuse to create duplicates on that basis.
         NSMutableSet *seenUUIDs = [NSMutableSet set];
+        BOOL deletedDuplicate = NO;
         for (Host* host in hosts) {
             if (host.uuid.length > 0) {
                 if ([seenUUIDs containsObject:host.uuid]) {
+                    // Review-13 B-L5: delete, don't just hide.
+                    [self->_managedObjectContext deleteObject:host];
+                    deletedDuplicate = YES;
                     continue;
                 }
                 [seenUUIDs addObject:host.uuid];
             }
             [tempHosts addObject:[[TemporaryHost alloc] initFromHost:host]];
+        }
+        if (deletedDuplicate) {
+            [self saveData];
         }
     }];
     

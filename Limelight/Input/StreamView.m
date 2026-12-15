@@ -77,7 +77,14 @@ static void gpSendModifierKeys(char modifier, int action) {
     double accumulatedMouseDeltaY;
     // Review-9 A-L3: X1 buttons currently held, released on
     // disconnect/dealloc so none sticks on the host.
-    NSUInteger _gpX1PressedMask;
+    // Review-13 A5: per-peripheral — one mouse disconnecting
+    // released (and forgot) another mouse's held buttons.
+    NSMutableDictionary<NSUUID*, NSNumber*>* _gpX1PressedMasks;
+    // Review-13 A7: touches currently down on this view, so
+    // the interaction timer cannot expire under a stationary
+    // held finger (hasUserInteracted alone only covered the
+    // first timer period).
+    NSMutableSet* _gpActiveTouches;
     
     UIResponder* touchHandler;
 
@@ -241,6 +248,11 @@ static void gpSendModifierKeys(char modifier, int action) {
 }
 
 - (void)interactionTimerExpired:(NSTimer *)timer {
+    // Review-13 A7: a finger still down is interaction, however
+    // long it has been stationary.
+    if (_gpActiveTouches.count > 0) {
+        hasUserInteracted = YES;
+    }
     if (!hasUserInteracted) {
         // User has finished touching the screen
         interactionTimer = nil;
@@ -582,6 +594,10 @@ static void gpSendModifierKeys(char modifier, int action) {
 #endif
 
 - (void)touchesBegan:(NSSet *)touches withEvent:(UIEvent *)event {
+    if (_gpActiveTouches == nil) {
+        _gpActiveTouches = [NSMutableSet set];
+    }
+    [_gpActiveTouches unionSet:touches]; // Review-13 A7
     NSSet *remaining = touches;
 #if !TARGET_OS_TV
     NSMutableSet *indirect = [NSMutableSet set];
@@ -760,6 +776,11 @@ static void gpSendModifierKeys(char modifier, int action) {
             if (@available(iOS 14.0, *)) {
                 if ([GCMouse current] != nil) {
                     // We'll handle this with GCMouse. Do nothing here.
+                    // Review-13 A4: GCMouse has taken over — forget
+                    // the indirect mask, or its stale bits made
+                    // the next indirect press/release diff wrong
+                    // (and replayed a phantom held button).
+                    lastMouseButtonMask = 0;
                     return YES;
                 }
             }
@@ -827,6 +848,7 @@ static void gpSendModifierKeys(char modifier, int action) {
                 if (@available(iOS 14.0, *)) {
                     if ([GCMouse current] != nil) {
                         // We'll handle this with GCMouse.
+                        lastMouseButtonMask = 0; // Review-13 A4
                         continue;
                     }
                 }
@@ -913,6 +935,7 @@ static void gpSendModifierKeys(char modifier, int action) {
 }
 
 - (void)touchesEnded:(NSSet *)touches withEvent:(UIEvent *)event {
+    [_gpActiveTouches minusSet:touches]; // Review-13 A7
     Log(LOG_D, @"Touch up");
 
     hasUserInteracted = YES;
@@ -950,6 +973,7 @@ static void gpSendModifierKeys(char modifier, int action) {
 }
 
 - (void)touchesCancelled:(NSSet *)touches withEvent:(UIEvent *)event {
+    [_gpActiveTouches minusSet:touches]; // Review-13 A7
     NSSet *remaining = touches;
 #if !TARGET_OS_TV
     NSMutableSet *indirect = [NSMutableSet set];
@@ -1003,6 +1027,7 @@ static void gpSendModifierKeys(char modifier, int action) {
     if (@available(iOS 14.0, *)) {
         if ([GCMouse current] != nil) {
             // We'll handle this with GCMouse. Do nothing here.
+            lastMouseButtonMask = 0; // Review-13 A4
             return nil;
         }
     }
@@ -1370,30 +1395,119 @@ static void gpSendModifierKeys(char modifier, int action) {
     NSLog(@"Citrix X1 mouse state change: %@ -> %s",
           identifier, isConnected ? "connected" : "disconnected");
     if (!isConnected) {
-        [self gpReleaseX1Buttons]; // Review-9 A-L3
+        [self gpReleaseX1ButtonsForIdentifier:identifier]; // Review-13 A5
     }
 }
 
 // Review-12 A-L3: X1 buttons held before the connection
 // existed were pressed into the void; replay the mask.
+// Review-13 A4: the indirect-pointer (UIKit mouse) mask too —
+// a button held across (re)connect was never re-sent.
 - (void)gpResendHeldMouseButtons {
-    for (int button = BUTTON_LEFT; button <= BUTTON_X2; button++) {
-        if (_gpX1PressedMask & (1u << button)) {
-            LiSendMouseButtonEvent(BUTTON_ACTION_PRESS, button);
+    for (NSNumber* maskNumber in [_gpX1PressedMasks allValues]) {
+        NSUInteger mask = [maskNumber unsignedIntegerValue];
+        for (int button = BUTTON_LEFT; button <= BUTTON_X2; button++) {
+            if (mask & (1u << button)) {
+                LiSendMouseButtonEvent(BUTTON_ACTION_PRESS, button);
+            }
         }
     }
+#if !TARGET_OS_TV
+    if (@available(iOS 14.0, *)) {
+        if ([GCMouse current] != nil) {
+            lastMouseButtonMask = 0; // Review-13 A4: GCMouse owns it
+            return;
+        }
+    }
+    if (lastMouseButtonMask != 0) {
+        for (int i = BUTTON_LEFT; i <= BUTTON_X2; i++) {
+            UIEventButtonMask buttonFlag;
+            switch (i) {
+                case BUTTON_RIGHT:
+                    buttonFlag = UIEventButtonMaskForButtonNumber(2);
+                    break;
+                case BUTTON_MIDDLE:
+                    buttonFlag = UIEventButtonMaskForButtonNumber(3);
+                    break;
+                default:
+                    buttonFlag = UIEventButtonMaskForButtonNumber(i);
+                    break;
+            }
+            if (lastMouseButtonMask & buttonFlag) {
+                LiSendMouseButtonEvent(BUTTON_ACTION_PRESS, i);
+            }
+        }
+    }
+#endif
 }
 
-- (void)gpReleaseX1Buttons {
+- (void)gpReleaseX1ButtonsForIdentifier:(NSUUID*)identifier {
+    NSUInteger mask = [_gpX1PressedMasks[identifier] unsignedIntegerValue];
     for (int button = BUTTON_LEFT; button <= BUTTON_X2; button++) {
-        if (_gpX1PressedMask & (1u << button)) {
+        if (mask & (1u << button)) {
             LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, button);
         }
     }
-    _gpX1PressedMask = 0;
+    [_gpX1PressedMasks removeObjectForKey:identifier];
+}
+
+- (void)gpReleaseX1Buttons {
+    for (NSUUID* identifier in [_gpX1PressedMasks allKeys]) {
+        [self gpReleaseX1ButtonsForIdentifier:identifier];
+    }
+}
+
+// Review-13 A6: teardown invalidates every timer that retains
+// this view or its handlers and releases held input. The
+// interaction timer, the touch handlers' drag/long-press
+// timers and the OSC pulse timers otherwise fired after the
+// stream ended — pressing buttons into the next session.
+- (void)gpTeardown {
+    [interactionTimer invalidate];
+    interactionTimer = nil;
+    if ([touchHandler respondsToSelector:@selector(gpInvalidateTimers)]) {
+        [(id)touchHandler gpInvalidateTimers];
+    }
+#if !TARGET_OS_TV
+    [onScreenControls gpInvalidatePulseTimers];
+    // Indirect mouse buttons held at teardown.
+    if (lastMouseButtonMask != 0) {
+        for (int i = BUTTON_LEFT; i <= BUTTON_X2; i++) {
+            UIEventButtonMask buttonFlag;
+            switch (i) {
+                case BUTTON_RIGHT:
+                    buttonFlag = UIEventButtonMaskForButtonNumber(2);
+                    break;
+                case BUTTON_MIDDLE:
+                    buttonFlag = UIEventButtonMaskForButtonNumber(3);
+                    break;
+                default:
+                    buttonFlag = UIEventButtonMaskForButtonNumber(i);
+                    break;
+            }
+            if (lastMouseButtonMask & buttonFlag) {
+                LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, i);
+            }
+        }
+        lastMouseButtonMask = 0;
+    }
+#endif
+    [self gpReleaseX1Buttons];
+    if ([x1mouse respondsToSelector:@selector(stop)]) {
+        [x1mouse stop];
+    }
+    // Toolbar modifier toggles held at teardown.
+    for (NSNumber* keyCode in keysDown) {
+        LiSendKeyboardEvent([keyCode shortValue], KEY_ACTION_UP, 0);
+    }
+    [keysDown removeAllObjects];
+    [_gpActiveTouches removeAllObjects];
+    [_gpStylusTouches removeAllObjects];
+    [_gpNormalPencilTouches removeAllObjects];
 }
 
 - (void)dealloc {
+    [interactionTimer invalidate]; // Review-13 A6
     [self gpReleaseX1Buttons]; // Review-9 A-L3
 }
 
@@ -1429,17 +1543,24 @@ static void gpSendModifierKeys(char modifier, int action) {
 
 - (void)mouseDownWithIdentifier:(NSUUID * _Nonnull)identifier button:(enum X1MouseButton)button {
     int hostButton = [self buttonFromX1ButtonCode:button];
-    if (hostButton >= 0) {
-        _gpX1PressedMask |= (1u << hostButton); // Review-9 A-L3
+    if (hostButton < 0) {
+        return; // Review-13 A5: never send button -1
     }
+    if (_gpX1PressedMasks == nil) {
+        _gpX1PressedMasks = [NSMutableDictionary dictionary];
+    }
+    NSUInteger mask = [_gpX1PressedMasks[identifier] unsignedIntegerValue];
+    _gpX1PressedMasks[identifier] = @(mask | (1u << hostButton));
     LiSendMouseButtonEvent(BUTTON_ACTION_PRESS, hostButton);
 }
 
 - (void)mouseUpWithIdentifier:(NSUUID * _Nonnull)identifier button:(enum X1MouseButton)button {
     int hostButton = [self buttonFromX1ButtonCode:button];
-    if (hostButton >= 0) {
-        _gpX1PressedMask &= ~(1u << hostButton); // Review-9 A-L3
+    if (hostButton < 0) {
+        return; // Review-13 A5
     }
+    NSUInteger mask = [_gpX1PressedMasks[identifier] unsignedIntegerValue];
+    _gpX1PressedMasks[identifier] = @(mask & ~(1u << hostButton));
     LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, hostButton);
 }
 

@@ -544,6 +544,9 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
 /// already added it to DiscoveryManager's queue, so this only
 /// persists it and merges it into the visible list.
 - (void)adoptScannedHost:(TemporaryHost *)host {
+    if (host.uuid.length == 0) {
+        return; // Review-13 B-L3: unmatchable, unpersistable
+    }
     dispatch_async(dispatch_get_main_queue(), ^{
         DataManager *dataMan = [[DataManager alloc] init];
         [dataMan updateHost:host];
@@ -648,6 +651,7 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
     if (!skipFastPath
         && host.state == StateOnline
         && host.pairState == PairStatePaired
+        && host.serverCert.length > 0 // Review-13 B-M1
         && host.appList.count > 0) {
         [self fetchAppListForHost:host];
         return;
@@ -831,7 +835,7 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
             [self postHostsChanged];
         });
 
-        if (host.pairState == PairStatePaired) {
+        if (host.pairState == PairStatePaired && host.serverCert.length > 0) {
             Log(LOG_I, @"Already Paired");
             [self fetchAppListForHost:host];
         }
@@ -1070,6 +1074,20 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
         // (upstream applies it to its selected host; v1.2 shipped a
         // bug doing exactly that when the two differed).
         TemporaryHost *host = self->_pairingHost ?: self->_selectedHost;
+        if (host != nil && serverCert.length == 0) {
+            // Review-13 B-M1: success with no cert is not
+            // paired — nothing to pin, HTTPS would be unverified.
+            host.pairState = PairStateUnpaired;
+            self->_pairingInProgress = NO;
+            self->_pairingHost = nil;
+            self->_pairingPINWindowEnd = nil;
+            [self->_discMan startDiscovery];
+            if (self.onPairingResult) {
+                self.onPairingResult(NO, @"Pairing didn't finish — the PC sent no certificate. Try pairing again.");
+            }
+            [self postHostsChanged];
+            return;
+        }
         if (host != nil) {
             host.serverCert = serverCert;
             host.pairState = PairStatePaired;
@@ -1137,6 +1155,19 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
         self->_pairingInProgress = NO;
         self->_pairingHost = nil;
         self->_pairingPINWindowEnd = nil; // GP v2.7 (C-15)
+        if (host != nil && host.serverCert.length == 0) {
+            // Review-13 B-M1: server thinks we're paired but we
+            // hold no pinned cert — report unpaired so the user
+            // pairs again instead of streaming unverified.
+            host.pairState = PairStateUnpaired;
+            self->_pairingCancelled = NO;
+            [self->_discMan startDiscovery];
+            if (self.onPairingResult) {
+                self.onPairingResult(NO, @"This phone has no saved certificate for your PC, so it needs to pair again. Tap Pair and enter the new PIN.");
+            }
+            [self postHostsChanged];
+            return;
+        }
         // GP v2.6 (B-30): mirror the sibling exits — a stale
         // cancelled flag from an earlier attempt must not survive
         // into the next one, and screens are told the outcome
@@ -1157,6 +1188,9 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
 #pragma mark - App list (upstream: alreadyPaired + updateApplist:forHost:)
 
 - (void)fetchAppListForHost:(TemporaryHost *)host {
+    if (host == nil || host.serverCert.length == 0) {
+        return; // Review-13 B-M1: applist is pinned HTTPS
+    }
     // GP v2.5 (A-11): coalesce concurrent app-list fetches per host.
     // GP v2.6 (B-33): the coalescing check now comes FIRST — in v2.5
     // the cached-list block below ran before it, so every coalesced
@@ -1476,7 +1510,14 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
               completion:(void (^)(BOOL, NSString *))completion {
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
         [self->_discMan discoverHost:address withCallback:^(TemporaryHost *host, NSString *error) {
-            if (host != nil) {
+            if (host != nil && host.uuid.length == 0) {
+                // Review-13 B-L3: never report success for a
+                // host that cannot be persisted/matched.
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    completion(NO, @"That address answered, but didn't identify itself as a Sunshine PC. Check Sunshine is running there, then try again.");
+                });
+            }
+            else if (host != nil) {
                 dispatch_async(dispatch_get_main_queue(), ^{
                     // GP: persist now; upstream relies on the
                     // discovery worker's next poll to save it.
@@ -1710,7 +1751,10 @@ launchGeneration:(NSNumber *)launchGeneration
 /// Upstream prepareToStreamApp:, verbatim apart from building and
 /// returning a local configuration instead of setting an ivar.
 - (StreamConfiguration *)streamConfigForApp:(TemporaryApp *)app {
-    if (app.host == nil) {
+    // Review-13 B-M1: no cert / address / app id, no stream —
+    // a nil cert config streamed with unverified TLS.
+    if (app.host == nil || app.host.serverCert.length == 0
+        || app.host.activeAddress.length == 0 || app.id.length == 0) {
         return nil;
     }
     // GP v2.6 (B-28): a missing settings record must fail the

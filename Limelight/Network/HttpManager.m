@@ -23,6 +23,84 @@
 #define LONG_TIMEOUT_SEC 60
 #define EXTRA_LONG_TIMEOUT_SEC 180
 
+// Review-13 B-M2: per-request streaming delegate. The old
+// completion-handler task buffered the WHOLE body before the
+// 16 MB cap was checked (a hostile/broken server could exhaust
+// memory first), and the semaphore wait was FOREVER — the
+// request timeout is an idle timeout, so a trickling server
+// reset it indefinitely and wedged the caller. This delegate
+// accumulates with a hard cap (cancelling the moment it is
+// exceeded, or on an over-cap Content-Length), and the caller
+// waits against an overall deadline.
+@interface GPHttpTaskDelegate : NSObject <NSURLSessionDataDelegate>
+@property (nonatomic, strong) NSMutableData *data;
+@property (nonatomic, strong) NSError *error;
+@property (nonatomic) NSInteger httpStatusCode;
+@property (nonatomic, copy) NSString *httpStatusMessage;
+@property (nonatomic, strong) dispatch_semaphore_t done;
+@property (nonatomic, weak) HttpManager *manager;
+@end
+
+@implementation GPHttpTaskDelegate
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _data = [NSMutableData data];
+        _httpStatusCode = -1;
+        _done = dispatch_semaphore_create(0);
+    }
+    return self;
+}
+- (void)URLSession:(NSURLSession *)session
+          dataTask:(NSURLSessionDataTask *)dataTask
+didReceiveResponse:(NSURLResponse *)response
+ completionHandler:(void (^)(NSURLSessionResponseDisposition))completionHandler {
+    if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
+        self.httpStatusCode = [(NSHTTPURLResponse *)response statusCode];
+        self.httpStatusMessage = [NSHTTPURLResponse localizedStringForStatusCode:self.httpStatusCode];
+    }
+    if (response.expectedContentLength > 16 * 1024 * 1024) {
+        self.error = [NSError errorWithDomain:NSURLErrorDomain
+                                         code:NSURLErrorDataLengthExceedsMaximum
+                                     userInfo:nil];
+        completionHandler(NSURLSessionResponseCancel);
+        return;
+    }
+    completionHandler(NSURLSessionResponseAllow);
+}
+- (void)URLSession:(NSURLSession *)session
+          dataTask:(NSURLSessionDataTask *)dataTask
+    didReceiveData:(NSData *)data {
+    if (self.data.length + data.length > 16 * 1024 * 1024) {
+        self.error = [NSError errorWithDomain:NSURLErrorDomain
+                                         code:NSURLErrorDataLengthExceedsMaximum
+                                     userInfo:nil];
+        [dataTask cancel];
+        return;
+    }
+    [self.data appendData:data];
+}
+- (void)URLSession:(NSURLSession *)session
+              task:(NSURLSessionTask *)task
+didCompleteWithError:(NSError *)error {
+    if (error != nil && self.error == nil) {
+        self.error = error;
+    }
+    dispatch_semaphore_signal(self.done);
+}
+- (void)URLSession:(NSURLSession *)session
+didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
+ completionHandler:(void (^)(NSURLSessionAuthChallengeDisposition, NSURLCredential *))completionHandler {
+    HttpManager *manager = self.manager;
+    if (manager != nil) {
+        [manager URLSession:session didReceiveChallenge:challenge
+          completionHandler:completionHandler];
+    } else {
+        completionHandler(NSURLSessionAuthChallengePerformDefaultHandling, nil);
+    }
+}
+@end
+
 @implementation HttpManager {
     NSString* _urlSafeHostName;
     NSString* _baseHTTPURL;
@@ -131,54 +209,50 @@
         return;
     }
 
-    __block NSData* requestResp = nil;
-    __block NSError* respError = nil;
-    __block NSInteger httpStatusCode = -1;
-    __block NSString* httpStatusMessage = nil;
-    __block dispatch_semaphore_t requestLock = dispatch_semaphore_create(0);
+    NSData* requestResp = nil;
+    NSError* respError = nil;
+    NSInteger httpStatusCode = -1;
+    NSString* httpStatusMessage = nil;
     
     // Review-12 B-L9: log only scheme/host/path — the full URL
     // carries salt, pairing secret and rikey.
     Log(LOG_D, @"Making Request: %@://%@%@",
         request.request.URL.scheme, request.request.URL.host, request.request.URL.path);
-    NSURLSession* urlSession = [NSURLSession sessionWithConfiguration:[NSURLSessionConfiguration ephemeralSessionConfiguration] delegate:self delegateQueue:nil];
-    [[urlSession dataTaskWithRequest:request.request completionHandler:^(NSData * __nullable data, NSURLResponse * __nullable response, NSError * __nullable error) {
-        
-        if (error != NULL) {
-            Log(LOG_D, @"Connection error: %@", error);
-            respError = error;
-        }
-        else {
-            if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
-                httpStatusCode = [(NSHTTPURLResponse*)response statusCode];
-                httpStatusMessage = [NSHTTPURLResponse localizedStringForStatusCode:httpStatusCode];
-            }
-            Log(LOG_D, @"Received response: %@", response);
+    GPHttpTaskDelegate *taskDelegate = [[GPHttpTaskDelegate alloc] init];
+    taskDelegate.manager = self;
+    NSURLSession* urlSession = [NSURLSession sessionWithConfiguration:[NSURLSessionConfiguration ephemeralSessionConfiguration] delegate:taskDelegate delegateQueue:nil];
+    NSURLSessionDataTask *task = [urlSession dataTaskWithRequest:request.request];
+    [task resume];
 
-            // Review-12 B-L11: cap the body. An unbounded
-            // response was copied, XML-parsed and (for box art)
-            // written to disk at whatever size the server sent.
-            if (data != NULL && data.length > 16 * 1024 * 1024) {
-                Log(LOG_W, @"Response body too large: %lu bytes", (unsigned long)data.length);
-                respError = [NSError errorWithDomain:NSURLErrorDomain
-                                                code:NSURLErrorDataLengthExceedsMaximum
-                                            userInfo:nil];
-            }
-            else if (data != NULL) {
-                if ([[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] != nil) {
-                    requestResp = [HttpManager fixXmlVersion:data];
-                } else {
-                    requestResp = data;
-                }
-            }
+    // Review-13 B-M2: overall deadline — the request timeout
+    // plus a small grace for connect/TLS, never forever.
+    NSTimeInterval deadline = request.request.timeoutInterval + 5;
+    if (deadline < 10) {
+        deadline = 10;
+    }
+    long waitResult = dispatch_semaphore_wait(taskDelegate.done,
+        dispatch_time(DISPATCH_TIME_NOW, (int64_t)(deadline * NSEC_PER_SEC)));
+    if (waitResult != 0) {
+        Log(LOG_W, @"Request exceeded overall deadline of %.0fs", deadline);
+        [task cancel];
+        respError = [NSError errorWithDomain:NSURLErrorDomain
+                                        code:NSURLErrorTimedOut
+                                    userInfo:nil];
+    } else if (taskDelegate.error != nil) {
+        respError = taskDelegate.error;
+        Log(LOG_D, @"Connection error: %@", respError);
+    } else {
+        httpStatusCode = taskDelegate.httpStatusCode;
+        httpStatusMessage = taskDelegate.httpStatusMessage;
+        NSData *data = taskDelegate.data;
+        if ([[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] != nil) {
+            requestResp = [HttpManager fixXmlVersion:data];
+        } else {
+            requestResp = data;
         }
-        
-        dispatch_semaphore_signal(requestLock);
-    }] resume];
-    
-    dispatch_semaphore_wait(requestLock, DISPATCH_TIME_FOREVER);
+    }
     [urlSession invalidateAndCancel];
-    
+
     if (!respError && request.response) {
         [request.response populateWithData:requestResp];
 
@@ -207,10 +281,10 @@
         }
     }
     else if (respError && [respError code] == NSURLErrorServerCertificateUntrusted) {
-        // We must have a pinned cert for HTTPS. If we fail, it must be due to
-        // a non-matching cert, not because we had no cert at all.
-        assert(_serverCert != nil);
-        
+        // Review-13 B-L6: no assert (an empty/missing pinned
+        // cert is exactly how this happens), and the response
+        // gets a real status — it used to stay 0 with no
+        // message, so screens showed a blank failure.
         if (request.fallbackRequest) {
             // This will fall back to HTTP on serverinfo queries to allow us to pair again
             // and get the server cert updated.
@@ -219,6 +293,10 @@
             request.fallbackError = 0;
             request.fallbackRequest = NULL;
             [self executeRequestSynchronously:request];
+        } else if (request.response) {
+            request.response.statusCode = [respError code];
+            request.response.statusMessage =
+                @"The PC's certificate doesn't match the one saved when you paired. If you reinstalled Sunshine, remove this PC and pair again.";
         }
     }
     else if (respError && request.response) {
@@ -306,7 +384,7 @@
 }
 
 - (NSURLRequest *)newServerInfoRequest:(bool)fastFail {
-    if (_serverCert == nil) {
+    if (_serverCert.length == 0) { // Review-13 B-M1/L6
         // Use HTTP if the cert is not pinned yet
         return [self newHttpServerInfoRequest:fastFail];
     }
@@ -456,7 +534,7 @@
         
         // Review-8: CFEqual with a NULL pinned cert crashes; no
         // pinned cert is simply a mismatch.
-        if (_serverCert == nil
+        if (_serverCert.length == 0
             || !CFEqual(actualCertData, (__bridge CFDataRef)_serverCert)) {
             Log(LOG_E, @"Server certificate mismatch");
             CFRelease(actualCertData);

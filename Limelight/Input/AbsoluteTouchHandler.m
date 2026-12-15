@@ -47,6 +47,19 @@
     return self;
 }
 
+// Review-13 A6: teardown — kill the long-press timer (it
+// retains this handler and would press the right button
+// after the stream ended) and release held buttons.
+- (void)gpInvalidateTimers {
+    [longPressTimer invalidate];
+    longPressTimer = nil;
+    if ([_gpActiveTouches count] > 0) {
+        LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_LEFT);
+        LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_RIGHT);
+    }
+    [_gpActiveTouches removeAllObjects];
+}
+
 - (void)onLongPressStart:(NSTimer*)timer {
     // Raise the left click and start a right click
     LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_LEFT);

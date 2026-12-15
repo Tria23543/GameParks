@@ -201,7 +201,7 @@ final class GPPairingViewController: UIViewController {
         pinLabel.text = pin
         pinLabel.isHidden = false
         tryAgainButton.isHidden = true
-        messageLabel.text = "Enter this PIN in the Sunshine web UI on your PC. Pairing finishes by itself once you do."
+        messageLabel.text = "On your PC, open Sunshine, go to its PIN page, and enter this PIN. Pairing finishes by itself once you do." // Review-13 B-L19
         // A-52: if nothing comes back, say so and offer a retry.
         pinTimeoutWorkItem?.cancel()
         let workItem = DispatchWorkItem { [weak self] in

@@ -403,6 +403,11 @@
     }
     GPStreamPanelViewController *panel = [[GPStreamPanelViewController alloc] init];
     panel.delegate = self;
+    // Review-13 B-L17: the panel stages from the running
+    // stream's config, not whatever settings say now.
+    panel.runningWidth = self.streamConfig.width;
+    panel.runningHeight = self.streamConfig.height;
+    panel.runningBitrateKbps = self.streamConfig.bitRate;
     panel.modalPresentationStyle = UIModalPresentationOverFullScreen;
     panel.modalTransitionStyle = UIModalTransitionStyleCrossDissolve;
     [self presentViewController:panel animated:YES completion:nil];
@@ -647,6 +652,7 @@
     // Only cleanup when we're being destroyed
     if (parent == nil) {
         _gpTornDown = YES; // Review-4 A-M7
+        [_streamView gpTeardown]; // Review-13 A6
         [_controllerSupport cleanup];
         [UIApplication sharedApplication].idleTimerDisabled = NO;
         [_streamMan stopStream];

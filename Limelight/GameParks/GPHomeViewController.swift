@@ -105,7 +105,12 @@ final class GPHomeViewController: GPBaseViewController {
         dynamicStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
         let session = GPSessionController.shared()
 
-        guard let host = session.selectedHost ?? session.hosts.first else {
+        // Review-13 B-L11: the selection must still be a known
+        // host — a removed PC kept rendering (and opening) here.
+        let selected = session.selectedHost.flatMap { sel in
+            session.hosts.first(where: { $0 === sel || (!(sel.uuid?.isEmpty ?? true) && $0.uuid == sel.uuid) })
+        }
+        guard let host = selected ?? session.hosts.first else {
             renderingHost = nil
             dynamicStack.addArrangedSubview(searchingView())
             return
@@ -419,10 +424,10 @@ final class GPHomeViewController: GPBaseViewController {
     @objc private func hostCardTapped() {
         // B-16: open the host the card displays (the rendering
         // host, A-74), not whatever is selected at tap time.
-        guard let host = renderingHost ?? GPSessionController.shared().selectedHost
-                ?? GPSessionController.shared().hosts.first else { return }
+        // Review-13 B-L11: …provided it is still a known host.
+        guard let host = currentHost() else { return }
         GPSessionController.shared().selectHost(host)
-        navigationController?.pushViewController(GPHostViewController(host: host), animated: true)
+        gpPushOnce(GPHostViewController(host: host)) // Review-13 B-L10
     }
 
     @objc private func openSelectedHostPage() {
@@ -436,20 +441,20 @@ final class GPHomeViewController: GPBaseViewController {
               let key = sender.appKey ?? heroAppKey,
               let app = GPCatalog.sortedApps(for: host).first(where: { GPCatalog.appKey(host: host, app: $0) == key })
         else { return }
-        navigationController?.pushViewController(GPGameViewController(host: host, app: app), animated: true)
+        gpPushOnce(GPGameViewController(host: host, app: app)) // Review-13 B-L10
     }
 
     @objc private func desktopCardTapped() {
         guard let host = currentHost(),
               let desktop = GPCatalog.sortedApps(for: host).first(where: { GPCatalog.isDesktop($0) }) else { return }
-        navigationController?.pushViewController(GPGameViewController(host: host, app: desktop), animated: true)
+        gpPushOnce(GPGameViewController(host: host, app: desktop)) // Review-13 B-L10
     }
 
     @objc private func posterTapped(_ sender: GPPosterView) {
         guard let host = currentHost(), let key = sender.appKey,
               let app = GPCatalog.sortedApps(for: host).first(where: { GPCatalog.appKey(host: host, app: $0) == key })
         else { return }
-        navigationController?.pushViewController(GPGameViewController(host: host, app: app), animated: true)
+        gpPushOnce(GPGameViewController(host: host, app: app)) // Review-13 B-L10
     }
 
     @objc private func seeAllTapped(_ sender: GPPosterView) {
@@ -480,7 +485,17 @@ final class GPHomeViewController: GPBaseViewController {
 
     private func currentHost() -> TemporaryHost? {
         // A-74: resolve taps against the rendering host.
-        if let renderingHost = renderingHost { return renderingHost }
-        return GPSessionController.shared().selectedHost ?? GPSessionController.shared().hosts.first
+        // Review-13 B-L11: re-resolve against the live list —
+        // a host removed since rendering must not open, play
+        // or fetch; the session's instance wins on a UUID match.
+        let hosts = GPSessionController.shared().hosts
+        if let renderingHost = renderingHost {
+            return hosts.first(where: { $0 === renderingHost
+                || (!(renderingHost.uuid?.isEmpty ?? true) && $0.uuid == renderingHost.uuid) })
+        }
+        let selected = GPSessionController.shared().selectedHost
+        return hosts.first(where: { $0 === selected
+            || (!((selected?.uuid)?.isEmpty ?? true) && $0.uuid == selected?.uuid) })
+            ?? hosts.first
     }
 }

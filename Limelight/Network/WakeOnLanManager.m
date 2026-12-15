@@ -76,99 +76,72 @@ static const int dynamicPorts[numDynamicPorts] = {
     // Review-12 B-L5: success means a packet actually went out.
     BOOL sentAny = NO;
 
-    for (int i = 0; i < 5; i++) {
-        NSString* address;
-        struct addrinfo hints, *res, *curr;
-        
-        // try all ip addresses
-        if (i == 0 && host.localAddress != nil) {
-            address = host.localAddress;
-        } else if (i == 1 && host.externalAddress != nil) {
-            address = host.externalAddress;
-        } else if (i == 2 && host.address != nil) {
-            address = host.address;
-        } else if (i == 3 && host.ipv6Address != nil) {
-            address = host.ipv6Address;
-        } else if (i == 4) {
-            address = @"255.255.255.255";
-        } else {
-            // Requested address wasn't present
+    // Review-13 B-L13: literal IPs only, parsed with
+    // inet_pton. getaddrinfo ran synchronously per address
+    // on the caller's thread — the Wake button and
+    // Connecting's wake step are on the UI thread, and a
+    // hostname lookup for a sleeping PC could hang the
+    // interface for seconds (and would not resolve anyway).
+    NSArray<NSString*> *candidates = @[
+        host.localAddress ?: @"", host.externalAddress ?: @"",
+        host.address ?: @"", host.ipv6Address ?: @"",
+        host.activeAddress ?: @"", @"255.255.255.255"];
+    for (NSString* address in candidates) {
+        if (address.length == 0) {
             continue;
         }
-        
-        // Get the raw address and base port from the address+port string
         NSString* rawAddress = [Utils addressPortStringToAddress:address];
         unsigned short basePort = [Utils addressPortStringToPort:address];
-        
-        memset(&hints, 0, sizeof(hints));
-        hints.ai_family = AF_UNSPEC;
-        hints.ai_flags = AI_ADDRCONFIG;
-        if (getaddrinfo([rawAddress UTF8String], NULL, &hints, &res) != 0 || res == NULL) {
-            // Failed to resolve address
-            Log(LOG_E, @"Failed to resolve WOL address");
+        NSString *literal = [rawAddress stringByTrimmingCharactersInSet:
+            [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        NSRange zone = [literal rangeOfString:@"%"];
+        if (zone.location != NSNotFound) {
+            literal = [literal substringToIndex:zone.location];
+        }
+        struct sockaddr_storage addr;
+        memset(&addr, 0, sizeof(addr));
+        socklen_t addrLen = 0;
+        struct sockaddr_in *v4 = (struct sockaddr_in *)&addr;
+        struct sockaddr_in6 *v6 = (struct sockaddr_in6 *)&addr;
+        if (inet_pton(AF_INET, [literal UTF8String], &v4->sin_addr) == 1) {
+            v4->sin_family = AF_INET;
+            addrLen = sizeof(struct sockaddr_in);
+        } else if (inet_pton(AF_INET6, [literal UTF8String], &v6->sin6_addr) == 1) {
+            v6->sin6_family = AF_INET6;
+            addrLen = sizeof(struct sockaddr_in6);
+        } else {
+            continue; // hostname or junk: skip, never resolve
+        }
+        int wolSocket = socket(addr.ss_family, SOCK_DGRAM, IPPROTO_UDP);
+        if (wolSocket < 0) {
             continue;
         }
-        
-        // Try all addresses that this DNS name resolves to. We have
-        // to create a new socket each time because the addresses
-        // may be different address families.
-        for (curr = res; curr != NULL; curr = curr->ai_next) {
-            int wolSocket;
-            int val;
-            
-            wolSocket = socket(curr->ai_family, SOCK_DGRAM, IPPROTO_UDP);
-            if (wolSocket < 0) {
-                Log(LOG_E, @"Failed to create WOL socket");
+        int val = 1;
+        setsockopt(wolSocket, SOL_SOCKET, SO_BROADCAST, &val, sizeof(val));
+        for (int j = 0; j < numStaticPorts; j++) {
+            [WakeOnLanManager populateAddress:&addr withPort:staticPorts[j]];
+            long err = sendto(wolSocket, [wolPayload bytes],
+                              [wolPayload length], 0,
+                              (struct sockaddr*)&addr, addrLen);
+            if (err == (long)[wolPayload length]) {
+                sentAny = YES;
+            }
+        }
+        for (int j = 0; j < numDynamicPorts; j++) {
+            int portValue = ((int)dynamicPorts[j] - 47989) + basePort;
+            if (portValue < 1 || portValue > 65535) {
                 continue;
             }
-            
-            val = 1;
-            setsockopt(wolSocket, SOL_SOCKET, SO_BROADCAST, &val, sizeof(val));
-            
-            struct sockaddr_storage addr;
-            memset(&addr, 0, sizeof(addr));
-            memcpy(&addr, curr->ai_addr, curr->ai_addrlen);
-            
-            for (int j = 0; j < numStaticPorts; j++) {
-                [WakeOnLanManager populateAddress:&addr withPort:staticPorts[j]];
-                long err = sendto(wolSocket,
-                                 [wolPayload bytes],
-                                 [wolPayload length],
-                                 0,
-                                 (struct sockaddr*)&addr,
-                                 curr->ai_addrlen);
-                if (err == (long)[wolPayload length]) {
-                    sentAny = YES;
-                }
-                Log(LOG_I, @"Sending WOL packet to port %u returned: %ld", staticPorts[j], err);
+            [WakeOnLanManager populateAddress:&addr
+                                     withPort:(unsigned short)portValue];
+            long err = sendto(wolSocket, [wolPayload bytes],
+                              [wolPayload length], 0,
+                              (struct sockaddr*)&addr, addrLen);
+            if (err == (long)[wolPayload length]) {
+                sentAny = YES;
             }
-            
-            for (int j = 0; j < numDynamicPorts; j++) {
-                // Offset the WoL dynamic ports by the base port.
-                // Review-12 B-L5: clamp — a base port near either
-                // end wrapped the unsigned short to a wrong port.
-                int portValue = ((int)dynamicPorts[j] - 47989) + basePort;
-                if (portValue < 1 || portValue > 65535) {
-                    continue;
-                }
-                unsigned short port = (unsigned short)portValue;
-                
-                [WakeOnLanManager populateAddress:&addr withPort:port];
-                long err = sendto(wolSocket,
-                                 [wolPayload bytes],
-                                 [wolPayload length],
-                                 0,
-                                 (struct sockaddr*)&addr,
-                                 curr->ai_addrlen);
-                if (err == (long)[wolPayload length]) {
-                    sentAny = YES;
-                }
-                Log(LOG_I, @"Sending WOL packet to port %u returned: %ld", port, err);
-            }
-            
-            close(wolSocket);
         }
-        freeaddrinfo(res);
+        close(wolSocket);
     }
     return sentAny; // Review-12 B-L5
 }

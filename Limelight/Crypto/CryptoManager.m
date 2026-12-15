@@ -45,53 +45,58 @@ static NSData* p12 = nil;
 }
 
 - (NSData*) aesEncrypt:(NSData*)data withKey:(NSData*)key {
-    EVP_CIPHER_CTX* cipher;
-    int ciphertextLen;
-
-    cipher = EVP_CIPHER_CTX_new();
-
-    EVP_EncryptInit(cipher, EVP_aes_128_ecb(), [key bytes], NULL);
-    EVP_CIPHER_CTX_set_padding(cipher, 0);
-
+    // Review-13 B-L7: NULL ctx / failed init / wrong key or
+    // data length fed straight into Update (assert-only check,
+    // compiled out in Release) produced garbage pairing data.
+    if (key.length != 16 || data.length == 0 || data.length % 16 != 0
+        || data.length > INT_MAX) {
+        return nil;
+    }
+    EVP_CIPHER_CTX* cipher = EVP_CIPHER_CTX_new();
+    if (cipher == NULL) {
+        return nil;
+    }
     NSMutableData* ciphertext = [NSMutableData dataWithLength:[data length]];
-    EVP_EncryptUpdate(cipher,
-                      [ciphertext mutableBytes],
-                      &ciphertextLen,
-                      [data bytes],
-                      (int)[data length]);
-    assert(ciphertextLen == [ciphertext length]);
-
+    int ciphertextLen = 0;
+    BOOL ok = EVP_EncryptInit(cipher, EVP_aes_128_ecb(), [key bytes], NULL) == 1
+        && EVP_CIPHER_CTX_set_padding(cipher, 0) == 1
+        && EVP_EncryptUpdate(cipher, [ciphertext mutableBytes], &ciphertextLen,
+                             [data bytes], (int)[data length]) == 1
+        && ciphertextLen == (int)[ciphertext length];
     EVP_CIPHER_CTX_free(cipher);
-    
-    return ciphertext;
+    return ok ? ciphertext : nil;
 }
 
 - (NSData*) aesDecrypt:(NSData*)data withKey:(NSData*)key {
-    EVP_CIPHER_CTX* cipher;
-    int plaintextLen;
-
-    cipher = EVP_CIPHER_CTX_new();
-
-    EVP_DecryptInit(cipher, EVP_aes_128_ecb(), [key bytes], NULL);
-    EVP_CIPHER_CTX_set_padding(cipher, 0);
-
+    if (key.length != 16 || data.length == 0 || data.length % 16 != 0
+        || data.length > INT_MAX) {
+        return nil; // Review-13 B-L7: see aesEncrypt
+    }
+    EVP_CIPHER_CTX* cipher = EVP_CIPHER_CTX_new();
+    if (cipher == NULL) {
+        return nil;
+    }
     NSMutableData* plaintext = [NSMutableData dataWithLength:[data length]];
-    EVP_DecryptUpdate(cipher,
-                      [plaintext mutableBytes],
-                      &plaintextLen,
-                      [data bytes],
-                      (int)[data length]);
-    assert(plaintextLen == [plaintext length]);
-
+    int plaintextLen = 0;
+    BOOL ok = EVP_DecryptInit(cipher, EVP_aes_128_ecb(), [key bytes], NULL) == 1
+        && EVP_CIPHER_CTX_set_padding(cipher, 0) == 1
+        && EVP_DecryptUpdate(cipher, [plaintext mutableBytes], &plaintextLen,
+                             [data bytes], (int)[data length]) == 1
+        && plaintextLen == (int)[plaintext length];
     EVP_CIPHER_CTX_free(cipher);
-    
-    return plaintext;
+    return ok ? plaintext : nil;
 }
 
 + (NSData*) pemToDer:(NSData*)pemCertBytes {
     X509* x509;
     
+    if (pemCertBytes.length == 0 || pemCertBytes.length > INT_MAX) {
+        return nil; // Review-13 B-L7
+    }
     BIO* bio = BIO_new_mem_buf([pemCertBytes bytes], (int)[pemCertBytes length]);
+    if (bio == NULL) {
+        return nil;
+    }
     x509 = PEM_read_bio_X509(bio, NULL, NULL, NULL);
     BIO_free(bio);
 
@@ -104,12 +109,19 @@ static NSData* p12 = nil;
     }
 
     bio = BIO_new(BIO_s_mem());
-    i2d_X509_bio(bio, x509);
+    if (bio == NULL || i2d_X509_bio(bio, x509) <= 0) {
+        BIO_free(bio);
+        X509_free(x509);
+        return nil; // Review-13 B-L7
+    }
     X509_free(x509);
 
-    BUF_MEM* mem;
+    BUF_MEM* mem = NULL;
     BIO_get_mem_ptr(bio, &mem);
-    
+    if (mem == NULL || mem->data == NULL || mem->length == 0) {
+        BIO_free(bio);
+        return nil;
+    }
     NSData* ret = [[NSData alloc] initWithBytes:mem->data length:mem->length];
     BIO_free(bio);
     
@@ -129,11 +141,15 @@ static NSData* p12 = nil;
     }
     
     EVP_PKEY* pubKey = X509_get_pubkey(x509);
-    EVP_MD_CTX *mdctx = NULL;
-    mdctx = EVP_MD_CTX_create();
-    EVP_DigestVerifyInit(mdctx, NULL, EVP_sha256(), NULL, pubKey);
-    EVP_DigestVerifyUpdate(mdctx, [data bytes], [data length]);
-    int result = EVP_DigestVerifyFinal(mdctx, (unsigned char*)[signature bytes], [signature length]);
+    EVP_MD_CTX *mdctx = EVP_MD_CTX_create();
+    // Review-13 B-L7: NULL pubkey/ctx and failed init/update
+    // must fail verification, not crash or pass by accident.
+    int result = 0;
+    if (pubKey != NULL && mdctx != NULL && data.length > 0 && signature.length > 0
+        && EVP_DigestVerifyInit(mdctx, NULL, EVP_sha256(), NULL, pubKey) == 1
+        && EVP_DigestVerifyUpdate(mdctx, [data bytes], [data length]) == 1) {
+        result = EVP_DigestVerifyFinal(mdctx, (unsigned char*)[signature bytes], [signature length]);
+    }
     
     X509_free(x509);
     EVP_PKEY_free(pubKey);
@@ -155,14 +171,21 @@ static NSData* p12 = nil;
         return NULL;
     }
     
-    EVP_MD_CTX *mdctx = NULL;
-    mdctx = EVP_MD_CTX_create();
-    EVP_DigestSignInit(mdctx, NULL, EVP_sha256(), NULL, pkey);
-    EVP_DigestSignUpdate(mdctx, [data bytes], [data length]);
-    size_t slen;
-    EVP_DigestSignFinal(mdctx, NULL, &slen);
-    unsigned char* signature = malloc(slen);
-    int result = EVP_DigestSignFinal(mdctx, signature, &slen);
+    EVP_MD_CTX *mdctx = EVP_MD_CTX_create();
+    // Review-13 B-L7: checked init/update/length/malloc — an
+    // uninitialised slen sized the malloc on failure.
+    size_t slen = 0;
+    unsigned char* signature = NULL;
+    int result = 0;
+    if (mdctx != NULL && data.length > 0
+        && EVP_DigestSignInit(mdctx, NULL, EVP_sha256(), NULL, pkey) == 1
+        && EVP_DigestSignUpdate(mdctx, [data bytes], [data length]) == 1
+        && EVP_DigestSignFinal(mdctx, NULL, &slen) == 1 && slen > 0) {
+        signature = malloc(slen);
+        if (signature != NULL) {
+            result = EVP_DigestSignFinal(mdctx, signature, &slen);
+        }
+    }
     
     EVP_PKEY_free(pkey);
     EVP_MD_CTX_destroy(mdctx);
@@ -309,6 +332,11 @@ static NSData* p12 = nil;
     X509_get0_signature(&asnSignature, NULL, x509);
 #endif
     
+    if (asnSignature == NULL || asnSignature->data == NULL
+        || asnSignature->length <= 0) {
+        X509_free(x509);
+        return nil; // Review-13 B-L7
+    }
     NSData* sig = [NSData dataWithBytes:asnSignature->data length:asnSignature->length];
     
     X509_free(x509);
@@ -321,11 +349,18 @@ static NSData* p12 = nil;
         return nil; // Review-12 B-L15
     }
     BIO* bio = BIO_new(BIO_s_mem());
-    
-    PEM_write_bio_PrivateKey_traditional(bio, certKeyPair->pkey, NULL, NULL, 0, NULL, NULL);
-    
-    BUF_MEM* mem;
+    // Review-13 B-L7: NULL BIO / failed write / empty mem
+    // must yield nil, not a crash or empty identity part.
+    if (bio == NULL || (PEM_write_bio_PrivateKey_traditional(bio, certKeyPair->pkey, NULL, NULL, 0, NULL, NULL)) <= 0) {
+        BIO_free(bio);
+        return nil;
+    }
+    BUF_MEM* mem = NULL;
     BIO_get_mem_ptr(bio, &mem);
+    if (mem == NULL || mem->data == NULL || mem->length == 0) {
+        BIO_free(bio);
+        return nil;
+    }
     NSData* data = [NSData dataWithBytes:mem->data length:mem->length];
     BIO_free(bio);
     return data;
@@ -336,11 +371,18 @@ static NSData* p12 = nil;
         return nil; // Review-12 B-L15
     }
     BIO* bio = BIO_new(BIO_s_mem());
-    
-    i2d_PKCS12_bio(bio, certKeyPair->p12);
-    
-    BUF_MEM* mem;
+    // Review-13 B-L7: NULL BIO / failed write / empty mem
+    // must yield nil, not a crash or empty identity part.
+    if (bio == NULL || (i2d_PKCS12_bio(bio, certKeyPair->p12)) <= 0) {
+        BIO_free(bio);
+        return nil;
+    }
+    BUF_MEM* mem = NULL;
     BIO_get_mem_ptr(bio, &mem);
+    if (mem == NULL || mem->data == NULL || mem->length == 0) {
+        BIO_free(bio);
+        return nil;
+    }
     NSData* data = [NSData dataWithBytes:mem->data length:mem->length];
     BIO_free(bio);
     return data;
@@ -351,56 +393,80 @@ static NSData* p12 = nil;
         return nil; // Review-12 B-L15
     }
     BIO* bio = BIO_new(BIO_s_mem());
-    
-    PEM_write_bio_X509(bio, certKeyPair->x509);
-    
-    BUF_MEM* mem;
+    // Review-13 B-L7: NULL BIO / failed write / empty mem
+    // must yield nil, not a crash or empty identity part.
+    if (bio == NULL || (PEM_write_bio_X509(bio, certKeyPair->x509)) <= 0) {
+        BIO_free(bio);
+        return nil;
+    }
+    BUF_MEM* mem = NULL;
     BIO_get_mem_ptr(bio, &mem);
+    if (mem == NULL || mem->data == NULL || mem->length == 0) {
+        BIO_free(bio);
+        return nil;
+    }
     NSData* data = [NSData dataWithBytes:mem->data length:mem->length];
     BIO_free(bio);
     return data;
 }
 
 + (void) generateKeyPairUsingSSL {
-    static dispatch_once_t pred;
-    dispatch_once(&pred, ^{
-        if (![CryptoManager keyPairExists]) {
-            // Review-10 B-L1: check every write and verify the
-            // persisted set reads back as one matching identity;
-            // a failed/mismatched write regenerates the whole
-            // set once instead of leaving mixed parts on disk.
-            for (int attempt = 0; attempt < 2; attempt++) {
-                Log(LOG_I, @"Generating Certificate... ");
-                CertKeyPair certKeyPair = generateCertKeyPair();
-
-                NSData* certData = [CryptoManager getCertFromCertKeyPair:&certKeyPair];
-                NSData* p12Data = [CryptoManager getP12FromCertKeyPair:&certKeyPair];
-                NSData* keyData = [CryptoManager getKeyFromCertKeyPair:&certKeyPair];
-
-                freeCertKeyPair(certKeyPair);
-
-                if (certData.length == 0 || p12Data.length == 0 || keyData.length == 0) {
-                    Log(LOG_E, @"Certificate generation produced no identity");
-                    continue;
-                }
-                BOOL wrote = [CryptoManager writeCryptoObject:@"client.crt" data:certData];
-                wrote = [CryptoManager writeCryptoObject:@"client.p12" data:p12Data] && wrote;
-                wrote = [CryptoManager writeCryptoObject:@"client.key" data:keyData] && wrote;
-                // Review-9 B-L5: drop any cached corrupt parts so
-                // readers see the regenerated identity immediately
-                // (in memory it is one consistent set even if the
-                // disk write failed and the retry also fails).
-                cert = certData;
-                p12 = p12Data;
-                key = keyData;
-                if (wrote && [CryptoManager keyPairExists]) {
-                    Log(LOG_I, @"Certificate created");
-                    return;
-                }
-                Log(LOG_E, @"Certificate identity did not persist as a matching set; regenerating");
-            }
+    // Review-13 B-L8: retryable, not dispatch_once. A failed
+    // generation (disk full, transient write error) consumed
+    // the once-token and the identity stayed broken for the
+    // life of the process; every later call now re-checks
+    // until a valid set exists, then latches.
+    static BOOL gpIdentityValidated = NO;
+    @synchronized ([CryptoManager class]) {
+        if (gpIdentityValidated) {
+            return;
         }
-    });
+        if ([CryptoManager keyPairExists]) {
+            // Refresh the caches from the validated set — a
+            // corrupt part read earlier may still be cached.
+            cert = [CryptoManager readCryptoObject:@"client.crt"];
+            p12 = [CryptoManager readCryptoObject:@"client.p12"];
+            key = [CryptoManager readCryptoObject:@"client.key"];
+            gpIdentityValidated = YES;
+            return;
+        }
+        // Review-10 B-L1: check every write and verify the
+        // persisted set reads back as one matching identity;
+        // a failed/mismatched write regenerates the whole
+        // set once instead of leaving mixed parts on disk.
+        for (int attempt = 0; attempt < 2; attempt++) {
+            Log(LOG_I, @"Generating Certificate... ");
+            CertKeyPair certKeyPair = generateCertKeyPair();
+
+            NSData* certData = [CryptoManager getCertFromCertKeyPair:&certKeyPair];
+            NSData* p12Data = [CryptoManager getP12FromCertKeyPair:&certKeyPair];
+            NSData* keyData = [CryptoManager getKeyFromCertKeyPair:&certKeyPair];
+
+            freeCertKeyPair(certKeyPair);
+
+            if (certData.length == 0 || p12Data.length == 0 || keyData.length == 0) {
+                Log(LOG_E, @"Certificate generation produced no identity");
+                continue;
+            }
+            BOOL wrote = [CryptoManager writeCryptoObject:@"client.crt" data:certData];
+            wrote = [CryptoManager writeCryptoObject:@"client.p12" data:p12Data] && wrote;
+            wrote = [CryptoManager writeCryptoObject:@"client.key" data:keyData] && wrote;
+            // Review-9 B-L5: drop any cached corrupt parts so
+            // readers see the regenerated identity immediately
+            // (in memory it is one consistent set even if the
+            // disk write failed and the retry also fails).
+            cert = certData;
+            p12 = p12Data;
+            key = keyData;
+            if (wrote && [CryptoManager keyPairExists]) {
+                Log(LOG_I, @"Certificate created");
+                gpIdentityValidated = YES;
+                return;
+            }
+            Log(LOG_E, @"Certificate identity did not persist as a matching set; regenerating");
+        }
+        // Not validated: the next caller retries (B-L8).
+    }
 }
 
 @end

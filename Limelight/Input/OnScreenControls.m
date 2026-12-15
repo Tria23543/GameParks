@@ -215,12 +215,38 @@ static float L3_Y;
         return;
     }
     _level = level;
-    
+
+    // Review-13 A6: disabling must retire pulse timers and
+    // clear held input even when the controls are not visible
+    // (updateControls below is visibility-gated) — a pending
+    // LS/RS pulse otherwise fired after disable and sent a
+    // cleared-state event that could resurrect the gamepad.
+    if (level == OnScreenControlsLevelOff) {
+        [self gpInvalidatePulseTimers];
+        if (!_visible) {
+            [_controllerSupport clearButtonFlag:_controller
+                                          flags:A_FLAG | B_FLAG | X_FLAG | Y_FLAG
+                                              | UP_FLAG | DOWN_FLAG | LEFT_FLAG | RIGHT_FLAG
+                                              | LB_FLAG | RB_FLAG | PLAY_FLAG | BACK_FLAG
+                                              | LS_CLK_FLAG | RS_CLK_FLAG];
+            [_controllerSupport updateTriggers:_controller left:0 right:0];
+            [_controllerSupport updateLeftStick:_controller x:0 y:0];
+            [_controllerSupport updateRightStick:_controller x:0 y:0];
+        }
+    }
     // Only update controls if we're showing, otherwise
     // show will do it for us.
     if (_visible) {
         [self updateControls];
     }
+}
+
+// Review-13 A6: bump both pulse generations so any pending
+// dispatch_after pulse no-ops instead of clearing/sending
+// after teardown or disable.
+- (void) gpInvalidatePulseTimers {
+    _gpPulseGenerationL++;
+    _gpPulseGenerationR++;
 }
 
 - (OnScreenControlsLevel) getLevel {

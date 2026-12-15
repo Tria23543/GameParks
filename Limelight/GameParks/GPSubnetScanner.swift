@@ -85,6 +85,20 @@ import Foundation
               onHost: @escaping (TemporaryHost) -> Void,
               completion: @escaping (Bool) -> Void) {
         let gen = bumpGeneration()
+        // Review-13 B-L16: snapshot + validate the candidate
+        // ports ONCE. Probes read the mutable property per
+        // address (a mid-scan write changed the sweep), and
+        // uint16Value truncated 70000 to a wrong port.
+        var snapshotPorts: [UInt16] = [Self.gameStreamPort]
+        for candidate in candidatePorts {
+            let value = candidate.intValue
+            if value >= 1 && value <= 65535 {
+                let port = UInt16(value)
+                if !snapshotPorts.contains(port) && snapshotPorts.count < 16 {
+                    snapshotPorts.append(port)
+                }
+            }
+        }
         guard let addresses = Self.localSubnetAddresses() else {
             // No Wi-Fi subnet is NOT the same as "no PCs found" —
             // report it distinctly so the caller does not throttle
@@ -99,15 +113,9 @@ import Foundation
                 // leave() is guaranteed whatever happens below,
                 // including a validation that has to be abandoned.
                 defer { group.leave() }
-                // Review-12 B-L13: probe the standard port plus
-                // any custom ports known hosts use.
-                var ports: [UInt16] = [Self.gameStreamPort]
-                for candidate in self.candidatePorts {
-                    let port = candidate.uint16Value
-                    if port != 0 && !ports.contains(port) {
-                        ports.append(port)
-                    }
-                }
+                // Review-12 B-L13 / Review-13 B-L16: the
+                // snapshotted standard + custom ports.
+                let ports = snapshotPorts
                 for port in ports {
                     guard self.currentGeneration() == gen,
                           Self.isGameStreamPortOpen(address, port: port),

@@ -365,7 +365,7 @@ final class GPSettingsViewController: GPBaseViewController {
     }
 
     @objc private func streamSettingsTapped() {
-        navigationController?.pushViewController(GPStreamSettingsViewController(), animated: true)
+        gpPushOnce(GPStreamSettingsViewController()) // Review-13 B-L10
     }
 
     @objc private func hostRowTapped(_ sender: GPRow) {
@@ -390,7 +390,7 @@ final class GPSettingsViewController: GPBaseViewController {
             return
         }
         GPSessionController.shared().selectHost(host)
-        navigationController?.pushViewController(GPHostViewController(host: host), animated: true)
+        gpPushOnce(GPHostViewController(host: host)) // Review-13 B-L10
     }
 
     @objc private func addHostTapped() {
@@ -711,6 +711,15 @@ func gpSegmented(items: [String]) -> UISegmentedControl {    let segmented = GPG
 @objc(GPStreamPanelViewController)
 final class GPStreamPanelViewController: UIViewController {
     @objc weak var delegate: GPStreamPanelDelegate?
+    /// Review-13 B-L17: the RUNNING stream's values, set by
+    /// StreamFrame before presenting. The panel used to base
+    /// "saved" (and Apply's changed check) on the settings
+    /// store — if settings changed after launch, Apply lit
+    /// up on open / stayed dark for a real change, and the
+    /// staged values described a stream that isn't running.
+    @objc var runningWidth = 0
+    @objc var runningHeight = 0
+    @objc var runningBitrateKbps = 0
 
     private let backdropView = UIView()
     private let panelView = UIView()
@@ -858,9 +867,12 @@ final class GPStreamPanelViewController: UIViewController {
             return
         }
 
-        savedWidth = cur.width?.intValue ?? 1920
-        savedHeight = cur.height?.intValue ?? 1080
-        savedBitrateKbps = cur.bitrate?.intValue ?? 20000
+        // Review-13 B-L17: running stream wins over the store;
+        // bitrate clamped so Apply is never lit on open.
+        savedWidth = runningWidth > 0 ? runningWidth : (cur.width?.intValue ?? 1920)
+        savedHeight = runningHeight > 0 ? runningHeight : (cur.height?.intValue ?? 1080)
+        savedBitrateKbps = min(max(runningBitrateKbps > 0
+            ? runningBitrateKbps : (cur.bitrate?.intValue ?? 20000), 1000), 200000)
         stagedWidth = savedWidth
         stagedHeight = savedHeight
 
@@ -940,9 +952,13 @@ final class GPStreamPanelViewController: UIViewController {
         statsRow.titleLabel.text = "Stats overlay"
         statsRow.subtitle = "FPS · latency · stream info, live in the corner"
         statsRow.isOn = cur.statsOverlay
-        statsRow.onToggle = { [weak self] isOn in
+        statsRow.onToggle = { [weak self, weak statsRow] isOn in
             GPSettingsStore.save(statsOverlay: isOn)
-            self?.delegate?.streamPanelDidChangeStatsOverlay(isOn)
+            // Review-13 B-L17: row + strip follow what
+            // actually persisted, not the tap, if save failed.
+            let actual = GPSettingsStore.current()?.statsOverlay ?? isOn
+            statsRow?.isOn = actual
+            self?.delegate?.streamPanelDidChangeStatsOverlay(actual)
         }
         stack.addArrangedSubview(statsRow)
 
@@ -968,6 +984,7 @@ final class GPStreamPanelViewController: UIViewController {
                 GPSettingsStore.save(onscreenControls: 0)
             }
             let newLevel = GPSettingsStore.current()?.onscreenControls?.intValue ?? 0
+            oscRow?.isOn = newLevel != 0 // Review-13 B-L17
             oscRow?.subtitle = GPSettingsViewController.oscSubtitle(level: newLevel)
             self?.delegate?.streamPanelDidChangeOnScreenControls()
         }

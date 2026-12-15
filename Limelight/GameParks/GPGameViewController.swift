@@ -329,8 +329,23 @@ final class GPGameViewController: GPBaseViewController {
 
     // MARK: - Actions
 
+    // Review-13 B-L11: this page's host/app must still be in
+    // the session's list / the host's app list at action time.
+    private func membershipIsCurrent() -> Bool {
+        let hosts = GPSessionController.shared().hosts
+        guard let current = hosts.first(where: { $0 === host
+            || (!(host.uuid?.isEmpty ?? true) && $0.uuid == host.uuid) }) else {
+            return false
+        }
+        host = current
+        return !(app.id?.isEmpty ?? true)
+            && current.appList.compactMap { $0 as? TemporaryApp }
+                .contains(where: { $0.id == app.id })
+    }
+
     @objc private func playTapped(_ sender: UIButton) {
         guard !quitInFlight else { return } // Review-4 B-M3
+        guard membershipIsCurrent() else { markUnavailable(); return }
         let session = GPSessionController.shared()
         guard let running = session.runningApp(for: host) else {
             pushConnecting(app: app)
@@ -396,10 +411,18 @@ final class GPGameViewController: GPBaseViewController {
     }
 
     @objc private func openHostPage() {
+        // Review-13 B-L11: a removed host's page must not open.
+        let hosts = GPSessionController.shared().hosts
+        guard let current = hosts.first(where: { $0 === host
+            || (!(host.uuid?.isEmpty ?? true) && $0.uuid == host.uuid) }) else {
+            markUnavailable()
+            return
+        }
+        host = current
         // A-25: the PC page (and any Library route from it) must be
         // about THIS host.
         GPSessionController.shared().selectHost(host)
-        navigationController?.pushViewController(GPHostViewController(host: host), animated: true)
+        gpPushOnce(GPHostViewController(host: host)) // Review-13 B-L10
     }
 
     @objc private func perGameSettingsTapped() {

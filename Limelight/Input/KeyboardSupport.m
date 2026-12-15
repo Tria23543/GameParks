@@ -15,30 +15,81 @@
 // keyCode -> modifier flags, so a press that landed before the
 // connection existed can be replayed on connectionEstablished.
 static NSMutableDictionary<NSNumber*, NSNumber*>* gpHeldKeys;
+// Review-13 A2: press order. Replay used to iterate the
+// dictionary, so a chord could replay its main key before
+// its modifiers; release now unwinds in reverse press order.
+static NSMutableArray<NSNumber*>* gpHeldKeyOrder;
+static __weak id gpHeldKeysOwner;
 
 + (void) gpTrackKey:(short)keyCode down:(BOOL)down modifiers:(char)modifiers {
     @synchronized ([KeyboardSupport class]) {
         if (gpHeldKeys == nil) {
             gpHeldKeys = [NSMutableDictionary dictionary];
+            gpHeldKeyOrder = [NSMutableArray array];
         }
         if (down) {
+            if (gpHeldKeys[@(keyCode)] == nil) {
+                [gpHeldKeyOrder addObject:@(keyCode)];
+            }
             gpHeldKeys[@(keyCode)] = @(modifiers);
         } else {
             [gpHeldKeys removeObjectForKey:@(keyCode)];
+            [gpHeldKeyOrder removeObject:@(keyCode)];
         }
     }
 }
 
++ (void) gpClaimHeldKeys:(id)owner {
+    @synchronized ([KeyboardSupport class]) {
+        gpHeldKeysOwner = owner;
+    }
+}
+
 + (void) gpResendHeldKeys {
+    NSArray<NSNumber*>* order;
     NSDictionary<NSNumber*, NSNumber*>* held;
     @synchronized ([KeyboardSupport class]) {
+        order = [gpHeldKeyOrder copy];
         held = [gpHeldKeys copy];
     }
-    for (NSNumber* keyCode in held) {
+    for (NSNumber* keyCode in order) {
+        if (held[keyCode] == nil) {
+            continue;
+        }
         LiSendKeyboardEvent(0x8000 | [keyCode shortValue],
                             KEY_ACTION_DOWN,
                             [held[keyCode] charValue]);
     }
+}
+
+// Review-13 A2: send every held key's release (reverse press
+// order) and clear the set. Cleanup / keyboard disconnect
+// previously left the set intact: keys stuck down on the
+// host, then replayed as phantom presses next stream.
++ (void) gpReleaseHeldKeys {
+    NSArray<NSNumber*>* order;
+    NSDictionary<NSNumber*, NSNumber*>* held;
+    @synchronized ([KeyboardSupport class]) {
+        order = [gpHeldKeyOrder copy];
+        held = [gpHeldKeys copy];
+        [gpHeldKeys removeAllObjects];
+        [gpHeldKeyOrder removeAllObjects];
+    }
+    for (NSNumber* keyCode in [order reverseObjectEnumerator]) {
+        LiSendKeyboardEvent(0x8000 | [keyCode shortValue],
+                            KEY_ACTION_UP,
+                            [held[keyCode] charValue]);
+    }
+}
+
++ (void) gpReleaseHeldKeysIfOwnedBy:(id)owner {
+    @synchronized ([KeyboardSupport class]) {
+        if (gpHeldKeysOwner != owner) {
+            return;
+        }
+        gpHeldKeysOwner = nil;
+    }
+    [self gpReleaseHeldKeys];
 }
 
 + (BOOL)sendKeyEventForPress:(UIPress*)press down:(BOOL)down API_AVAILABLE(ios(13.4)) {

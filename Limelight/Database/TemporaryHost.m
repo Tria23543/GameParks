@@ -47,8 +47,13 @@
         self.ipv6Address = [Utils addressAndPortToAddressPortString:self.ipv6Address port:47989];
     }
     
-    // Ensure we don't use a stale cached pair state if we haven't pinned the cert yet
-    self.pairState = host.serverCert ? [host.pairState intValue] : PairStateUnpaired;
+    // Ensure we don't use a stale cached pair state if we haven't pinned the cert yet.
+    // Review-13 B-M1: an EMPTY cert is no cert — paired without
+    // one must re-pair, not sail into unpinned HTTPS/streaming.
+    self.pairState = host.serverCert.length > 0 ? [host.pairState intValue] : PairStateUnpaired;
+    if (self.pairState < PairStateUnknown || self.pairState > PairStatePaired) {
+        self.pairState = PairStateUnknown;
+    }
     
     NSMutableSet *appList = [[NSMutableSet alloc] init];
 

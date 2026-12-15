@@ -86,7 +86,9 @@
         [self gpLaunchFailed:serverInfoResp.statusMessage];
         return;
     }
-    else if (pairStatus == NULL || appversion == NULL || serverState == NULL) {
+    // Review-13 B-L14: empty strings are as unusable as NULL.
+    else if (pairStatus.length == 0 || appversion.length == 0
+             || serverState.length == 0) {
         [self gpLaunchFailed:@"Failed to connect to PC"];
         return;
     }
@@ -101,8 +103,10 @@
     if ((_config.width > 4096 || _config.height > 4096) && [serverState containsString:@"MJOLNIR"]) {
         // Pascal added support for 8K HEVC encoding support. Maxwell 2 could encode HEVC but only up to 4K.
         // We can't directly identify Pascal, but we can look for HEVC Main10 which was added in the same generation.
-        NSString* codecSupport = [serverInfoResp getStringTag:@"ServerCodecModeSupport"];
-        if (codecSupport == nil || !([codecSupport intValue] & 0x200)) {
+        NSInteger codecSupportValue = 0;
+        BOOL codecOk = [serverInfoResp getIntTag:@"ServerCodecModeSupport"
+                                           value:&codecSupportValue];
+        if (!codecOk || !(codecSupportValue & 0x200)) {
             [self gpLaunchFailed:@"Your host PC's GPU doesn't support streaming video resolutions over 4K."];
             return;
         }

@@ -630,7 +630,7 @@ final class GPLibraryViewController: GPBaseViewController {
               let key = sender.appKey,
               let app = GPCatalog.sortedApps(for: host).first(where: { GPCatalog.appKey(host: host, app: $0) == key })
         else { return }
-        navigationController?.pushViewController(GPGameViewController(host: host, app: app), animated: true)
+        gpPushOnce(GPGameViewController(host: host, app: app)) // Review-13 B-L10
     }
 
     @objc private func goHome() {
@@ -643,7 +643,7 @@ final class GPLibraryViewController: GPBaseViewController {
         // B-16: resolve against the rendering host (A-74), not the
         // session's possibly since-changed selection.
         guard let host = currentActionHost() else { return }
-        navigationController?.pushViewController(GPHostViewController(host: host), animated: true)
+        gpPushOnce(GPHostViewController(host: host)) // Review-13 B-L10
     }
 
     @objc private func retryAppList() {
