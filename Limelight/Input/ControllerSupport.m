@@ -2135,8 +2135,13 @@ static NSMutableSet<NSNumber *> *gpSentKeys;
     // has already claimed the set, and its keys must not be
     // released by this late cleanup).
     [KeyboardSupport gpReleaseHeldKeysIfOwnedBy:self];
-    [GPInputGate gpSetEstablished:NO owner:self]; // Review-14 A-F1 (owner-guarded)
-    _gpConnectionEstablished = NO;
+    // Review-17 A1: the gate is NOT closed here. Closing it
+    // first suppressed the releases below — gpReleaseTouchpads:
+    // requires the gate established, and the mouse release in
+    // unregisterMouseCallbacks: sends only while established
+    // (closing also clears the sent set) — so a touchpad touch
+    // or mouse button held at cleanup stayed down on the host.
+    // The gate closes at the end of cleanup, after both.
     [[NSNotificationCenter defaultCenter] removeObserver:_controllerConnectObserver];
     [[NSNotificationCenter defaultCenter] removeObserver:_controllerDisconnectObserver];
     [[NSNotificationCenter defaultCenter] removeObserver:_mouseConnectObserver];
@@ -2182,6 +2187,18 @@ static NSMutableSet<NSNumber *> *gpSentKeys;
             [self unregisterMouseCallbacks:mouse];
         }
     }
+
+    // Review-17 A1: close the gate last, after the touchpad
+    // release and mouse unregister above have sent their
+    // releases. Restart-safe: a new stream claims the gate in
+    // init (established NO) and re-registers every mouse
+    // synchronously, so a late cleanup from the old stream
+    // sends nothing — gpReleaseTouchpads: checks gate
+    // ownership, unregisterMouseCallbacks: checks the mouse's
+    // associated owner — and this owner-guarded close cannot
+    // shut the new stream's gate.
+    [GPInputGate gpSetEstablished:NO owner:self]; // Review-14 A-F1 (owner-guarded)
+    _gpConnectionEstablished = NO;
 }
 
 @end

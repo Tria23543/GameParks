@@ -143,6 +143,11 @@ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
                 isEqualToString:@"<?xml"]
         || ([dataString characterAtIndex:start + 5] != ' '
             && [dataString characterAtIndex:start + 5] != '\t'
+            // Review-17 B1: newline/CR after <?xml is legal
+            // whitespace in a declaration (<?xml\nversion=...);
+            // rejecting it skipped the encoding fix entirely.
+            && [dataString characterAtIndex:start + 5] != '\r'
+            && [dataString characterAtIndex:start + 5] != '\n'
             && [dataString characterAtIndex:start + 5] != '?')) {
         return xmlData; // no declaration, nothing to fix
     }
