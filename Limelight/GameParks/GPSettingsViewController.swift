@@ -16,6 +16,8 @@
 
 import UIKit
 import GameController
+import AVFoundation // Round-30: HDR display capability
+import VideoToolbox // Round-30: AV1 hardware-decode capability
 
 enum GPSettingsStore {
     /// Posted when a save finds no settings record (A-18), so the
@@ -47,6 +49,47 @@ enum GPSettingsStore {
         }
     }
 
+    /// Round-30: AV1 is only offered when this device can
+    /// hardware-decode it — the engine silently falls back
+    /// to HEVC/H.264 otherwise, so an unconditional AV1
+    /// segment promised a codec that never ran.
+    static var av1Supported: Bool {
+        if #available(iOS 17.0, *) {
+            return VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1)
+        }
+        return false
+    }
+
+    /// Round-30: HDR10 needs a display that can show it; the
+    /// engine drops the Main10 formats otherwise.
+    static var hdrDisplaySupported: Bool {
+        return AVPlayer.availableHDRModes.contains(.hdr10)
+    }
+
+    /// Round-30: the fastest frame rate this display can
+    /// actually show — the engine clamps to it at launch.
+    static var displayMaxFps: Int {
+        return max(UIScreen.main.maximumFramesPerSecond, 1)
+    }
+
+    static func effectiveFps(stored: Int) -> Int {
+        return min(max(stored, 1), displayMaxFps)
+    }
+
+    /// "AV1 (unsupported here)" — never claim a codec the
+    /// engine will silently replace with HEVC/H.264.
+    static func codecSummary(pref: UInt32) -> String {
+        if pref == 3 && !av1Supported { return "Auto (AV1 unsupported)" }
+        return codecName(pref)
+    }
+
+    /// "120 fps (60 on this display)" when clamped.
+    static func fpsSummary(stored: Int) -> String {
+        let effective = effectiveFps(stored: stored)
+        return effective == stored ? "\(stored) fps"
+            : "\(stored) fps (\(effective) on this display)"
+    }
+
     /// Review-14 B-F6/F7: returns confirmed success. The old
     /// Void save posted failure only for a missing record and
     /// callers (panel Apply) restarted on unconfirmed writes.
@@ -54,7 +97,11 @@ enum GPSettingsStore {
     static func save(width: Int? = nil, height: Int? = nil, fps: Int? = nil,
                      bitrateKbps: Int? = nil, codec: UInt32? = nil,
                      audioChannels: Int? = nil, onscreenControls: Int? = nil,
-                     statsOverlay: Bool? = nil, optimizeGames: Bool? = nil) -> Bool {
+                     statsOverlay: Bool? = nil, optimizeGames: Bool? = nil,
+                     multiController: Bool? = nil, swapABXYButtons: Bool? = nil,
+                     audioOnPC: Bool? = nil, useFramePacing: Bool? = nil,
+                     enableHdr: Bool? = nil, btMouseSupport: Bool? = nil,
+                     absoluteTouchMode: Bool? = nil) -> Bool {
         guard let cur = current() else {
             NSLog("GPSettingsStore.save: no settings record; save dropped")
             NotificationCenter.default.post(name: saveFailedNotification, object: nil)
@@ -75,14 +122,14 @@ enum GPSettingsStore {
             audioConfig: wantAudio,
             onscreenControls: wantOsc,
             optimizeGames: optimizeGames ?? cur.optimizeGames,
-            multiController: cur.multiController,
-            swapABXYButtons: cur.swapABXYButtons,
-            audioOnPC: cur.playAudioOnPC,
+            multiController: multiController ?? cur.multiController,
+            swapABXYButtons: swapABXYButtons ?? cur.swapABXYButtons,
+            audioOnPC: audioOnPC ?? cur.playAudioOnPC,
             preferredCodec: wantCodec,
-            useFramePacing: cur.useFramePacing,
-            enableHdr: cur.enableHdr,
-            btMouseSupport: cur.btMouseSupport,
-            absoluteTouchMode: cur.absoluteTouchMode,
+            useFramePacing: useFramePacing ?? cur.useFramePacing,
+            enableHdr: enableHdr ?? cur.enableHdr,
+            btMouseSupport: btMouseSupport ?? cur.btMouseSupport,
+            absoluteTouchMode: absoluteTouchMode ?? cur.absoluteTouchMode,
             statsOverlay: statsOverlay ?? cur.statsOverlay)
         // Read-back verify, allowing DataManager's documented
         // clamps (size pair, bitrate/fps ranges, audio steps).
@@ -103,6 +150,13 @@ enum GPSettingsStore {
             && (optimizeGames == nil || after.optimizeGames == optimizeGames)
             && (onscreenControls == nil
                 || after.onscreenControls?.intValue == ((0...3).contains(wantOsc) ? wantOsc : 1))
+            && (multiController == nil || after.multiController == multiController)
+            && (swapABXYButtons == nil || after.swapABXYButtons == swapABXYButtons)
+            && (audioOnPC == nil || after.playAudioOnPC == audioOnPC)
+            && (useFramePacing == nil || after.useFramePacing == useFramePacing)
+            && (enableHdr == nil || after.enableHdr == enableHdr)
+            && (btMouseSupport == nil || after.btMouseSupport == btMouseSupport)
+            && (absoluteTouchMode == nil || after.absoluteTouchMode == absoluteTouchMode)
         NotificationCenter.default.post(
             name: verified ? savedNotification : saveFailedNotification, object: nil)
         return verified
@@ -209,6 +263,13 @@ final class GPSettingsViewController: GPBaseViewController {
         // moment of the tap instead of staying silent.
         NotificationCenter.default.addObserver(self, selector: #selector(stateChanged),
                                                name: GPSettingsStore.saveFailedNotification, object: nil)
+        // Round-30: the controller row was stale — it only
+        // refreshed on hosts/save notifications, never when a
+        // controller actually connected or disconnected.
+        NotificationCenter.default.addObserver(self, selector: #selector(stateChanged),
+                                               name: .GCControllerDidConnect, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(stateChanged),
+                                               name: .GCControllerDidDisconnect, object: nil)
         rebuildContent()
     }
 
@@ -221,6 +282,20 @@ final class GPSettingsViewController: GPBaseViewController {
 
     @objc private func stateChanged() {
         requestContentRebuild()
+    }
+
+    @objc private func oscLevelChanged(_ sender: UISegmentedControl) {
+        guard (0...3).contains(sender.selectedSegmentIndex) else { return }
+        if sender.selectedSegmentIndex > 0 {
+            UserDefaults.standard.set(sender.selectedSegmentIndex, forKey: "GPOscPreviousLevel")
+        }
+        GPSettingsStore.save(onscreenControls: sender.selectedSegmentIndex)
+        performContentRebuild()
+    }
+
+    @objc private func touchModeChanged(_ sender: UISegmentedControl) {
+        GPSettingsStore.save(absoluteTouchMode: sender.selectedSegmentIndex == 1)
+        performContentRebuild()
     }
 
     @objc private func settingsLayoutChanged(_ sender: UISegmentedControl) {
@@ -270,8 +345,9 @@ final class GPSettingsViewController: GPBaseViewController {
             ("Resolution", (cur?.width?.intValue == 1920 && cur?.height?.intValue == 1080) ? "1080p HQ — your settled pick" : nil,
              resolutionText),
             ("Bitrate", "Higher = sharper picture", gpFormatBitrate(cur?.bitrate?.intValue ?? 20000)),
-            ("Codec", "Auto recommended", GPSettingsStore.codecName(cur != nil ? GPSettingsStore.codecPref(of: cur!) : 0)),
-            ("Frame rate", nil, "\(cur?.framerate?.intValue ?? 60) fps"),
+            ("Codec", "Auto recommended",
+             GPSettingsStore.codecSummary(pref: cur != nil ? GPSettingsStore.codecPref(of: cur!) : 0)),
+            ("Frame rate", nil, GPSettingsStore.fpsSummary(stored: cur?.framerate?.intValue ?? 60)),
         ]
         for (title, subtitle, value) in rows {
             let row = GPRow()
@@ -282,13 +358,47 @@ final class GPSettingsViewController: GPBaseViewController {
             dynamicStack.addArrangedSubview(row)
         }
 
+        // Round-30: legacy engine switches that were effective
+        // but unreachable — HDR (the stream failure alert says
+        // "try disabling HDR" with nowhere to do it) and
+        // audio-on-PC (which silences the phone) live here,
+        // next to the stream summary they belong to.
+        let hdrRow = GPSwitchRow()
+        hdrRow.titleLabel.text = "HDR"
+        hdrRow.subtitle = GPSettingsStore.hdrDisplaySupported
+            ? "HDR10 picture, when the game and PC support it"
+            : "This display can't show HDR10 — streams stay SDR"
+        hdrRow.isOn = cur?.enableHdr ?? false
+        hdrRow.onToggle = { isOn in GPSettingsStore.save(enableHdr: isOn) }
+        dynamicStack.addArrangedSubview(hdrRow)
+
+        let audioOnPCRow = GPSwitchRow()
+        audioOnPCRow.titleLabel.text = "Audio on PC"
+        audioOnPCRow.subtitle = "Sound plays on the PC instead of this phone — the phone stays silent"
+        audioOnPCRow.isOn = cur?.playAudioOnPC ?? false
+        audioOnPCRow.onToggle = { isOn in GPSettingsStore.save(audioOnPC: isOn) }
+        dynamicStack.addArrangedSubview(audioOnPCRow)
+
         // Controls
         dynamicStack.addArrangedSubview(gpSectionHeader("Controls"))
+        // Round-30: not every controller is Bluetooth (a wired
+        // pad is not "Bluetooth / Paired"), and this row is a
+        // fact, not a button. Name what is actually connected.
         let controllerRow = GPRow(showsChevron: false)
-        controllerRow.titleLabel.text = "Bluetooth controller"
-        let controllerConnected = !GCController.controllers().isEmpty
-        controllerRow.subtitle = controllerConnected ? "Connected" : "Connect one to play with a gamepad"
-        controllerRow.valueLabel.text = controllerConnected ? "Paired" : "Not connected"
+        controllerRow.isInfoOnly = true
+        controllerRow.titleLabel.text = "Controller"
+        let controllers = GCController.controllers()
+        if controllers.isEmpty {
+            controllerRow.subtitle = "Connect one to play with a gamepad"
+            controllerRow.valueLabel.text = "Not connected"
+        } else {
+            let names = controllers.compactMap { $0.vendorName }.filter { !$0.isEmpty }
+            controllerRow.subtitle = names.isEmpty
+                ? "Connected to this phone"
+                : names.joined(separator: ", ")
+            controllerRow.valueLabel.text = controllers.count == 1
+                ? "Connected" : "\(controllers.count) connected"
+        }
         dynamicStack.addArrangedSubview(controllerRow)
 
         // A-37: the toggle reflects the actual engine level and
@@ -312,6 +422,55 @@ final class GPSettingsViewController: GPBaseViewController {
             }
         }
         dynamicStack.addArrangedSubview(oscRow)
+
+        // Round-30: the OSC level itself (Auto/Simple/Full)
+        // was unreachable — only on/off existed, so a legacy
+        // Simple/Full level could never be changed here.
+        // Levels 4-6 are Auto-with-gamepad variants and show
+        // as Auto; picking a segment writes that exact level.
+        let oscLevelControl = gpSegmented(items: ["Off", "Auto", "Simple", "Full"])
+        oscLevelControl.selectedSegmentIndex = (0...3).contains(oscLevel) ? oscLevel : 1
+        oscLevelControl.addTarget(self, action: #selector(oscLevelChanged(_:)), for: .valueChanged)
+        dynamicStack.addArrangedSubview(gpStreamPanelCard(title: "On-screen controls level", control: oscLevelControl))
+
+        // Round-30: touch mode was trapped too — absolute
+        // touch forces the on-screen controls off in the
+        // engine while this screen still showed them On.
+        let touchControl = gpSegmented(items: ["Relative", "Absolute"])
+        touchControl.selectedSegmentIndex = (cur?.absoluteTouchMode ?? false) ? 1 : 0
+        touchControl.addTarget(self, action: #selector(touchModeChanged(_:)), for: .valueChanged)
+        dynamicStack.addArrangedSubview(gpStreamPanelCard(title: "Touch mode", control: touchControl))
+        if cur?.absoluteTouchMode ?? false {
+            dynamicStack.addArrangedSubview(gpLabel(
+                "Absolute touch is on: touches go straight to the PC pointer and the on-screen controls stay hidden in the stream, whatever their level above. Switch to Relative to use them.",
+                font: GPFont.body(13), color: GPColor.textSecondary, lines: 0))
+            oscRow.alpha = 0.55
+            oscRow.isUserInteractionEnabled = false
+            oscLevelControl.isEnabled = false
+            oscLevelControl.alpha = 0.55
+        }
+
+        // Round-30: the remaining legacy control switches.
+        let swapRow = GPSwitchRow()
+        swapRow.titleLabel.text = "Swap A/B and X/Y"
+        swapRow.subtitle = "Nintendo-style button positions"
+        swapRow.isOn = cur?.swapABXYButtons ?? false
+        swapRow.onToggle = { isOn in GPSettingsStore.save(swapABXYButtons: isOn) }
+        dynamicStack.addArrangedSubview(swapRow)
+
+        let multiRow = GPSwitchRow()
+        multiRow.titleLabel.text = "Multiple controllers"
+        multiRow.subtitle = "Each connected controller is its own player"
+        multiRow.isOn = cur?.multiController ?? false
+        multiRow.onToggle = { isOn in GPSettingsStore.save(multiController: isOn) }
+        dynamicStack.addArrangedSubview(multiRow)
+
+        let btMouseRow = GPSwitchRow()
+        btMouseRow.titleLabel.text = "Bluetooth mouse"
+        btMouseRow.subtitle = "Use a connected Bluetooth mouse in the stream"
+        btMouseRow.isOn = cur?.btMouseSupport ?? false
+        btMouseRow.onToggle = { isOn in GPSettingsStore.save(btMouseSupport: isOn) }
+        dynamicStack.addArrangedSubview(btMouseRow)
 
         // Controller layout (v2.18): the same choice the stream
         // menu offers — the PS5 or Xbox arrangement for the
@@ -355,7 +514,12 @@ final class GPSettingsViewController: GPBaseViewController {
             default:
                 row.subtitle = "Connecting…"
             }
-            row.valueLabel.text = "Manage"
+            // Round-30: show which host is the selected one.
+            let isSelectedHost = session.selectedHost === knownHost
+                || (!(knownHost.uuid?.isEmpty ?? true)
+                    && session.selectedHost?.uuid == knownHost.uuid)
+            row.valueLabel.text = isSelectedHost ? "Selected" : "Manage"
+            if isSelectedHost { row.valueLabel.textColor = GPColor.accent }
             // A-27 completed: tap identity rides on the row's
             // dedicated hostUUID, never accessibilityIdentifier.
             row.hostUUID = knownHost.uuid
@@ -535,15 +699,38 @@ final class GPStreamSettingsViewController: GPBaseViewController {
         }
         let frameRate = gpSegmented(items: frameRates.map { "\($0)" })
         frameRate.selectedSegmentIndex = frameRates.firstIndex(of: storedFps) ?? 1
+        // Round-30: rates above this display's maximum are
+        // clamped by the engine at launch — disable them
+        // instead of offering a silently ineffective choice.
+        for (index, rate) in frameRates.enumerated()
+        where rate > GPSettingsStore.displayMaxFps && rate != storedFps {
+            frameRate.setEnabled(false, forSegmentAt: index)
+        }
         frameRate.addTarget(self, action: #selector(frameRateChanged(_:)), for: .valueChanged)
         dynamicStack.addArrangedSubview(controlCard(title: "Frame rate", control: frameRate))
+        if storedFps > GPSettingsStore.displayMaxFps {
+            dynamicStack.addArrangedSubview(gpLabel(
+                "This display shows at most \(GPSettingsStore.displayMaxFps) fps, so streams run at \(GPSettingsStore.displayMaxFps) fps even though \(storedFps) is selected.",
+                font: GPFont.body(13), color: GPColor.textSecondary, lines: 0))
+        }
 
         // A-36: AV1 is a real segment, mapped to pref 3 both ways.
         let codec = gpSegmented(items: ["Auto", "H.265", "H.264", "AV1"])
         let codecPref = cur != nil ? GPSettingsStore.codecPref(of: cur!) : 0
         codec.selectedSegmentIndex = codecPrefs.firstIndex(of: codecPref) ?? 0
+        // Round-30: AV1 only when this device can decode it.
+        if !GPSettingsStore.av1Supported {
+            codec.setEnabled(false, forSegmentAt: 3)
+        }
         codec.addTarget(self, action: #selector(codecChanged(_:)), for: .valueChanged)
         dynamicStack.addArrangedSubview(controlCard(title: "Codec", control: codec))
+        if !GPSettingsStore.av1Supported {
+            dynamicStack.addArrangedSubview(gpLabel(
+                codecPref == 3
+                    ? "AV1 isn't supported on this phone, so streams use Auto (H.265/H.264) even though AV1 was selected."
+                    : "AV1 isn't supported on this phone.",
+                font: GPFont.body(13), color: GPColor.textSecondary, lines: 0))
+        }
 
         // Bitrate stepper card
         let bitrateCard = UIView()
@@ -613,6 +800,14 @@ final class GPStreamSettingsViewController: GPBaseViewController {
         // A-41: the engine clamps to the phone's physical output.
         dynamicStack.addArrangedSubview(gpLabel("Limited by your phone's audio output.",
                                                 font: GPFont.body(13), color: GPColor.textSecondary, lines: 0))
+
+        // Round-30: frame pacing was effective but unreachable.
+        let pacingRow = GPSwitchRow()
+        pacingRow.titleLabel.text = "Frame pacing"
+        pacingRow.subtitle = "Smooths frame timing; can add a little latency"
+        pacingRow.isOn = cur?.useFramePacing ?? false
+        pacingRow.onToggle = { isOn in GPSettingsStore.save(useFramePacing: isOn) }
+        dynamicStack.addArrangedSubview(pacingRow)
 
         // Why Auto — why forcing a codec is a bad idea (A-92).
         let whyCard = UIView()
@@ -1018,8 +1213,17 @@ final class GPStreamPanelViewController: UIViewController {
         oscRow.backgroundColor = GPColor.panelRaised
         oscRow.titleLabel.text = "On-screen controls"
         let oscLevel = cur.onscreenControls?.intValue ?? 0
-        oscRow.subtitle = GPSettingsViewController.oscSubtitle(level: oscLevel)
-        oscRow.isOn = oscLevel != 0
+        // Round-30: absolute touch forces OSC off in the
+        // engine — say so here instead of showing On.
+        if cur.absoluteTouchMode {
+            oscRow.subtitle = "Hidden — absolute touch is on (Settings → Touch mode)"
+            oscRow.isOn = false
+            oscRow.isUserInteractionEnabled = false
+            oscRow.alpha = 0.55
+        } else {
+            oscRow.subtitle = GPSettingsViewController.oscSubtitle(level: oscLevel)
+            oscRow.isOn = oscLevel != 0
+        }
         oscRow.onToggle = { [weak self, weak oscRow] isOn in
             // The Settings screen's own logic, verbatim: turning
             // off stashes the level; turning on restores it (or

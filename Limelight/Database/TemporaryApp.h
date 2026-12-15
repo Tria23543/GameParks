@@ -16,7 +16,12 @@
 @property (nullable, nonatomic, retain) NSString *installPath;
 @property (nonatomic)                   BOOL hdrSupported;
 @property (nonatomic)                   BOOL hidden;
-@property (nullable, nonatomic, retain) TemporaryHost *host;
+// Review-30: weak — the host owns its apps via appList;
+// a strong back-pointer made host<->app a retain cycle, so
+// every replaced/removed host graph leaked for the life of
+// the process. Readers must tolerate nil once the host is
+// gone (ObjC messaging already does; Swift sees Optional).
+@property (nullable, nonatomic, weak) TemporaryHost *host;
 
 NS_ASSUME_NONNULL_BEGIN
 

@@ -20,8 +20,48 @@
 
 #define SHORT_TIMEOUT_SEC 2
 #define NORMAL_TIMEOUT_SEC 5
+// Applist/box-art bodies can be large (16 MB cap) and slow to
+// generate/transfer over a WAN link; a 5 s idle timeout killed
+// them mid-transfer. Their overall deadline is set per request
+// type in GPOverallDeadline below.
+#define LARGE_TIMEOUT_SEC 15
 #define LONG_TIMEOUT_SEC 60
 #define EXTRA_LONG_TIMEOUT_SEC 180
+
+// Overall (wall-clock) deadline per request type. The request
+// timeoutInterval is only an idle timeout — a trickling server
+// resets it forever — so the caller also waits against this
+// bound. It must not be one-size-fits-all: the old
+// timeout+5 with a 10 s floor defeated fast-fail discovery
+// (2 s polls could wedge for 10 s on a trickling address) and
+// cut off large applist/box-art transfers at 10 s.
+static NSTimeInterval GPOverallDeadline(NSURLRequest *request) {
+    NSTimeInterval idle = request.timeoutInterval;
+    if (idle <= 0) {
+        idle = 60; // NSURLRequest default
+    }
+    NSString *path = request.URL.path.lowercaseString ?: @"";
+    if ([path hasSuffix:@"/serverinfo"]) {
+        // Fast-fail discovery poll vs normal query: small body,
+        // deadline just past the idle timeout.
+        return idle <= SHORT_TIMEOUT_SEC ? idle + 1.5 : idle + 3;
+    }
+    if ([path hasSuffix:@"/applist"] || [path hasSuffix:@"/appasset"]) {
+        return 45;
+    }
+    if ([path hasSuffix:@"/pair"] && idle >= EXTRA_LONG_TIMEOUT_SEC) {
+        // getservercert holds the response while the user types
+        // the PIN on the PC; the deadline must stay past the
+        // idle timeout or it eats the PIN-entry window.
+        return idle + 15;
+    }
+    if ([path hasSuffix:@"/launch"] || [path hasSuffix:@"/resume"]
+        || [path hasSuffix:@"/cancel"]) {
+        return idle + 15;
+    }
+    // Pair steps, unpair, anything else: small request/response.
+    return idle + 5;
+}
 
 // Review-13 B-M2: per-request streaming delegate. The old
 // completion-handler task buffered the WHOLE body before the
@@ -39,7 +79,6 @@
 @property (nonatomic, copy) NSString *httpStatusMessage;
 @property (nonatomic, strong) dispatch_semaphore_t done;
 @property (nonatomic, weak) HttpManager *manager;
-@property (nonatomic) NSUInteger redirectCount;
 @end
 
 @implementation GPHttpTaskDelegate
@@ -52,46 +91,29 @@
     }
     return self;
 }
-// Redirects: same-origin only, capped. Default following
-// sent the full request URL — pairing salt/secret, rikey —
-// to whatever host a (compromised/misconfigured) server
-// redirected to, and could downgrade HTTPS to HTTP or
-// leave the pinned-cert origin entirely. A rejected
-// redirect is an error, not a 3xx body parsed as success.
+// Redirects: rejected outright. The Sunshine/GameStream API
+// never redirects, so any 3xx is a hostile or broken service
+// on the probed LAN address. Even a same-origin redirect let
+// it drive state-changing GETs (/launch, /cancel, /unpair,
+// /pair?...) to arbitrary paths on the real host with our
+// uniqueid — and a cross-origin one sent the full request URL
+// (pairing salt/secret, rikey) to another host or downgraded
+// HTTPS to HTTP, leaving the pinned-cert origin entirely. A
+// rejected redirect is an error, not a 3xx body parsed as
+// success: completionHandler(nil) makes the task finish with
+// the 3xx response, so the recorded error is what the caller
+// checks (didCompleteWithError: preserves it).
 - (void)URLSession:(NSURLSession *)session
               task:(NSURLSessionTask *)task
 willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         newRequest:(NSURLRequest *)request
  completionHandler:(void (^)(NSURLRequest * _Nullable))completionHandler {
-    NSURL *original = task.originalRequest.URL;
-    NSURL *target = request.URL;
-    NSInteger originalPort = original.port != nil
-        ? original.port.integerValue
-        : ([original.scheme isEqualToString:@"https"] ? 443 : 80);
-    NSInteger targetPort = target.port != nil
-        ? target.port.integerValue
-        : ([target.scheme isEqualToString:@"https"] ? 443 : 80);
-    BOOL sameOrigin = original != nil && target != nil
-        && original.host.length > 0 && target.host.length > 0
-        && original.scheme.length > 0 && target.scheme.length > 0
-        && [original.scheme caseInsensitiveCompare:target.scheme ?: @""]
-               == NSOrderedSame
-        && [original.host caseInsensitiveCompare:target.host ?: @""]
-               == NSOrderedSame
-        && originalPort == targetPort
-        && target.user.length == 0 && target.password.length == 0;
-    self.redirectCount += 1;
-    if (!sameOrigin || self.redirectCount > 5) {
-        Log(LOG_W, @"Rejecting %@ redirect to %@://%@",
-            sameOrigin ? @"excess" : @"cross-origin",
-            target.scheme, target.host);
-        self.error = [NSError errorWithDomain:NSURLErrorDomain
-                                         code:NSURLErrorBadServerResponse
-                                     userInfo:nil];
-        completionHandler(nil);
-        return;
-    }
-    completionHandler(request);
+    Log(LOG_W, @"Rejecting redirect to %@://%@%@",
+        request.URL.scheme, request.URL.host, request.URL.path);
+    self.error = [NSError errorWithDomain:NSURLErrorDomain
+                                     code:NSURLErrorBadServerResponse
+                                 userInfo:nil];
+    completionHandler(nil);
 }
 - (void)URLSession:(NSURLSession *)session
           dataTask:(NSURLSessionDataTask *)dataTask
@@ -138,7 +160,10 @@ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
         [manager URLSession:session didReceiveChallenge:challenge
           completionHandler:completionHandler];
     } else {
-        completionHandler(NSURLSessionAuthChallengePerformDefaultHandling, nil);
+        // No manager means no pinned cert to verify against.
+        // Default handling would trust whatever certificate
+        // the host presented — fail closed instead.
+        completionHandler(NSURLSessionAuthChallengeCancelAuthenticationChallenge, nil);
     }
 }
 @end
@@ -155,19 +180,65 @@ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
 }
 
 + (NSData*) fixXmlVersion:(NSData*) xmlData {
-    NSString* dataString = [[NSString alloc] initWithData:xmlData encoding:NSUTF8StringEncoding];
-    if (dataString == nil) {
-        return xmlData;
+    // A genuinely UTF-16 body (BOM, or the NUL pattern of a
+    // leading '<' with no BOM — the XML spec's autodetect
+    // cases) is transcoded to UTF-8 first: the byte-wise
+    // prolog check in HttpResponse.h and the declaration
+    // rewrite below both work on UTF-8, and a UTF-16 body
+    // used to be rejected outright before the parser — which
+    // could have read it — ever saw it. UTF-32 BOMs are not
+    // transcoded (FF FE 00 00 is not UTF-16LE).
+    NSString* dataString = nil;
+    NSData* utf8Data = xmlData;
+    const unsigned char* raw = [xmlData bytes];
+    NSUInteger rawLength = [xmlData length];
+    NSStringEncoding utf16Encoding = 0;
+    if (rawLength >= 2 && raw[0] == 0xFF && raw[1] == 0xFE
+        && !(rawLength >= 4 && raw[2] == 0x00 && raw[3] == 0x00)) {
+        utf16Encoding = NSUTF16LittleEndianStringEncoding;
+    } else if (rawLength >= 2 && raw[0] == 0xFE && raw[1] == 0xFF) {
+        utf16Encoding = NSUTF16BigEndianStringEncoding;
+    } else if (rawLength >= 4 && raw[0] == '<' && raw[1] == 0x00
+               && raw[2] != 0x00 && raw[3] == 0x00) {
+        utf16Encoding = NSUTF16LittleEndianStringEncoding;
+    } else if (rawLength >= 4 && raw[0] == 0x00 && raw[1] == '<'
+               && raw[2] == 0x00 && raw[3] != 0x00) {
+        utf16Encoding = NSUTF16BigEndianStringEncoding;
+    }
+    if (utf16Encoding != 0) {
+        dataString = [[NSString alloc] initWithData:xmlData
+                                           encoding:utf16Encoding];
+        // Only transcode XML-looking text; anything else that
+        // happens to start with a UTF-16 BOM pattern is left
+        // byte-for-byte alone.
+        NSString* trimmed = [dataString
+            stringByTrimmingCharactersInSet:
+                [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (![trimmed hasPrefix:@"<"]
+            && ![trimmed hasPrefix:@"\uFEFF<"]) {
+            return xmlData;
+        }
+        utf8Data = [dataString dataUsingEncoding:NSUTF8StringEncoding];
+        if (utf8Data == nil) {
+            return xmlData;
+        }
+    } else {
+        dataString = [[NSString alloc] initWithData:xmlData
+                                           encoding:NSUTF8StringEncoding];
+        if (dataString == nil) {
+            return xmlData;
+        }
     }
     // Review-16 L5: rewrite the encoding only inside the
     // XML declaration. The old whole-body replace corrupted
     // any payload text containing "UTF-16" (an app named
     // "UTF-16 Tools" came back as "UTF-8 Tools"). Sunshine
     // declares UTF-16 while sending UTF-8 bytes; only the
-    // declaration lies. Residual: a body that is not valid
-    // UTF-8 at all bypasses this fix and reaches the XML
-    // parser as-is, which then honours its declared
-    // encoding — correct for a genuinely UTF-16 body.
+    // declaration lies. After the transcode above the bytes
+    // really are UTF-8, so a UTF-16 declaration must be
+    // rewritten the same way. Early returns below hand back
+    // utf8Data (the transcoded body), never the UTF-16
+    // original.
     NSUInteger length = [dataString length];
     NSUInteger start = 0;
     if (length > 0 && [dataString characterAtIndex:0] == 0xFEFF) {
@@ -191,13 +262,13 @@ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
             && [dataString characterAtIndex:start + 5] != '\r'
             && [dataString characterAtIndex:start + 5] != '\n'
             && [dataString characterAtIndex:start + 5] != '?')) {
-        return xmlData; // no declaration, nothing to fix
+        return utf8Data; // no declaration, nothing to fix
     }
     NSRange declarationEnd = [dataString rangeOfString:@"?>"
                                                 options:0
                                                   range:NSMakeRange(start, MIN(length - start, 512))];
     if (declarationEnd.location == NSNotFound) {
-        return xmlData;
+        return utf8Data;
     }
     NSRange declaration = NSMakeRange(start,
         declarationEnd.location + declarationEnd.length - start);
@@ -205,7 +276,7 @@ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
     NSRange encoding = [declarationString rangeOfString:@"encoding"
                                                  options:NSCaseInsensitiveSearch];
     if (encoding.location == NSNotFound) {
-        return xmlData;
+        return utf8Data;
     }
     NSRange valueSearch = NSMakeRange(encoding.location + encoding.length,
         [declarationString length] - encoding.location - encoding.length);
@@ -213,7 +284,7 @@ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
                                               options:NSCaseInsensitiveSearch
                                                 range:valueSearch];
     if (utf16.location == NSNotFound) {
-        return xmlData;
+        return utf8Data;
     }
     // Only the encoding attribute's value: between the
     // attribute name and the value there may be only
@@ -224,21 +295,31 @@ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
         characterSetWithCharactersInString:@" \t\r\n='\""];
     if ([between rangeOfCharacterFromSet:[allowed invertedSet]].location
             != NSNotFound) {
-        return xmlData;
+        return utf8Data;
     }
-    // The value must end at the closing quote — "UTF-16LE"
-    // is a different encoding, not a prefix to rewrite.
+    // The value must be exactly UTF-16, UTF-16LE or UTF-16BE
+    // ending at the closing quote — the whole value is
+    // rewritten, so a transcoded body never keeps a
+    // declaration naming an encoding its bytes no longer use.
     NSUInteger valueEnd = utf16.location + utf16.length;
+    if (valueEnd + 2 <= [declarationString length]) {
+        NSString* suffix = [declarationString substringWithRange:
+            NSMakeRange(valueEnd, 2)];
+        if ([suffix caseInsensitiveCompare:@"LE"] == NSOrderedSame
+            || [suffix caseInsensitiveCompare:@"BE"] == NSOrderedSame) {
+            valueEnd += 2;
+        }
+    }
     if (valueEnd >= [declarationString length]
         || ([declarationString characterAtIndex:valueEnd] != '"'
             && [declarationString characterAtIndex:valueEnd] != '\'')) {
-        return xmlData;
+        return utf8Data;
     }
     NSMutableString* fixed = [dataString mutableCopy];
     [fixed replaceCharactersInRange:NSMakeRange(declaration.location + utf16.location,
-                                                utf16.length)
+                                                valueEnd - utf16.location)
                          withString:@"UTF-8"];
-    return [fixed dataUsingEncoding:NSUTF8StringEncoding] ?: xmlData;
+    return [fixed dataUsingEncoding:NSUTF8StringEncoding] ?: utf8Data;
 }
 
 - (void) setServerCert:(NSData*) serverCert {
@@ -327,9 +408,28 @@ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
                 return NO;
             }
             [serverInfoResponse populateHost:dummyHost];
-            
-            // Pass the port back if the caller provided storage for it
-            if (_host) {
+
+            // Pass the port back if the caller provided
+            // storage for it — but never onto a known
+            // paired/pinned host. This lookup is
+            // unauthenticated HTTP: an impersonator at the
+            // address reporting the known UUID (checked
+            // above) used to write its chosen httpsPort
+            // onto the known host, where the next save
+            // persisted it and every later pinned-HTTPS
+            // URL was built on the attacker's port. For a
+            // protected host the looked-up port is used
+            // in memory only, for the immediate
+            // authenticated attempt below; a successful
+            // pinned-HTTPS answer populates (and persists)
+            // the real port. Certless/unpaired hosts keep
+            // the write-back: first pairing has nothing
+            // pinned to protect yet.
+            BOOL protectedHost = _host != nil
+                && (_host.serverCert.length > 0
+                    || _serverCert.length > 0
+                    || _host.pairState == PairStatePaired);
+            if (_host && !protectedHost) {
                 _host.httpsPort = dummyHost.httpsPort;
             }
             
@@ -362,16 +462,19 @@ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
         request.request.URL.scheme, request.request.URL.host, request.request.URL.path);
     GPHttpTaskDelegate *taskDelegate = [[GPHttpTaskDelegate alloc] init];
     taskDelegate.manager = self;
-    NSURLSession* urlSession = [NSURLSession sessionWithConfiguration:[NSURLSessionConfiguration ephemeralSessionConfiguration] delegate:taskDelegate delegateQueue:nil];
+    // Review-13 B-M2: overall deadline per request type (see
+    // GPOverallDeadline) — never forever, and no 10 s floor
+    // defeating fast-fail polls or capping large transfers.
+    // Enforced twice: as the session's resource timeout, and
+    // as the semaphore wait below (which also bounds a task
+    // stuck before the resource clock starts).
+    NSTimeInterval deadline = GPOverallDeadline(request.request);
+    NSURLSessionConfiguration *sessionConfig =
+        [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    sessionConfig.timeoutIntervalForResource = deadline;
+    NSURLSession* urlSession = [NSURLSession sessionWithConfiguration:sessionConfig delegate:taskDelegate delegateQueue:nil];
     NSURLSessionDataTask *task = [urlSession dataTaskWithRequest:request.request];
     [task resume];
-
-    // Review-13 B-M2: overall deadline — the request timeout
-    // plus a small grace for connect/TLS, never forever.
-    NSTimeInterval deadline = request.request.timeoutInterval + 5;
-    if (deadline < 10) {
-        deadline = 10;
-    }
     long waitResult = dispatch_semaphore_wait(taskDelegate.done,
         dispatch_time(DISPATCH_TIME_NOW, (int64_t)(deadline * NSEC_PER_SEC)));
     if (waitResult != 0) {
@@ -387,10 +490,17 @@ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
         httpStatusCode = taskDelegate.httpStatusCode;
         httpStatusMessage = taskDelegate.httpStatusMessage;
         NSData *data = taskDelegate.data;
-        if ([[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] != nil) {
-            requestResp = [HttpManager fixXmlVersion:data];
+        if ([request.response isKindOfClass:[AppAssetResponse class]]) {
+            requestResp = data; // binary box art, never XML-fixed
         } else {
-            requestResp = data;
+            // Unconditional: fixXmlVersion: itself decides —
+            // genuine UTF-16 is transcoded, the lying UTF-16
+            // declaration on UTF-8 bytes is rewritten, and a
+            // non-XML/non-UTF-8 body passes through unchanged.
+            // Gating on "is valid UTF-8" here used to send
+            // genuine UTF-16 to the prolog check raw, where it
+            // was rejected.
+            requestResp = [HttpManager fixXmlVersion:data];
         }
     }
     [urlSession invalidateAndCancel];
@@ -422,7 +532,13 @@ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
             [self executeRequestSynchronously:request];
         }
     }
-    else if (respError && [respError code] == NSURLErrorServerCertificateUntrusted) {
+    else if (respError && ([respError code] == NSURLErrorServerCertificateUntrusted
+             // A pin mismatch/empty pin now cancels the auth
+             // challenge (never default handling), which the
+             // session reports as user-cancelled authentication.
+             // It is the same certificate-trust failure: same
+             // HTTP fallback for re-pairing, same message.
+             || [respError code] == NSURLErrorUserCancelledAuthentication)) {
         // Review-13 B-L6: no assert (an empty/missing pinned
         // cert is exactly how this happens), and the response
         // gets a real status — it used to stay 0 with no
@@ -436,7 +552,9 @@ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
             request.fallbackRequest = NULL;
             [self executeRequestSynchronously:request];
         } else if (request.response) {
-            request.response.statusCode = [respError code];
+            // Normalized: pin failures surface as the
+            // certificate error they are, not -1012.
+            request.response.statusCode = NSURLErrorServerCertificateUntrusted;
             request.response.statusMessage =
                 @"The PC's certificate doesn't match the one saved when you paired. If you reinstalled Sunshine, remove this PC and pair again.";
         }
@@ -522,7 +640,8 @@ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
     }
     
     NSString* urlString = [NSString stringWithFormat:@"%@/applist?uniqueid=%@", _baseHTTPSURL, _uniqueId];
-    return [self createRequestFromString:urlString timeout:NORMAL_TIMEOUT_SEC];
+    // Large body: longer idle timeout, 45 s overall deadline.
+    return [self createRequestFromString:urlString timeout:LARGE_TIMEOUT_SEC];
 }
 
 - (NSURLRequest *)newServerInfoRequest:(bool)fastFail {
@@ -593,7 +712,8 @@ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
     }
     
     NSString* urlString = [NSString stringWithFormat:@"%@/appasset?uniqueid=%@&appid=%@&AssetType=2&AssetIdx=0", _baseHTTPSURL, _uniqueId, [self gpEncodedQueryValue:appId]];
-    return [self createRequestFromString:urlString timeout:NORMAL_TIMEOUT_SEC];
+    // Box art can be megabytes: longer idle timeout, 45 s overall.
+    return [self createRequestFromString:urlString timeout:LARGE_TIMEOUT_SEC];
 }
 
 - (NSString*) bytesToHex:(NSData*)data {
@@ -608,9 +728,13 @@ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
 // Returns an array containing the certificate
 - (NSArray*)getCertificate:(SecIdentityRef) identity {
     SecCertificateRef certificate = nil;
-    
-    SecIdentityCopyCertificate(identity, &certificate);
-    
+
+    if (identity == nil
+        || SecIdentityCopyCertificate(identity, &certificate) != errSecSuccess
+        || certificate == nil) {
+        return @[];
+    }
+
     return [[NSArray alloc] initWithObjects:(__bridge_transfer id)certificate, nil];
 }
 
@@ -618,6 +742,10 @@ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
 - (SecIdentityRef)getClientCertificate {
     SecIdentityRef identityApp = nil;
     CFDataRef p12Data = (__bridge CFDataRef)[CryptoManager readP12FromFile];
+    if (p12Data == nil || CFDataGetLength(p12Data) == 0) {
+        Log(LOG_E, @"Error opening Certificate.");
+        return nil;
+    }
 
     CFStringRef password = CFSTR("limelight");
     const void *keys[] = { kSecImportExportPassphrase };
@@ -651,44 +779,43 @@ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
 }
 
 - (void)URLSession:(NSURLSession *)session didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge completionHandler:(nonnull void (^)(NSURLSessionAuthChallengeDisposition, NSURLCredential * __nullable))completionHandler {
-    // Allow untrusted server certificates
+    // Pinned-certificate verification. The pin is the leaf
+    // certificate saved at pairing; it is compared regardless
+    // of chain length (a server presenting intermediates must
+    // not bypass — or break — the check). EVERY failure
+    // cancels the challenge: no leaf, unparseable leaf, empty
+    // pin, or mismatch. Default handling here trusted any
+    // publicly-valid certificate, so a different service on
+    // the probed address (or a MITM with a real cert for a
+    // name it controls) passed verification for a paired host.
     if([challenge.protectionSpace.authenticationMethod isEqualToString:NSURLAuthenticationMethodServerTrust])
     {
-        if (SecTrustGetCertificateCount(challenge.protectionSpace.serverTrust) != 1) {
-            Log(LOG_E, @"Server certificate count mismatch");
-            completionHandler(NSURLSessionAuthChallengePerformDefaultHandling, NULL);
-            return;
+        SecTrustRef serverTrust = challenge.protectionSpace.serverTrust;
+        SecCertificateRef actualCert = nil;
+        if (serverTrust != nil
+            && SecTrustGetCertificateCount(serverTrust) > 0) {
+            actualCert = SecTrustGetCertificateAtIndex(serverTrust, 0);
         }
-        
-        SecCertificateRef actualCert = SecTrustGetCertificateAtIndex(challenge.protectionSpace.serverTrust, 0);
-        if (actualCert == nil) {
-            Log(LOG_E, @"Server certificate parsing error");
-            completionHandler(NSURLSessionAuthChallengePerformDefaultHandling, NULL);
-            return;
-        }
-        
-        CFDataRef actualCertData = SecCertificateCopyData(actualCert);
-        if (actualCertData == nil) {
-            Log(LOG_E, @"Server certificate data parsing error");
-            completionHandler(NSURLSessionAuthChallengePerformDefaultHandling, NULL);
-            return;
-        }
-        
+        CFDataRef actualCertData = actualCert != nil
+            ? SecCertificateCopyData(actualCert) : nil;
+
         // Review-8: CFEqual with a NULL pinned cert crashes; no
         // pinned cert is simply a mismatch.
-        if (_serverCert.length == 0
-            || !CFEqual(actualCertData, (__bridge CFDataRef)_serverCert)) {
-            Log(LOG_E, @"Server certificate mismatch");
+        BOOL pinMatches = actualCertData != nil
+            && _serverCert.length > 0
+            && CFEqual(actualCertData, (__bridge CFDataRef)_serverCert);
+        if (actualCertData != nil) {
             CFRelease(actualCertData);
-            completionHandler(NSURLSessionAuthChallengePerformDefaultHandling, NULL);
+        }
+        if (!pinMatches) {
+            Log(LOG_E, @"Server certificate pin verification failed");
+            completionHandler(NSURLSessionAuthChallengeCancelAuthenticationChallenge, NULL);
             return;
         }
-        
-        CFRelease(actualCertData);
-        
-        // Allow TLS handshake to proceed
+
+        // Leaf matches the pin: allow the TLS handshake.
         completionHandler(NSURLSessionAuthChallengeUseCredential,
-                          [NSURLCredential credentialForTrust: challenge.protectionSpace.serverTrust]);
+                          [NSURLCredential credentialForTrust: serverTrust]);
     }
     // Respond to client certificate challenge with our certificate
     else if ([challenge.protectionSpace.authenticationMethod isEqualToString:NSURLAuthenticationMethodClientCertificate])

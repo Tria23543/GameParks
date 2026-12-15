@@ -27,12 +27,34 @@ import Foundation
     /// The GameStream HTTP port (Sunshine / GeForce Experience).
     private static let gameStreamPort: UInt16 = 47989
     private static let probeTimeoutMs: Int32 = 700
-    /// Upper bound on one address's validation. discoverHost performs
-    /// synchronous HTTP whose waits are bounded only by NSURLSession's
-    /// longest timeout; a host that accepts TCP but never answers
-    /// would otherwise park the probe — and with it the whole scan.
-    private static let validationTimeout: TimeInterval = 8
+    /// Upper bound on one address's validation, DERIVED from what
+    /// discoverHost can legitimately take — the old flat 8 s
+    /// abandoned slow-but-legit hosts (and abandonment blocks the
+    /// discovery-queue add, so the host was lost, not just late):
+    ///   serverinfo: NORMAL_TIMEOUT_SEC 5 s request, HttpManager
+    ///     overall deadline max(10, timeout + 5) = 10 s;
+    ///   401 fallback: a second executeRequestSynchronously, +10 s;
+    ///   STUN external-address lookup: 3 s receive window;
+    ///   slack for STUN DNS + scheduling: 5 s.
+    /// 10 + 10 + 3 + 5 = 28 s. A silent host still returns at the
+    /// 10 s HttpManager deadline; this bound only abandons work
+    /// that has exceeded every legitimate wait inside discoverHost.
+    private static let validationTimeout: TimeInterval = 28
     private static let maxConcurrentProbes = 40
+
+    /// Total in-flight discoverHost validations, INCLUDING
+    /// abandoned ones. The probe queue bounds probe operations,
+    /// but validate() runs discoverHost on a side queue: on the
+    /// old design a timed-out validation's orphan kept running
+    /// while its probe slot moved on and started another, so
+    /// orphans accumulated well past the 40-probe bound (each
+    /// orphan lives up to the derived bound above). A validation
+    /// now holds one of these slots from dispatch until
+    /// discoverHost actually returns — abandonment frees the
+    /// probe, never the slot — so in-flight validations can
+    /// never exceed maxConcurrentProbes, however many time out.
+    private let validationSlots =
+        DispatchSemaphore(value: GPSubnetScanner.maxConcurrentProbes)
 
     /// Bounded-concurrency probe pool. (v1.1 enqueued one block per
     /// address on a concurrent GCD queue and parked ~253 threads on a
@@ -105,7 +127,8 @@ import Foundation
             let value = candidate.intValue
             if value >= 1 && value <= 65535 {
                 let port = UInt16(value)
-                if port != Self.gameStreamPort {
+                if port != Self.gameStreamPort
+                    && Self.isPlausibleGameStreamHTTPPort(port) {
                     customPorts.insert(port)
                 }
             }
@@ -120,6 +143,12 @@ import Foundation
             return
         }
         let group = DispatchGroup()
+        // UUIDs already reported by THIS sweep. Candidate identity
+        // is (address, port) — two Sunshine instances on one IP
+        // differ only by port — so every candidate port is tried
+        // (below), and this set is what stops the SAME instance
+        // answering on two ports from being reported twice.
+        let reported = ReportedHosts()
         for address in addresses {
             group.enter()
             probeQueue.addOperation {
@@ -143,9 +172,16 @@ import Foundation
                     if let host = self.validate(address: target, discoveryManager: discoveryManager,
                                                 removalGenerationsAtStart: removalGenerationsAtStart,
                                                 isCurrent: { self.currentGeneration() == gen }),
-                       self.currentGeneration() == gen {
+                       self.currentGeneration() == gen,
+                       reported.claim(host.uuid) {
                         onHost(host)
-                        break
+                        // No break: a second instance on this IP
+                        // at another candidate port is a different
+                        // PC (different UUID) and was invisible
+                        // while the first find ended the address.
+                        // The same instance on a second port is
+                        // filtered by discoverHost's known-host
+                        // marker and by `reported` above.
                     }
                 }
             }
@@ -159,9 +195,9 @@ import Foundation
     /// result. The discoverHost callback can land after the wait
     /// below has timed out and validate has returned; the lock +
     /// abandonment flag mean the orphaned block never writes the
-    /// result unsynchronised after abandonment. (This guards the
-    /// hand-off only — the probe-slot design itself is unchanged;
-    /// see A-59, still partial.)
+    /// result unsynchronised after abandonment. (The orphan
+    /// itself is bounded by validationSlots, held until
+    /// discoverHost returns.)
     private final class ValidateBox {
         private let lock = NSLock()
         private var stored: TemporaryHost?
@@ -196,16 +232,81 @@ import Foundation
         }
     }
 
+    /// Thread-safe set of host UUIDs one sweep has reported.
+    private final class ReportedHosts {
+        private let lock = NSLock()
+        private var uuids = Set<String>()
+
+        /// True the first time a UUID is claimed. A nil/empty UUID
+        /// claims nothing and always reports (discoverHost already
+        /// refuses UUID-less hosts; never let this set merge two
+        /// distinct hosts under one empty key).
+        func claim(_ uuid: String?) -> Bool {
+            guard let uuid = uuid, !uuid.isEmpty else { return true }
+            lock.lock()
+            defer { lock.unlock() }
+            return uuids.insert(uuid).inserted
+        }
+    }
+
+    /// Candidate ports arrive from known hosts' address fields —
+    /// including external/WAN addresses, whose forwarded port says
+    /// nothing about the LAN, and httpsPort + 5, which is only the
+    /// HTTP port if that httpsPort was the LAN base. Sweeping
+    /// every such port probed unrelated LAN services (a WAN
+    /// forward of 443/8080 swept every address's web server).
+    /// Restrict the sweep to plausible GameStream HTTP ports:
+    /// unprivileged (>= 1024; Sunshine/GFE bind 47989 by default
+    /// and a custom base below 1024 needs admin rights nobody
+    /// grants it) and not a well-known other service. A PC on an
+    /// excluded port is still reachable by manual add-by-IP,
+    /// which does not go through this filter.
+    private static func isPlausibleGameStreamHTTPPort(_ port: UInt16) -> Bool {
+        if port < 1024 {
+            return false
+        }
+        // Well-known non-GameStream TCP services commonly found
+        // on LAN PCs/NASes: MQTT, NFS, MySQL, RDP, Synology,
+        // PostgreSQL, VNC, Redis, AirPlay, HTTP-alt, HTTPS-alt,
+        // Plex, MongoDB.
+        let otherServices: Set<UInt16> = [
+            1883, 2049, 3306, 3389, 5000, 5001, 5357, 5432, 5900,
+            6379, 7000, 8000, 8008, 8080, 8081, 8443, 8888, 9000,
+            9090, 10000, 27017, 32400,
+        ]
+        return !otherServices.contains(port)
+    }
+
     /// Runs DiscoveryManager.discoverHost on a side queue and waits
-    /// with a bound. On timeout the probe is abandoned (nil); the
-    /// orphaned request is left to time out on its own queue, so one
-    /// silent host can no longer stall the sweep or its completion.
+    /// with the derived bound. On timeout the probe is abandoned
+    /// (nil) so one hung host cannot stall the sweep, but the
+    /// orphan keeps its validation slot (see validationSlots)
+    /// until discoverHost actually returns, so abandoned work is
+    /// inside the same 40-validation cap as live work.
     private func validate(address: String, discoveryManager: DiscoveryManager,
                           removalGenerationsAtStart: [String: NSNumber],
                           isCurrent: @escaping () -> Bool) -> TemporaryHost? {
+        // Acquire a validation slot before dispatching. Poll so a
+        // cancelled/superseded sweep stops queueing, and bound the
+        // wait by the same derived bound: if every slot is held
+        // by work that has itself exceeded that bound, skip this
+        // candidate rather than park the sweep behind orphans.
+        let acquireDeadline = Date().addingTimeInterval(Self.validationTimeout)
+        while validationSlots.wait(timeout: .now() + 0.25) != .success {
+            if !isCurrent() || Date() >= acquireDeadline {
+                return nil
+            }
+        }
+        guard isCurrent() else {
+            validationSlots.signal()
+            return nil
+        }
         let semaphore = DispatchSemaphore(value: 0)
         let box = ValidateBox()
         DispatchQueue.global(qos: .userInitiated).async {
+            // The slot is released only when discoverHost returns,
+            // however long after abandonment that is.
+            defer { self.validationSlots.signal() }
             // GP v2.5 (A-57): the token-aware variant re-checks the
             // sweep generation immediately before discoverHost would
             // add the host to the discovery queue, so a validation that

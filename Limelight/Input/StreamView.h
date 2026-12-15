@@ -65,6 +65,25 @@
 // stream teardown (the interaction/drag/long-press timers
 // retain their targets, so dealloc alone never runs).
 - (void) gpTeardown;
+// Review-30: modal input suspension. StreamView detects a
+// presented panel/alert itself (timer + input-path checks)
+// and suspends pad/mouse/key/X1 input behind it; StreamFrame
+// may also drive it explicitly around presenting/dismissing
+// the stream panel for immediacy.
+- (void) gpSetInputSuspended:(BOOL)suspended;
+// Review-30: cancel an in-flight paste (new paste, live
+// input, keyboard close and modal suspension also cancel).
+- (void) gpCancelPaste;
+// Review-30: left-edge exit-swipe guard for StreamFrame's
+// recognizer (delegate shouldBegin / action state check):
+// NO when the swipe touch began on an on-screen control,
+// another finger is down, the keyboard is open, or input
+// is modal-suspended; requires a deliberate rightward
+// translation. Pass the UIScreenEdgePanGestureRecognizer.
+- (BOOL) gpShouldAllowEdgeExitSwipe:(id)recognizer;
+// Begin variant for gestureRecognizerShouldBegin: (no
+// translation threshold yet at that point).
+- (BOOL) gpShouldAllowEdgeExitSwipeBegin:(id)recognizer;
 
 #if !TARGET_OS_TV
 - (void) updateCursorLocation:(CGPoint)location isMouse:(BOOL)isMouse;

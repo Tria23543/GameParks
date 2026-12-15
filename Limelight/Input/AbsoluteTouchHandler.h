@@ -15,6 +15,11 @@ NS_ASSUME_NONNULL_BEGIN
 -(id)initWithView:(StreamView*)view;
 // Review-13 A6: invalidate the long-press timer + release buttons.
 -(void)gpInvalidateTimers;
+// Review-30: cancel the current gesture without retiring
+// the handler (three-finger keyboard gesture / modal):
+// release any drag/button, forget active touches, so the
+// consumed fingers' lift cannot click/scroll.
+-(void)gpCancelCurrentGesture;
 
 @end
 

@@ -36,6 +36,19 @@
 // stay in both of those cases).
 @property (nonatomic, copy) NSUInteger (^gpRemovalGenerationForUUID)(NSString *uuid);
 @property (nonatomic, copy) BOOL (^gpHostIsQueued)(NSString *uuid);
+// Per-host data version, bumped by the manager whenever it
+// merges/pauses/removes the host. The worker captures it
+// with its snapshot and rechecks it around the out-of-lock
+// save: a moved version means newer host data exists than
+// the snapshot holds, so the save must re-snapshot the
+// current host instead of overwriting the newer data with
+// the stale copy (and repeat if it moves again mid-save).
+@property (nonatomic, copy) NSUInteger (^gpDataVersionForUUID)(NSString *uuid);
+// Whether the host is currently paused (an activation /
+// app-list / pairing operation owns it). A worker whose
+// save lands while paused must not persist its snapshot
+// under that operation — the resume repolls and saves.
+@property (nonatomic, copy) BOOL (^gpHostIsPaused)(NSString *uuid);
 
 - (id) initWithHost:(TemporaryHost*)host uniqueId:(NSString*)uniqueId;
 - (void) discoverHost;

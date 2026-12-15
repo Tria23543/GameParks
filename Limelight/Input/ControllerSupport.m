@@ -82,6 +82,30 @@ static NSUInteger gpRelativeCursorMoveGeneration;
 // when parked (per-key, not per-source).
 static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
     *gpPendingKeyReleasesBySource;
+// Review-30: modal suspension + typed-text modifier
+// suspension + live-input generation (see the header).
+static BOOL gpInputSuspended;
+static int gpTypedModifierSuspensionDepth;
+static NSMutableSet<NSNumber *> *gpSuppressedModifierIdentities;
+static NSUInteger gpLiveInputGeneration;
+
+static BOOL gpIsModifierIdentity(NSNumber *identity) {
+    switch ([identity intValue]) {
+        case 0x10: case 0x11: case 0x12:       // generic Shift/Ctrl/Alt
+        case 0x5B: case 0x5C:                  // L/R GUI
+        case 0xA0: case 0xA1:                  // L/R Shift
+        case 0xA2: case 0xA3:                  // L/R Ctrl
+        case 0xA4: case 0xA5:                  // L/R Alt
+            return YES;
+        default:
+            return NO;
+    }
+}
+static BOOL gpIsTypedSource(NSString *source) {
+    return [source isEqualToString:@"typed"]
+        || [source isEqualToString:@"typed-modifier"]
+        || [source hasPrefix:@"textfield:"];
+}
 
 + (void)gpEnsureStorage {
     if (gpMouseMasksBySource == nil) {
@@ -95,6 +119,7 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
         gpKeyOrder = [NSMutableArray array];
         gpToolbarOwnersBySource = [NSMutableDictionary dictionary];
         gpPendingKeyReleasesBySource = [NSMutableDictionary dictionary];
+        gpSuppressedModifierIdentities = [NSMutableSet set]; // Review-30
     }
 }
 // Review-27: aggregate spec = earliest current holder's.
@@ -185,6 +210,9 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
         [self gpDropMomentaryKeySourcesLocked];
         gpGateOwner = owner;
         gpGateEstablished = NO;
+        gpInputSuspended = NO; // Review-30: a new stream starts unsuspended
+        gpTypedModifierSuspensionDepth = 0;
+        [gpSuppressedModifierIdentities removeAllObjects];
         gpGateGeneration += 1;
         gpSentMouseMask = 0; // Review-15 A2: new owner, new session
         [gpSentKeys removeAllObjects];
@@ -220,6 +248,9 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
             // release suppressed while disconnected cannot
             // suppress the next session's replay.
             [self gpEnsureStorage];
+            if (!established) {
+                gpInputSuspended = NO; // Review-30: never carry it across sessions
+            }
             gpSentMouseMask = 0;
             [gpSentKeys removeAllObjects];
             [gpSentKeySpecs removeAllObjects]; // Review-27
@@ -295,6 +326,17 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
         [self gpEnsureStorage];
         NSUInteger before = [self gpMouseCountLocked:button];
         NSUInteger mask = [gpMouseMasksBySource[source] unsignedIntegerValue];
+        // Review-30: a press that BEGINS behind a modal panel
+        // is panel interaction, not host input — ignore it
+        // entirely so it cannot replay when the panel closes.
+        // A repeat of a pre-suspension hold, and every
+        // release, still process below.
+        if (gpInputSuspended && pressed && !(mask & (1u << button))) {
+            return;
+        }
+        if (pressed && !(mask & (1u << button))) {
+            gpLiveInputGeneration += 1; // Review-30: focus may move
+        }
         // Review-15 A5: a release from a source that never
         // pressed is a no-op — it must not disturb another
         // source's hold or the sent set.
@@ -308,7 +350,7 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
             gpMouseMasksBySource[source] = @(mask);
         }
         NSUInteger after = [self gpMouseCountLocked:button];
-        if (!gpGateEstablished) {
+        if (!gpGateEstablished || gpInputSuspended) { // Review-30
             if (after == 0) {
                 gpSentMouseMask &= ~(1u << button); // Review-15 A2
             }
@@ -388,6 +430,18 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
         [self gpEnsureStorage];
         NSNumber *identity = [self gpKeyIdentity:keycode];
         NSUInteger before = [self gpKeyCountLocked:identity];
+        // Review-30: as mouse above — a key press beginning
+        // behind a modal panel is ignored, not recorded.
+        // Momentary typed pairs are likewise dropped while
+        // suspended (they must not replay on resume).
+        if (gpInputSuspended && down
+            && ![gpKeysBySource[source] containsObject:identity]) {
+            return;
+        }
+        if (down && [source isEqualToString:@"physical"]
+            && ![gpKeysBySource[source] containsObject:identity]) {
+            gpLiveInputGeneration += 1; // Review-30
+        }
         NSMutableSet<NSNumber *> *keys = gpKeysBySource[source];
         if (keys == nil) {
             keys = [NSMutableSet set];
@@ -457,7 +511,16 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
             }
         }
         NSUInteger after = [self gpKeyCountLocked:identity];
-        if (!gpGateEstablished) {
+        // Review-30: a non-typed modifier pressed during
+        // typed-text suspension is recorded (above) but not
+        // sent; End re-presses it if still held. Its release
+        // likewise sends nothing (it was never sent down).
+        BOOL gpModifierSuppressed = gpTypedModifierSuspensionDepth > 0
+            && gpIsModifierIdentity(identity) && !gpIsTypedSource(source);
+        if (gpModifierSuppressed && down) {
+            [gpSuppressedModifierIdentities addObject:identity];
+        }
+        if (!gpGateEstablished || gpInputSuspended || gpModifierSuppressed) {
             if (after == 0) {
                 [gpKeySpecs removeObjectForKey:identity];
                 [gpSentKeys removeObject:identity]; // Review-15 A2
@@ -507,7 +570,8 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
 }
 + (BOOL)gpSendUtf8Text:(NSData *)utf8 onlyIfGeneration:(NSUInteger)generation {
     @synchronized ([GPInputGate class]) {
-        if (!gpGateEstablished || generation != gpGateGeneration
+        if (!gpGateEstablished || gpInputSuspended // Review-30
+            || generation != gpGateGeneration
             || utf8.length == 0) {
             return NO;
         }
@@ -648,7 +712,7 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
     }
 }
 + (void)gpReplayHeldInputLocked {
-    if (!gpGateEstablished) {
+    if (!gpGateEstablished || gpInputSuspended) { // Review-30
         return;
     }
     // Review-15 A2: idempotent — only held input this host
@@ -683,6 +747,148 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
         [self gpReplayHeldInputLocked];
     }
 }
+// Review-30: see the header. Suspend sends the releases for
+// everything this host session was sent (keys in reverse
+// press order, then mouse — the usual unwind is mouse
+// first; here both go before the panel is usable, and a
+// modifier must not outlive the click it modified, so
+// mouse first), clears the sent sets, and keeps the held
+// records. Resume replays the still-held aggregate.
++ (void)gpSetInputSuspended:(BOOL)suspended owner:(id)owner {
+    @synchronized ([GPInputGate class]) {
+        [self gpEnsureStorage];
+        if (owner == nil || gpGateOwner != owner
+            || gpInputSuspended == suspended) {
+            return;
+        }
+        gpInputSuspended = suspended;
+        if (suspended) {
+            // Releases first: dropping momentary sources
+            // first would erase the sent record of an
+            // in-flight typed down and strand it on the host.
+            if (gpGateEstablished) {
+                for (int button = BUTTON_X2; button >= BUTTON_LEFT; button--) {
+                    if (gpSentMouseMask & (1u << button)) {
+                        LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, button);
+                    }
+                }
+                for (NSNumber *identity in [gpKeyOrder reverseObjectEnumerator]) {
+                    if ([gpSentKeys containsObject:identity]
+                        && gpSentKeySpecs[identity] != nil) {
+                        [self gpSendKeyLocked:gpSentKeySpecs[identity] down:NO];
+                    }
+                }
+            }
+            gpSentMouseMask = 0;
+            [gpSentKeys removeAllObjects];
+            [gpSentKeySpecs removeAllObjects];
+            [self gpDropMomentaryKeySourcesLocked];
+        } else {
+            [self gpReplayHeldInputLocked];
+        }
+    }
+}
++ (BOOL)gpIsInputSuspended {
+    @synchronized ([GPInputGate class]) {
+        return gpInputSuspended;
+    }
+}
++ (BOOL)gpAnyMouseButtonHeld {
+    @synchronized ([GPInputGate class]) {
+        [self gpEnsureStorage];
+        return [self gpAnyMouseHeldLocked];
+    }
+}
++ (void)gpBeginTypedTextModifierSuspension {
+    @synchronized ([GPInputGate class]) {
+        [self gpEnsureStorage];
+        gpTypedModifierSuspensionDepth += 1;
+        if (gpTypedModifierSuspensionDepth > 1) {
+            return;
+        }
+        // Release every held non-typed modifier to the host.
+        // Records stay; gpKey: keeps new modifier presses
+        // unsent while the depth is nonzero.
+        for (NSNumber *identity in [gpKeyOrder copy]) {
+            if (!gpIsModifierIdentity(identity)
+                || [self gpKeyCountLocked:identity] == 0) {
+                continue;
+            }
+            BOOL heldByNonTyped = NO;
+            for (NSString *source in gpKeysBySource) {
+                if (!gpIsTypedSource(source)
+                    && [gpKeysBySource[source] containsObject:identity]) {
+                    heldByNonTyped = YES;
+                    break;
+                }
+            }
+            if (!heldByNonTyped) {
+                continue;
+            }
+            [gpSuppressedModifierIdentities addObject:identity];
+            if (gpGateEstablished && !gpInputSuspended
+                && [gpSentKeys containsObject:identity]
+                && gpSentKeySpecs[identity] != nil) {
+                [self gpSendKeyLocked:gpSentKeySpecs[identity] down:NO];
+            }
+            [gpSentKeys removeObject:identity];
+            [gpSentKeySpecs removeObjectForKey:identity];
+        }
+    }
+}
++ (void)gpEndTypedTextModifierSuspension {
+    @synchronized ([GPInputGate class]) {
+        [self gpEnsureStorage];
+        if (gpTypedModifierSuspensionDepth > 0) {
+            gpTypedModifierSuspensionDepth -= 1;
+        }
+        if (gpTypedModifierSuspensionDepth > 0) {
+            return;
+        }
+        NSSet<NSNumber *> *suppressed =
+            [gpSuppressedModifierIdentities copy];
+        [gpSuppressedModifierIdentities removeAllObjects];
+        if (!gpGateEstablished || gpInputSuspended) {
+            return; // resume/establishment replay sends them
+        }
+        for (NSNumber *identity in gpKeyOrder) {
+            if ([suppressed containsObject:identity]
+                && [self gpKeyCountLocked:identity] > 0
+                && gpKeySpecs[identity] != nil
+                && ![gpSentKeys containsObject:identity]) {
+                [self gpSendKeyLocked:gpKeySpecs[identity] down:YES];
+                [gpSentKeys addObject:identity];
+                gpSentKeySpecs[identity] = gpKeySpecs[identity];
+            }
+        }
+    }
+}
++ (NSUInteger)gpLiveInputGeneration {
+    @synchronized ([GPInputGate class]) {
+        return gpLiveInputGeneration;
+    }
+}
++ (char)gpHeldModifierMask {
+    @synchronized ([GPInputGate class]) {
+        [self gpEnsureStorage];
+        char mask = 0;
+        for (NSString *source in gpKeysBySource) {
+            if (gpIsTypedSource(source)) {
+                continue;
+            }
+            for (NSNumber *identity in gpKeysBySource[source]) {
+                switch ([identity intValue]) {
+                    case 0x10: case 0xA0: case 0xA1: mask |= MODIFIER_SHIFT; break;
+                    case 0x11: case 0xA2: case 0xA3: mask |= MODIFIER_CTRL; break;
+                    case 0x12: case 0xA4: case 0xA5: mask |= MODIFIER_ALT; break;
+                    case 0x5B: case 0x5C: mask |= MODIFIER_META; break;
+                    default: break;
+                }
+            }
+        }
+        return mask;
+    }
+}
 @end
 
 @implementation ControllerSupport {
@@ -704,10 +910,17 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
     // Review-3 A1: the delegate (stream VC) retains this object.
     __weak id<ControllerSupportDelegate> _delegate;
     
-    float accumulatedDeltaX;
-    float accumulatedDeltaY;
-    float accumulatedScrollX;
-    float accumulatedScrollY;
+    // Review-30: per-mouse move/scroll accumulators, keyed
+    // by the GCMouse pointer: @[dx, dy, scrollX, scrollY].
+    // The shared ivars leaked one mouse's residual into
+    // another's first event and survived disconnect.
+    NSMutableDictionary<NSValue *, NSMutableArray<NSNumber *> *>
+        *_gpMouseAccumulators;
+    // Review-30: quit-combo hold state (emulated/split
+    // variants) + disarm-until-break latch (modal/establish).
+    NSUInteger _gpQuitHoldGeneration;
+    Controller *_gpQuitHoldController;
+    BOOL _gpQuitDisarmedUntilBreak;
     
     // Review-3 A1: StreamView retains the OSC.
     __weak OnScreenControls *_osc;
@@ -856,7 +1069,7 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
                             // established compared duplicate on
                             // the first established tick and was
                             // never sent until it changed.
-                            if (![GPInputGate gpIsEstablished]) return; // Review-14 A-F1
+                            if (![GPInputGate gpIsEstablished] || [GPInputGate gpIsInputSuspended]) return; // Review-14/30
                             // Don't send duplicate samples
                             GCAcceleration lastAccelSample = controller.lastAccelSample;
                             GCAcceleration accelSample = controller.gamepad.motion.acceleration;
@@ -891,7 +1104,7 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
                                 [timer invalidate];
                                 return;
                             }
-                            if (![GPInputGate gpIsEstablished]) return; // Review-27/14: see accel
+                            if (![GPInputGate gpIsEstablished] || [GPInputGate gpIsInputSuspended]) return; // Review-27/30: see accel
                             // Don't send duplicate samples
                             GCRotationRate lastGyroSample = controller.lastGyroSample;
                             GCRotationRate gyroSample = controller.gamepad.motion.rotationRate;
@@ -1056,6 +1269,163 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
     return (_multiController ? _controllerNumbers : 1) | (_oscEnabled ? 1 : 0);
 }
 
+// Review-30: quit-combo classification. 0 = not held,
+// 1 = classic single-source physical Start+Select+LB+RB
+// exactly (immediate, as upstream), 2 = emulated-Select
+// (Start+LB is Select, so Start+LB+RB) or split across
+// the merged OSC+pad pair (hold-to-exit, below). Any
+// extra button flag blocks it — the old superset test
+// exited with e.g. A also held. An emulated SPECIAL
+// (Start+Select / Start+RB rewriting) is not "extra";
+// a physical SPECIAL/home press is.
+-(int) gpQuitCandidateVariantForController:(Controller*)controller
+{
+    Controller *merged = controller.mergedWithController;
+    int physical = controller.physicalButtonFlags
+        | (merged ? merged.physicalButtonFlags : 0);
+    int reported = controller.lastButtonFlags
+        | (merged ? merged.lastButtonFlags : 0);
+    int emulating = controller.emulatingButtonFlags
+        | (merged ? merged.emulatingButtonFlags : 0);
+    BOOL start = (physical | reported) & PLAY_FLAG;
+    BOOL select = ((physical | reported) & BACK_FLAG)
+        || (emulating & EMULATING_SELECT);
+    BOOL lb = (physical | reported) & LB_FLAG;
+    BOOL rb = (physical | reported) & RB_FLAG;
+    if (!start || !select || !lb || !rb) {
+        return 0;
+    }
+    int extra = (physical | reported)
+        & ~(PLAY_FLAG | BACK_FLAG | LB_FLAG | RB_FLAG);
+    if (emulating & EMULATING_SPECIAL) {
+        extra &= ~SPECIAL_FLAG;
+    }
+    if (extra != 0) {
+        return 0;
+    }
+    const int quitCombo = PLAY_FLAG | BACK_FLAG | LB_FLAG | RB_FLAG;
+    BOOL controllerEmpty = controller.physicalButtonFlags == 0
+        && controller.lastButtonFlags == 0;
+    BOOL mergedEmpty = merged == nil
+        || (merged.physicalButtonFlags == 0
+            && merged.lastButtonFlags == 0);
+    if ((mergedEmpty && controller.physicalButtonFlags == quitCombo)
+        || (controllerEmpty && merged != nil
+            && merged.physicalButtonFlags == quitCombo)) {
+        return 1;
+    }
+    return 2;
+}
+
+-(void) gpZeroController:(Controller*)controller
+{
+    controller.lastButtonFlags = 0;
+    controller.physicalButtonFlags = 0;
+    controller.emulatingButtonFlags = 0;
+}
+
+// Review-30: delayed exit for the hold variant. Re-checks
+// everything at fire time; a break, a modal, a swap or a
+// cleanup in the gap cancels it (generation bump).
+-(void) gpScheduleQuitHoldForController:(Controller*)controller
+{
+    if (_gpQuitHoldController == controller
+        || _gpQuitHoldController == controller.mergedWithController) {
+        return; // already counting this hold (either source)
+    }
+    _gpQuitHoldController = controller;
+    NSUInteger generation = ++_gpQuitHoldGeneration;
+    __weak ControllerSupport *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(0.75 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        ControllerSupport *strongSelf = weakSelf;
+        if (strongSelf == nil
+            || generation != strongSelf->_gpQuitHoldGeneration
+            || ![GPInputGate gpIsOwner:strongSelf]
+            || [GPInputGate gpIsInputSuspended]
+            || strongSelf->_gpQuitDisarmedUntilBreak
+            || [strongSelf gpQuitCandidateVariantForController:controller] == 0) {
+            if (strongSelf != nil
+                && generation == strongSelf->_gpQuitHoldGeneration) {
+                strongSelf->_gpQuitHoldController = nil;
+            }
+            return;
+        }
+        strongSelf->_gpQuitHoldGeneration += 1;
+        strongSelf->_gpQuitHoldController = nil;
+        [strongSelf gpZeroController:controller];
+        if (controller.mergedWithController != nil) {
+            [strongSelf gpZeroController:controller.mergedWithController];
+        }
+        [strongSelf updateFinished:controller]; // sends the zeroed state
+        [strongSelf->_delegate streamExitRequested];
+    });
+}
+
+// Review-30: modal suspension for pads/OSC (gate handles
+// mouse/keys). Suspend zeroes what the host sees without
+// forgetting physical state; resume resends live state.
+-(void) gpSetInputSuspended:(BOOL)suspended
+{
+    if (![GPInputGate gpIsOwner:self]) {
+        return;
+    }
+    BOOL wasSuspended = [GPInputGate gpIsInputSuspended];
+    if (wasSuspended == suspended) {
+        return;
+    }
+    if (suspended) {
+        _gpQuitHoldGeneration += 1; // cancel any counting hold
+        _gpQuitHoldController = nil;
+        // A combo held into/through the panel must break
+        // before it can exit — closing the panel is not
+        // the exit gesture.
+        for (Controller *controller in [_controllers allValues]) {
+            if ([self gpQuitCandidateVariantForController:controller] != 0) {
+                _gpQuitDisarmedUntilBreak = YES;
+            }
+            [self gpReleaseTouchpads:controller];
+        }
+        if (_oscController != nil
+            && [self gpQuitCandidateVariantForController:_oscController] != 0) {
+            _gpQuitDisarmedUntilBreak = YES;
+        }
+        [GPInputGate gpSetInputSuspended:YES owner:self];
+        if ([GPInputGate gpIsEstablished]) {
+            BOOL sentPlayer0 = NO;
+            for (Controller *controller in [_controllers allValues]) {
+                if (!controller.reportedArrival) {
+                    continue;
+                }
+                int player = _multiController ? controller.playerIndex : 0;
+                if (player == 0) {
+                    if (sentPlayer0) continue;
+                    sentPlayer0 = YES;
+                }
+                LiSendMultiControllerEvent(player,
+                    [self getActiveGamepadMask], 0, 0, 0, 0, 0, 0, 0);
+            }
+            if (!sentPlayer0 && _oscEnabled && _oscController.reportedArrival) {
+                LiSendMultiControllerEvent(0,
+                    [self getActiveGamepadMask], 0, 0, 0, 0, 0, 0, 0);
+            }
+        }
+    } else {
+        [GPInputGate gpSetInputSuspended:NO owner:self];
+        BOOL sentPlayer0 = NO;
+        for (Controller *controller in [_controllers allValues]) {
+            if (!_multiController || controller.playerIndex == 0) {
+                sentPlayer0 = YES;
+            }
+            [self updateFinished:controller];
+        }
+        if (_oscEnabled && !sentPlayer0) {
+            [self updateFinished:_oscController];
+        }
+    }
+}
+
 -(void) updateFinished:(Controller*)controller
 {
     // Review-9 A-M1: an unassigned pad (no free player slot)
@@ -1071,22 +1441,43 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
     if (![GPInputGate gpIsOwner:self]) {
         return;
     }
+    // Review-30: behind a modal panel, pad/OSC state is
+    // tracked (set/clearButtonFlag) but nothing is sent and
+    // the quit combo cannot fire. Suspend already zeroed
+    // the host; resume resends the live state.
+    if ([GPInputGate gpIsInputSuspended]) {
+        if ([self gpQuitCandidateVariantForController:controller] != 0) {
+            _gpQuitDisarmedUntilBreak = YES;
+        }
+        return;
+    }
     BOOL exitRequested = NO;
+    int quitVariant = [self gpQuitCandidateVariantForController:controller];
+    if (quitVariant == 0) {
+        _gpQuitDisarmedUntilBreak = NO;
+        if (_gpQuitHoldController == controller
+            || _gpQuitHoldController == controller.mergedWithController) {
+            _gpQuitHoldGeneration += 1; // hold broken
+            _gpQuitHoldController = nil;
+        }
+    } else if (_gpQuitDisarmedUntilBreak) {
+        quitVariant = 0; // held through modal/establish: must break first
+    } else if (quitVariant == 2) {
+        // Emulated/split: Start+LB+RB is also Select+RB /
+        // Special+LB in gameplay, and a split combo can
+        // assemble accidentally — require a deliberate
+        // 750 ms hold. State keeps sending meanwhile.
+        [self gpScheduleQuitHoldForController:controller];
+        quitVariant = 0;
+    }
     
     [_controllerStreamLock lock];
     @synchronized(controller) {
-        // Handle Start+Select+L1+R1 gamepad quit combo.
-        // Review-29: test the physically held set, as a
-        // superset. lastButtonFlags is the reported set:
-        // Select/Special emulation consumes PLAY/LB/RB/BACK
-        // out of it, so the combo could never match exactly
-        // on an emulating pad, and any extra button held
-        // alongside also defeated the equality.
-        const int quitCombo = PLAY_FLAG | BACK_FLAG | LB_FLAG | RB_FLAG;
-        if ((controller.physicalButtonFlags & quitCombo) == quitCombo) {
-            controller.lastButtonFlags = 0;
-            controller.physicalButtonFlags = 0; // Review-11 A-L4
-            controller.emulatingButtonFlags = 0;
+        if (quitVariant == 1) {
+            [self gpZeroController:controller];
+            if (controller.mergedWithController != nil) {
+                [self gpZeroController:controller.mergedWithController];
+            }
             exitRequested = YES;
         }
         
@@ -1602,6 +1993,7 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
     // session's gate after a swap, not this stream's.
     if (controller == nil || touch == nil || !controller.reportedArrival
         || ![GPInputGate gpIsOwner:self]
+        || [GPInputGate gpIsInputSuspended] // Review-30
         || ![GPInputGate gpIsEstablished]) { // Review-14 A-F1
         return;
     }
@@ -1987,6 +2379,9 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
 
 -(void) unregisterMouseCallbacks:(GCMouse*)mouse API_AVAILABLE(ios(14.0)) {
     [_registeredMice removeObject:mouse];
+    // Review-30: this mouse's residuals die with it.
+    [_gpMouseAccumulators removeObjectForKey:
+        [NSValue valueWithPointer:(__bridge const void *)mouse]];
     // Review-8: see unregisterControllerCallbacks: — only clear
     // handlers this instance still owns.
     if (objc_getAssociatedObject(mouse, GPControllerSupportOwnerKey) != self) {
@@ -2028,23 +2423,36 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
     // Review-9 A-L3: weak, so the button handlers below do not
     // retain the mouse that (transitively) retains them.
     __weak GCMouse* weakMouse = mouse;
+    // Review-30: fresh per-mouse accumulator (see the ivar).
+    if (_gpMouseAccumulators == nil) {
+        _gpMouseAccumulators = [NSMutableDictionary dictionary];
+    }
+    NSMutableArray<NSNumber *> *gpAccumulator =
+        [NSMutableArray arrayWithObjects:@0, @0, @0, @0, nil];
+    _gpMouseAccumulators[[NSValue valueWithPointer:
+        (__bridge const void *)mouse]] = gpAccumulator;
     mouse.mouseInput.mouseMovedHandler = ^(GCMouseInput * _Nonnull mouse, float deltaX, float deltaY) {
         // Review-28: owner too, like the tvOS scroll handlers
         // below — established alone is the new session's gate.
         if (![GPInputGate gpIsOwner:self]
+            || [GPInputGate gpIsInputSuspended] // Review-30
             || ![GPInputGate gpIsEstablished]) return; // Review-14 A-F1
-        self->accumulatedDeltaX += deltaX / MOUSE_SPEED_DIVISOR;
-        self->accumulatedDeltaY += -deltaY / MOUSE_SPEED_DIVISOR;
-        
-        short truncatedDeltaX = (short)self->accumulatedDeltaX;
-        short truncatedDeltaY = (short)self->accumulatedDeltaY;
-        
+        // Review-30: clamp the send to short range and cap
+        // the retained excess — the old (short) cast wrapped
+        // a huge accumulated delta to the opposite direction.
+        float accX = MAX(-65534.0f, MIN(65534.0f,
+            gpAccumulator[0].floatValue + deltaX / MOUSE_SPEED_DIVISOR));
+        float accY = MAX(-65534.0f, MIN(65534.0f,
+            gpAccumulator[1].floatValue - deltaY / MOUSE_SPEED_DIVISOR));
+        short truncatedDeltaX = (short)MAX(-32767.0f,
+            MIN(32767.0f, truncf(accX)));
+        short truncatedDeltaY = (short)MAX(-32767.0f,
+            MIN(32767.0f, truncf(accY)));
+        gpAccumulator[0] = @(accX - truncatedDeltaX);
+        gpAccumulator[1] = @(accY - truncatedDeltaY);
         if (truncatedDeltaX != 0 || truncatedDeltaY != 0) {
             LiSendMouseMoveEvent(truncatedDeltaX, truncatedDeltaY);
             [GPInputGate gpNoteRelativeCursorMove]; // Review-23 L1
-            
-            self->accumulatedDeltaX -= truncatedDeltaX;
-            self->accumulatedDeltaY -= truncatedDeltaY;
         }
     };
     
@@ -2100,31 +2508,33 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
 #if TARGET_OS_TV
     mouse.mouseInput.scroll.xAxis.valueChangedHandler = ^(GCControllerAxisInput * _Nonnull axis, float value) {
         if (![GPInputGate gpIsOwner:self]
+            || [GPInputGate gpIsInputSuspended] // Review-30
             || ![GPInputGate gpIsEstablished]) return; // Review-26/14
-        self->accumulatedScrollX += value;
-
-        // Review-29: clamp the send (x20 must fit a short);
-        // only what was sent leaves the accumulator, so
-        // the sub-unit slow-scroll residual and any clamped
-        // excess carry to the next event.
+        // Review-29/30: clamp the send (x20 must fit a
+        // short), retain the excess in this mouse's own
+        // accumulator, capped so a stranded excess cannot
+        // grow without bound.
+        float accX = MAX(-3276.0f, MIN(3276.0f,
+            gpAccumulator[2].floatValue + value));
         int truncatedScrollX = (int)MAX(-1638.0f,
-            MIN(1638.0f, truncf(self->accumulatedScrollX)));
+            MIN(1638.0f, truncf(accX)));
+        gpAccumulator[2] = @(accX - truncatedScrollX);
         if (truncatedScrollX != 0) {
             // Direction is reversed from vertical scrolling
             LiSendHighResHScrollEvent(-truncatedScrollX * 20);
-            self->accumulatedScrollX -= truncatedScrollX;
         }
     };
     mouse.mouseInput.scroll.yAxis.valueChangedHandler = ^(GCControllerAxisInput * _Nonnull axis, float value) {
         if (![GPInputGate gpIsOwner:self]
+            || [GPInputGate gpIsInputSuspended] // Review-30
             || ![GPInputGate gpIsEstablished]) return; // Review-26/14
-        self->accumulatedScrollY += value;
-
+        float accY = MAX(-3276.0f, MIN(3276.0f,
+            gpAccumulator[3].floatValue + value));
         int truncatedScrollY = (int)MAX(-1638.0f,
-            MIN(1638.0f, truncf(self->accumulatedScrollY)));
+            MIN(1638.0f, truncf(accY)));
+        gpAccumulator[3] = @(accY - truncatedScrollY);
         if (truncatedScrollY != 0) {
             LiSendHighResScrollEvent(truncatedScrollY * 20);
-            self->accumulatedScrollY -= truncatedScrollY;
         }
     };
 #endif
@@ -2592,6 +3002,16 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
 
             // Re-evaluate the on-screen control mode
             [self updateAutoOnScreenControlMode];
+            // Review-30: settled-state re-evaluation, as the
+            // keyboard disconnect path (Review-27) — inside
+            // the notification the system's mouse list can
+            // lag the change, leaving Auto OSC wrong.
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if ([GPInputGate gpIsOwner:self]) {
+                    [self updateAutoOnScreenControlMode];
+                    [self->_delegate mousePresenceChanged];
+                }
+            });
             
             // Notify the delegate
             [self->_delegate mousePresenceChanged];
@@ -2611,6 +3031,16 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
 
             // Re-evaluate the on-screen control mode
             [self updateAutoOnScreenControlMode];
+            // Review-30: settled-state re-evaluation (see
+            // mouse connect above) — GCMouse.mice can still
+            // name the departing mouse here, so Auto OSC
+            // stayed hidden with nothing re-running it.
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if ([GPInputGate gpIsOwner:self]) {
+                    [self updateAutoOnScreenControlMode];
+                    [self->_delegate mousePresenceChanged];
+                }
+            });
             
             // Notify the delegate
             [self->_delegate mousePresenceChanged];
@@ -2629,11 +3059,19 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
             if (note.object != nil) {
                 [self->_gpConnectedKeyboards addObject:note.object];
             }
-            // Review-15 A2: no replay here. A keyboard joining
-            // has no held keys of its own to send, and replaying
-            // ALL held input (mouse, toolbar, typed, the other
-            // keyboard) on its connect re-pressed everything.
-            // Held state replays once, at establishment.
+            // Review-15 A2: no replay here. Replaying ALL
+            // held input on a keyboard connect re-pressed
+            // everything. Review-30: instead reconcile
+            // against the coalesced keyboard's sampled state
+            // a runloop later (settled): keys already held
+            // on the joining keyboard press, tracked keys no
+            // keyboard still holds release.
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if ([GPInputGate gpIsOwner:self]) {
+                    [KeyboardSupport gpReconcileHeldKeys];
+                    [self updateAutoOnScreenControlMode];
+                }
+            });
             // Re-evaluate the on-screen control mode
             [self updateAutoOnScreenControlMode];
         }];
@@ -2668,6 +3106,13 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
                 if (self->_gpConnectedKeyboards.count == 0
                     && GCKeyboard.coalescedKeyboard == nil) {
                     [KeyboardSupport gpReleaseHeldKeys];
+                } else {
+                    // Review-30: another keyboard remains —
+                    // keys held only on the departing one
+                    // would stick (only the LAST disconnect
+                    // released). Sample the remaining
+                    // coalesced state and release the stale.
+                    [KeyboardSupport gpReconcileHeldKeys];
                 }
                 // Review-27: re-evaluate Auto now the state has
                 // settled. The synchronous call below ran while
@@ -2697,7 +3142,21 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
         return;
     }
     _gpConnectionEstablished = YES;
+    // Review-30: a quit combo already held as the stream
+    // connects must break before it can exit; and sample
+    // the coalesced keyboard so keys held through the
+    // connect (no press event) are not lost.
+    for (Controller* controller in [_controllers allValues]) {
+        if ([self gpQuitCandidateVariantForController:controller] != 0) {
+            _gpQuitDisarmedUntilBreak = YES;
+        }
+    }
+    if (_oscController != nil
+        && [self gpQuitCandidateVariantForController:_oscController] != 0) {
+        _gpQuitDisarmedUntilBreak = YES;
+    }
     [GPInputGate gpSetEstablished:YES owner:self]; // Review-14 A-F1: replays held mouse/keys
+    [KeyboardSupport gpReconcileHeldKeys]; // Review-30
     // Review-9 A-M2: this connection is a new host session
     // (restart swap / reconnect), so every arrival must be
     // reported to it afresh — a reportedArrival latched
@@ -2786,6 +3245,8 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
 
 -(void) cleanup
 {
+    _gpQuitHoldGeneration += 1; // Review-30: no exit after teardown
+    _gpQuitHoldController = nil;
     [self gpRetireAllPausedPresses]; // Review-15 A4: retire every pad
     // Review-22 A4: held keys release AFTER the mouse
     // unregister below — reverse of the establishment replay

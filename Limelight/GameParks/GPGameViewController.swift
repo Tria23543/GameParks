@@ -80,6 +80,16 @@ final class GPGameViewController: GPBaseViewController {
         super.viewWillAppear(animated)
         // Review-12 B-M2: back on this page — Play may fire again.
         connectingInFlight = false
+        // Round-30: activate on appear (like the Host page) —
+        // an unknown-state PC was called "offline" here and
+        // nothing ever refreshed it from this page.
+        let hosts = GPSessionController.shared().hosts
+        if let current = gpResolveHost(in: hosts, uuid: hostUUID, name: hostName,
+                                       mac: hostMAC, addresses: hostAddresses) {
+            host = current
+            GPSessionController.shared().activateHost(
+                current, userInitiated: false, skipFastPath: false, mayPair: false)
+        }
         // A-31: appearance goes through the scroll-safe path.
         requestContentRebuild()
     }
@@ -127,7 +137,7 @@ final class GPGameViewController: GPBaseViewController {
             return
         }
         host = currentHost
-        let apps = GPCatalog.sortedApps(for: currentHost)
+        let apps = currentHost.appList.compactMap { $0 as? TemporaryApp } // Round-30: hidden too
         if apps.isEmpty {
             // The list hasn't loaded for this host yet — absence
             // here is not proof the game is gone.
@@ -228,18 +238,26 @@ final class GPGameViewController: GPBaseViewController {
         }
         dynamicStack.addArrangedSubview(banner)
 
-        // State-specific primary area
-        if host.pairState != .paired {
+        // State-specific primary area. Round-30: unknown is
+        // "checking", not offline and not unpaired.
+        if host.state == .unknown {
             let message = GPMessageView()
-            message.configure(title: "Pair with your PC first",
-                              message: "This game lives on \(host.name ?? "your PC"), and this phone isn't paired with it yet. Pair once — one PIN — and you can play.",
-                              actionTitle: "Go to the PC page")
-            message.actionButton.addTarget(self, action: #selector(openHostPage), for: .touchUpInside)
+            message.configure(title: "Checking this PC…",
+                              message: "GameParks is checking whether \(host.name ?? "your PC") is online. This page updates by itself.",
+                              actionTitle: "Check again")
+            message.actionButton.addTarget(self, action: #selector(checkAgainTapped), for: .touchUpInside)
             dynamicStack.addArrangedSubview(message)
-        } else if host.state != .online {
+        } else if host.state == .offline {
             let message = GPMessageView()
             message.configure(title: "This PC is offline",
                               message: "Wake it from its page, or check that it's on and Sunshine is running.",
+                              actionTitle: "Go to the PC page")
+            message.actionButton.addTarget(self, action: #selector(openHostPage), for: .touchUpInside)
+            dynamicStack.addArrangedSubview(message)
+        } else if host.pairState != .paired {
+            let message = GPMessageView()
+            message.configure(title: "Pair with your PC first",
+                              message: "This game lives on \(host.name ?? "your PC"), and this phone isn't paired with it yet. Pair once — one PIN — and you can play.",
                               actionTitle: "Go to the PC page")
             message.actionButton.addTarget(self, action: #selector(openHostPage), for: .touchUpInside)
             dynamicStack.addArrangedSubview(message)
@@ -261,7 +279,8 @@ final class GPGameViewController: GPBaseViewController {
         // mapping Stream settings uses — 2160 is "4K", not "2160p".
         let currentSettings = DataManager().getSettings()
         let settingsHeight = currentSettings?.height?.intValue ?? 1080
-        let settingsFps = currentSettings?.framerate?.intValue ?? 60
+        let settingsFps = GPSettingsStore.effectiveFps(
+            stored: currentSettings?.framerate?.intValue ?? 60) // Round-30: display clamp
         let streamSummary = "\(settingsHeight == 2160 ? "4K" : "\(settingsHeight)p")\(settingsFps)"
         let statsRow = UIStackView(arrangedSubviews: [
             statTile(title: "Played", value: gpFormatPlaytime(GPStats.shared.seconds(forAppKey: key))),
@@ -284,6 +303,33 @@ final class GPGameViewController: GPBaseViewController {
             GPCatalog.setFavourite(isOn, host: self.host, app: self.app)
         }
         dynamicStack.addArrangedSubview(favouriteRow)
+
+        // Round-30: per-game classic shelf override — the
+        // catalog's hard-coded list misses some own installs.
+        if !GPCatalog.isDesktop(app) {
+            let classicRow = GPSwitchRow()
+            classicRow.titleLabel.text = "Your classics"
+            classicRow.subtitle = "Show this game on the classics shelf"
+            classicRow.isOn = GPAppPrefs.isClassic(host: host, app: app)
+            classicRow.onToggle = { [weak self] isOn in
+                guard let self = self else { return }
+                GPAppPrefs.setClassicOverride(isOn, host: self.host, app: self.app)
+            }
+            dynamicStack.addArrangedSubview(classicRow)
+        }
+
+        // Round-30: unhide route for Sunshine-hidden apps.
+        if app.hidden {
+            let showRow = GPSwitchRow()
+            showRow.titleLabel.text = "Show in GameParks"
+            showRow.subtitle = "Sunshine hides this app; show it here anyway"
+            showRow.isOn = GPAppPrefs.isShownDespiteHidden(host: host, app: app)
+            showRow.onToggle = { [weak self] isOn in
+                guard let self = self else { return }
+                GPAppPrefs.setShownDespiteHidden(isOn, host: self.host, app: self.app)
+            }
+            dynamicStack.addArrangedSubview(showRow)
+        }
 
         let perGameRow = GPRow(showsChevron: false)
         perGameRow.titleLabel.text = "Per-game settings"
@@ -403,11 +449,43 @@ final class GPGameViewController: GPBaseViewController {
         connectingInFlight = true
         playButton?.isEnabled = false
         playButton?.alpha = 0.5
-        if !gpPushOnce(GPConnectingViewController(host: host, app: target)) {
-            connectingInFlight = false
-            playButton?.isEnabled = !quitInFlight
-            playButton?.alpha = quitInFlight ? 0.5 : 1.0
+        attemptPushConnecting(app: target, remainingAttempts: 12)
+    }
+
+    /// Round-30: Resume/Quit-and-start are tapped inside the
+    /// running-game sheet — the push must wait for that sheet
+    /// to finish dismissing instead of landing under it (or
+    /// being refused and losing the tap). Bounded retry.
+    private func attemptPushConnecting(app target: TemporaryApp, remainingAttempts: Int) {
+        if gpPushOnce(GPConnectingViewController(host: host, app: target)) {
+            return
         }
+        let blockedByModal = presentedViewController != nil || isBeingDismissed
+            || navigationController?.transitionCoordinator != nil
+        if blockedByModal, remainingAttempts > 0,
+           navigationController?.topViewController === self {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                self?.attemptPushConnecting(app: target,
+                                            remainingAttempts: remainingAttempts - 1)
+            }
+            return
+        }
+        connectingInFlight = false
+        playButton?.isEnabled = !quitInFlight
+        playButton?.alpha = quitInFlight ? 0.5 : 1.0
+    }
+
+    @objc private func checkAgainTapped() {
+        let hosts = GPSessionController.shared().hosts
+        guard let current = gpResolveHost(in: hosts, uuid: hostUUID, name: hostName,
+                                          mac: hostMAC, addresses: hostAddresses) else {
+            markUnavailable()
+            return
+        }
+        host = current
+        GPSessionController.shared().activateHost(
+            current, userInitiated: true, skipFastPath: true, mayPair: false)
+        requestContentRebuild()
     }
 
     @objc private func openHostPage() {

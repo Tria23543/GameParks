@@ -61,6 +61,21 @@
     return self;
 }
 
+// Cancellation gate checked IMMEDIATELY before every
+// request send, not only after the previous stage returns:
+// a cancel landing during the crypto/parse work between
+// stages used to let the next stage — including the final
+// pairchallenge that completes pairing server-side — go out
+// anyway. Ends the background task (idempotent; invalid
+// before initiatePairWithPin: starts one).
+- (BOOL) gpCancelledBeforeSend {
+    if (![self isCancelled]) {
+        return NO;
+    }
+    [self gpEndBackgroundTask];
+    return YES;
+}
+
 - (void) main {
     // Review-9 B-M1: a cancelled pairing must not run at all —
     // its failure path used to send /unpair unconditionally,
@@ -71,12 +86,44 @@
     // We have to call startPairing before calling any other _callback functions
     NSString* PIN = [self generatePIN];
     [_callback startPairing:PIN];
-    
+
+    // Tag the serverinfo answer by how it was obtained.
+    // With a pinned cert, newServerInfoRequest: is HTTPS
+    // and a status-OK answer is authenticated; with no
+    // cert it IS the plain-HTTP request. The two are sent
+    // as separate explicit requests (no HttpManager
+    // fallback) so an unauthenticated HTTP answer can
+    // never be mistaken for a pinned-HTTPS one: HTTP may
+    // only signal "pair (again)", it must not produce an
+    // alreadyPaired verdict for a known host.
+    NSURLRequest* primaryRequest = [_httpManager newServerInfoRequest:false];
+    BOOL authenticated = [primaryRequest.URL.scheme isEqualToString:@"https"];
     ServerInfoResponse* serverInfoResp = [[ServerInfoResponse alloc] init];
-    [_httpManager executeRequestSynchronously:[HttpRequest requestForResponse:serverInfoResp withUrlRequest:[_httpManager newServerInfoRequest:false]
-                                               fallbackError:401 fallbackRequest:[_httpManager newHttpServerInfoRequest]]];
+    if ([self gpCancelledBeforeSend]) {
+        return;
+    }
+    [_httpManager executeRequestSynchronously:[HttpRequest requestForResponse:serverInfoResp withUrlRequest:primaryRequest]];
     if ([self isCancelled]) {
         return; // Review-9 B-M1: superseded while in flight
+    }
+    if (authenticated && ![serverInfoResp isStatusOk]
+        && (serverInfoResp.statusCode == 401
+            || serverInfoResp.statusCode == NSURLErrorServerCertificateUntrusted)) {
+        // Pinned HTTPS refused us (server unpaired this
+        // client, or its cert changed): one explicit HTTP
+        // probe, tagged unauthenticated. It can only lead
+        // to a fresh PIN pairing below — never to
+        // alreadyPaired, and nothing from it is populated
+        // or persisted onto the known host here.
+        authenticated = NO;
+        serverInfoResp = [[ServerInfoResponse alloc] init];
+        if ([self gpCancelledBeforeSend]) {
+            return;
+        }
+        [_httpManager executeRequestSynchronously:[HttpRequest requestForResponse:serverInfoResp withUrlRequest:[_httpManager newHttpServerInfoRequest]]];
+        if ([self isCancelled]) {
+            return;
+        }
     }
     if ([serverInfoResp isStatusOk]) {
         // Identity before everything: PairStatus, the
@@ -92,7 +139,23 @@
             [_callback pairFailed:@"A different PC answered at this address, so pairing was stopped to protect the PC you selected. Check the address, then try again."];
             return;
         }
-        if (![[serverInfoResp getStringTag:@"PairStatus"] isEqual:@"1"]) {
+        BOOL serverClaimsPaired =
+            [[serverInfoResp getStringTag:@"PairStatus"] isEqual:@"1"];
+        if (serverClaimsPaired && authenticated) {
+            // Only a pinned-HTTPS answer can prove the
+            // existing pairing is still usable.
+            [_callback alreadyPaired];
+        } else {
+            // Not paired, or "paired" claimed over
+            // unauthenticated HTTP — the already-paired-
+            // but-no-usable-cert case (cert lost/reinstalled
+            // server, or an impersonator reporting the known
+            // UUID). Reporting alreadyPaired there looped:
+            // the caller fetched the app list over pinned
+            // HTTPS, failed, and offered pairing again
+            // forever. Fall through to a fresh PIN pairing;
+            // the /unpair below first clears the server's
+            // stale pairing so the pair stages are accepted.
             NSString* appversion = [serverInfoResp getStringTag:@"appversion"];
             // Review-7: an empty <appversion/> element parses as
             // @"" (not nil) and substringToIndex:1 below raised.
@@ -117,9 +180,24 @@
                 [_callback pairFailed:@"Your PC sent an unexpected reply. Make sure Sunshine is running and up to date on the PC, then try pairing again."];
                 return;
             }
+            if (serverClaimsPaired && !authenticated) {
+                // Clear the stale server-side pairing, then
+                // pair fresh with the PIN. Version was
+                // validated above first, so a malformed reply
+                // never triggers an /unpair. A failed /unpair
+                // is not fatal here: the pair stages below
+                // surface the real error if the server still
+                // refuses.
+                Log(LOG_I, @"Server claims paired without a usable pinned cert; unpairing before fresh PIN pairing");
+                if ([self gpCancelledBeforeSend]) {
+                    return;
+                }
+                [_httpManager executeRequestSynchronously:[HttpRequest requestWithUrlRequest:[_httpManager newUnpairRequest]]];
+                if ([self isCancelled]) {
+                    return;
+                }
+            }
             [self initiatePairWithPin:PIN forServerMajorVersion:(int)majorVersion withState:[serverInfoResp getStringTag:@"state"]];
-        } else {
-            [_callback alreadyPaired];
         }
     }
     else {
@@ -134,8 +212,8 @@
     // by the time it lands, a newer pairing may have succeeded
     // and this would tear that pairing down. No failure
     // callback either: cancellation already reset the UI.
-    if ([self isCancelled]) {
-        [self gpEndBackgroundTask];
+    // Checked immediately before the send.
+    if ([self gpCancelledBeforeSend]) {
         return;
     }
     [_httpManager executeRequestSynchronously:[HttpRequest requestWithUrlRequest:[_httpManager newUnpairRequest]]];
@@ -183,6 +261,9 @@
     // Review-12 B-L9: never log the PIN or salt.
     
     HttpResponse* pairResp = [[HttpResponse alloc] init];
+    if ([self gpCancelledBeforeSend]) {
+        return; // cancelled between stages: do not send the next stage
+    }
     [_httpManager executeRequestSynchronously:[HttpRequest requestForResponse:pairResp withUrlRequest:[_httpManager newPairRequest:salt clientCert:_clientCert]]];
     if ([self isCancelled]) {
         // Review-9 B-M1: stop between stages; finishPairing:
@@ -240,6 +321,9 @@
     NSData* encryptedChallenge = [cryptoMan aesEncrypt:randomChallenge withKey:aesKey];
     
     HttpResponse* challengeResp = [[HttpResponse alloc] init];
+    if ([self gpCancelledBeforeSend]) {
+        return; // cancelled between stages: do not send the next stage
+    }
     [_httpManager executeRequestSynchronously:[HttpRequest requestForResponse:challengeResp withUrlRequest:[_httpManager newChallengeRequest:encryptedChallenge]]];
     if ([self isCancelled]) {
         // Review-9 B-M1: stop between stages; finishPairing:
@@ -282,6 +366,9 @@
     NSData* challengeRespEncrypted = [cryptoMan aesEncrypt:paddedHash withKey:aesKey];
     
     HttpResponse* secretResp = [[HttpResponse alloc] init];
+    if ([self gpCancelledBeforeSend]) {
+        return; // cancelled between stages: do not send the next stage
+    }
     [_httpManager executeRequestSynchronously:[HttpRequest requestForResponse:secretResp withUrlRequest:[_httpManager newChallengeRespRequest:challengeRespEncrypted]]];
     if ([self isCancelled]) {
         // Review-9 B-M1: stop between stages; finishPairing:
@@ -332,6 +419,9 @@
     }
     NSData* clientPairingSecret = [self concatData:clientSecret with:clientSignature];
     HttpResponse* clientSecretResp = [[HttpResponse alloc] init];
+    if ([self gpCancelledBeforeSend]) {
+        return; // cancelled between stages: do not send the next stage
+    }
     [_httpManager executeRequestSynchronously:[HttpRequest requestForResponse:clientSecretResp withUrlRequest:[_httpManager newClientSecretRespRequest:[Utils bytesToHex:clientPairingSecret]]]];
     if ([self isCancelled]) {
         // Review-9 B-M1: stop between stages; finishPairing:
@@ -346,6 +436,13 @@
     }
     
     HttpResponse* clientPairChallengeResp = [[HttpResponse alloc] init];
+    // The pairchallenge send is what completes pairing
+    // server-side — a cancel that landed during the
+    // client-secret stage must stop it here, not be
+    // noticed only after it has already gone out.
+    if ([self gpCancelledBeforeSend]) {
+        return; // cancelled between stages: do not send the next stage
+    }
     [_httpManager executeRequestSynchronously:[HttpRequest requestForResponse:clientPairChallengeResp withUrlRequest:[_httpManager newPairChallenge]]];
     if ([self isCancelled]) {
         // Review-9 B-M1: stop between stages; finishPairing:

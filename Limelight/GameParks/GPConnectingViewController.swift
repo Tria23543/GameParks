@@ -167,7 +167,8 @@ final class GPConnectingViewController: GPBaseViewController {
         // same label mapping Stream settings uses — 2160 is "4K",
         // not "2160p".
         let settingsHeight = settings?.height?.intValue ?? 1080
-        let settingsFps = settings?.framerate?.intValue ?? 60
+        let settingsFps = GPSettingsStore.effectiveFps(
+            stored: settings?.framerate?.intValue ?? 60) // Round-30
         let streamSummary = "\(settingsHeight == 2160 ? "4K" : "\(settingsHeight)p")\(settingsFps)"
         // D-23: resume counts only when BOTH ids are non-empty
         // and equal (the A-77 discipline GPGame's isThisApp
@@ -383,7 +384,16 @@ final class GPConnectingViewController: GPBaseViewController {
     /// notifications) cannot rebuild the footer or replace
     /// the message under the user's finger. A failure
     /// also never lands after a launch or a cancel.
-    private func showFailure(message: String) {
+    /// Round-30: cause-specific next actions instead of
+    /// every failure dead-ending at Try again / Back.
+    private enum FailureAction {
+        case retryOnly
+        case pair
+        case openHostPage
+        case addPC
+    }
+
+    private func showFailure(message: String, action: FailureAction = .retryOnly) {
         guard !failed, !launched, !cancelled else { return }
         failed = true
         phase = .finished
@@ -392,9 +402,30 @@ final class GPConnectingViewController: GPBaseViewController {
         runGeneration += 1
         footerStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
         let note = GPMessageView()
-        note.configure(title: "Couldn't connect", message: message, actionTitle: "Try again")
-        note.actionButton.addTarget(self, action: #selector(retryTapped), for: .touchUpInside)
+        let primaryTitle: String
+        let primarySelector: Selector
+        switch action {
+        case .pair:
+            primaryTitle = "Pair now"
+            primarySelector = #selector(pairNowTapped)
+        case .openHostPage:
+            primaryTitle = "Open PC page"
+            primarySelector = #selector(openHostPageTapped)
+        case .addPC:
+            primaryTitle = "Add PC by address"
+            primarySelector = #selector(addPCTapped)
+        case .retryOnly:
+            primaryTitle = "Try again"
+            primarySelector = #selector(retryTapped)
+        }
+        note.configure(title: "Couldn't connect", message: message, actionTitle: primaryTitle)
+        note.actionButton.addTarget(self, action: primarySelector, for: .touchUpInside)
         footerStack.addArrangedSubview(note)
+        if action != .retryOnly {
+            let retryButton = gpSecondaryButton("Try again")
+            retryButton.addTarget(self, action: #selector(retryTapped), for: .touchUpInside)
+            footerStack.addArrangedSubview(retryButton)
+        }
         let backButton = gpSecondaryButton("Back")
         backButton.addTarget(self, action: #selector(gpGoBack), for: .touchUpInside)
         footerStack.addArrangedSubview(backButton)
@@ -412,6 +443,24 @@ final class GPConnectingViewController: GPBaseViewController {
             setStep(index, state: .pending, text: title)
         }
         runSequence()
+    }
+
+    @objc private func pairNowTapped() {
+        refreshHost()
+        guard !hostRemoved else { return }
+        GPSessionController.shared().selectHost(host)
+        gpPresentOnce(GPPairingViewController(host: host))
+    }
+
+    @objc private func openHostPageTapped() {
+        refreshHost()
+        guard !hostRemoved else { return }
+        GPSessionController.shared().selectHost(host)
+        gpPushOnce(GPHostViewController(host: host))
+    }
+
+    @objc private func addPCTapped() {
+        presentAddByAddress()
     }
 
     // MARK: - State waiting (A-12)
@@ -523,9 +572,11 @@ final class GPConnectingViewController: GPBaseViewController {
             guard let self = self else { return }
             self.setStep(0, state: .failed)
             if hasUsableMAC {
-                self.showFailure(message: "\(hostName) didn't answer. Check that it's on, Sunshine is running, and Wake-on-LAN is enabled on the PC.")
+                self.showFailure(message: "\(hostName) didn't answer. Check that it's on, Sunshine is running, and Wake-on-LAN is enabled on the PC.",
+                                 action: .openHostPage)
             } else {
-                self.showFailure(message: "\(hostName) didn't answer. Check that it's on and Sunshine is running.")
+                self.showFailure(message: "\(hostName) didn't answer. Check that it's on and Sunshine is running.",
+                                 action: .openHostPage)
             }
         })
     }
@@ -575,12 +626,14 @@ final class GPConnectingViewController: GPBaseViewController {
         // Review-13 B-M1: paired without a pinned cert must re-pair.
         if host.pairState != .paired || (host.serverCert?.isEmpty ?? true) {
             setStep(2, state: .failed)
-            showFailure(message: "This phone isn't paired with \(host.name ?? "your PC") yet. Pair with your PC first, then try again.")
+            showFailure(message: "This phone isn't paired with \(host.name ?? "your PC") yet. Pair with your PC first, then try again.",
+                        action: .pair)
             return
         }
         if (host.activeAddress ?? "").isEmpty {
             setStep(2, state: .failed)
-            showFailure(message: "GameParks doesn't have an address for \(host.name ?? "your PC") yet. Open the PC page and reconnect, then try again.")
+            showFailure(message: "GameParks doesn't have an address for \(host.name ?? "your PC") yet. Open the PC page and reconnect, then try again.",
+                        action: .openHostPage)
             return
         }
         if (app.id ?? "").isEmpty {
@@ -601,10 +654,28 @@ final class GPConnectingViewController: GPBaseViewController {
 
     private func stepController(streamVC: UIViewController) {
         guard !cancelled, !failed else { return }
-        if GCController.controllers().isEmpty {
-            setStep(3, state: .warning, text: "No controller — touch controls will be used")
+        // Round-30: say what will actually be used — absolute
+        // touch and OSC-off both mean no touch controls.
+        let controllers = GCController.controllers()
+        if !controllers.isEmpty {
+            let name = controllers.first?.vendorName
+            setStep(3, state: .done,
+                    text: name?.isEmpty == false ? "Controller connected — \(name!)" : "Controller connected")
         } else {
-            setStep(3, state: .done)
+            let settings = DataManager().getSettings()
+            if settings?.absoluteTouchMode ?? false {
+                setStep(3, state: .warning,
+                        text: "No controller — absolute touch will be used; on-screen controls are off")
+            } else {
+                let level = settings?.onscreenControls?.intValue ?? 1
+                if level == 0 {
+                    setStep(3, state: .warning,
+                            text: "No controller and on-screen controls are off — turn them on in Settings")
+                } else {
+                    setStep(3, state: .warning,
+                            text: "No controller — on-screen controls will be used")
+                }
+            }
         }
         pendingLaunchVC = streamVC // Review-15 B3
         scheduleLaunch(streamVC: streamVC)
@@ -657,7 +728,11 @@ final class GPConnectingViewController: GPBaseViewController {
         // A-43: the stats session starts at the last responsible
         // moment — immediately before the stream is handed over —
         // so negotiation time is never counted as playtime.
-        GPStats.shared.beginSession(appKey: GPCatalog.appKey(host: host, app: app),
+        // Round-30: pending until the stream actually
+        // connects (confirmPendingSession from the stream
+        // screen's connectionStarted) — a failed connection
+        // counts no playtime/session/last-played/data.
+        GPStats.shared.beginPendingSession(appKey: GPCatalog.appKey(host: host, app: app),
                                     appName: app.name ?? "Game",
                                     bitrateKbps: settings?.bitrate?.intValue ?? 20000)
         GPSessionController.shared().noteStreamStarted()
@@ -711,7 +786,8 @@ final class GPConnectingViewController: GPBaseViewController {
         clearWait()
         pendingLaunchVC = nil
         setStep(step, state: .failed)
-        showFailure(message: "\(hostName.isEmpty ? "This PC" : hostName) was removed, so the game can't start. Add the PC again, then try again.")
+        showFailure(message: "\(hostName.isEmpty ? "This PC" : hostName) was removed, so the game can't start. Add the PC again, then try again.",
+                    action: .addPC)
         return true
     }
 }

@@ -153,6 +153,122 @@ static const int MAX_REQUEST_COUNT = 4;
     return dirPath;
 }
 
+// Total-cache budget enforcement. Per-file caps (retriever)
+// bound one cover; without a total bound, enough apps/hosts
+// still filled the cache without limit. Past
+// GPBoxArtCacheBudgetBytes, evict oldest-modified first —
+// stale hosts and long-unseen apps go before current art.
+// Runs on a serial background queue; calls coalesce, and the
+// protected paths of coalesced calls accumulate (a just-
+// written cover, or the directory of the host whose retrieve
+// pass triggered this, is never the eviction victim of the
+// pass that produced it — evicting it would just re-queue
+// the same fetch). Evicted covers are ordinary cache misses
+// and re-fetch on the next retrieve trigger.
++ (void) gpEnforceBoxArtCacheBudgetProtectingPath:(NSString*)protectedPath {
+    static dispatch_queue_t enforcementQueue;
+    static NSMutableSet<NSString*> *pendingProtectedPaths;
+    static BOOL enforcementScheduled;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        enforcementQueue = dispatch_queue_create(
+            "com.gameparks.boxart-budget", DISPATCH_QUEUE_SERIAL);
+        pendingProtectedPaths = [NSMutableSet set];
+    });
+    @synchronized ([AppAssetManager class]) {
+        if (protectedPath.length > 0) {
+            [pendingProtectedPaths addObject:protectedPath];
+        }
+        if (enforcementScheduled) {
+            return;
+        }
+        enforcementScheduled = YES;
+    }
+    dispatch_async(enforcementQueue, ^{
+        NSSet<NSString*> *protectedPaths;
+        @synchronized ([AppAssetManager class]) {
+            protectedPaths = [pendingProtectedPaths copy];
+            [pendingProtectedPaths removeAllObjects];
+            enforcementScheduled = NO;
+        }
+        NSArray *paths = NSSearchPathForDirectoriesInDomains(
+            NSCachesDirectory, NSUserDomainMask, YES);
+        if (paths.count == 0) {
+            return;
+        }
+        NSString *rootPath = [[paths objectAtIndex:0]
+            stringByAppendingPathComponent:@"v29"];
+        NSURL *rootURL = [NSURL fileURLWithPath:rootPath];
+        NSDirectoryEnumerator<NSURL*> *enumerator =
+            [[NSFileManager defaultManager]
+                enumeratorAtURL:rootURL
+                includingPropertiesForKeys:@[
+                    NSURLIsRegularFileKey,
+                    NSURLFileSizeKey,
+                    NSURLContentModificationDateKey,
+                ]
+                options:0
+                errorHandler:nil];
+        NSMutableArray<NSURL*> *files = [NSMutableArray array];
+        unsigned long long totalBytes = 0;
+        for (NSURL *fileURL in enumerator) {
+            NSNumber *isRegularFile = nil;
+            NSNumber *fileSize = nil;
+            [fileURL getResourceValue:&isRegularFile
+                               forKey:NSURLIsRegularFileKey error:nil];
+            if (!isRegularFile.boolValue) {
+                continue;
+            }
+            [fileURL getResourceValue:&fileSize
+                               forKey:NSURLFileSizeKey error:nil];
+            totalBytes += fileSize.unsignedLongLongValue;
+            [files addObject:fileURL];
+        }
+        if (totalBytes <= GPBoxArtCacheBudgetBytes) {
+            return;
+        }
+        [files sortUsingComparator:^NSComparisonResult(NSURL *a, NSURL *b) {
+            NSDate *aDate = nil;
+            NSDate *bDate = nil;
+            [a getResourceValue:&aDate
+                         forKey:NSURLContentModificationDateKey error:nil];
+            [b getResourceValue:&bDate
+                         forKey:NSURLContentModificationDateKey error:nil];
+            if (aDate == nil && bDate == nil) return NSOrderedSame;
+            if (aDate == nil) return NSOrderedAscending;
+            if (bDate == nil) return NSOrderedDescending;
+            return [aDate compare:bDate];
+        }];
+        for (NSURL *fileURL in files) {
+            if (totalBytes <= GPBoxArtCacheBudgetBytes) {
+                break;
+            }
+            NSString *filePath = fileURL.path;
+            BOOL isProtected = NO;
+            for (NSString *protected in protectedPaths) {
+                if ([filePath isEqualToString:protected]
+                    || [filePath hasPrefix:
+                        [protected stringByAppendingString:@"/"]]) {
+                    isProtected = YES;
+                    break;
+                }
+            }
+            if (isProtected) {
+                continue;
+            }
+            NSNumber *fileSize = nil;
+            [fileURL getResourceValue:&fileSize
+                               forKey:NSURLFileSizeKey error:nil];
+            if ([[NSFileManager defaultManager] removeItemAtURL:fileURL
+                                                          error:nil]) {
+                totalBytes -= fileSize.unsignedLongLongValue;
+            }
+        }
+        Log(LOG_I, @"AppAssetManager: box-art cache budget "
+            @"enforced, %llu bytes remain", totalBytes);
+    });
+}
+
 - (id) initWithCallback:(id<AppAssetCallback>)callback {
     self = [super init];
     _callback = callback;
@@ -335,7 +451,14 @@ static NSString * const GPBoxArtSignatureDefaultsKey = @"GPBoxArtListSignaturesV
             // GP v2.6 (B-03): age revalidation for art-only changes.
             NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:path error:nil];
             NSDate *mtime = attrs[NSFileModificationDate];
-            if (mtime != nil && [[NSDate date] timeIntervalSinceDate:mtime] > GPBoxArtMaxAgeSeconds) {
+            // A cached file over the stored-byte cap predates
+            // the cap (original host bytes up to 16 MB): drop
+            // it so this pass re-fetches it bounded, instead
+            // of blessing it until the age check fires.
+            BOOL oversized = [attrs[NSFileSize] unsignedLongLongValue]
+                > GPBoxArtMaxStoredBytes;
+            if (oversized
+                || (mtime != nil && [[NSDate date] timeIntervalSinceDate:mtime] > GPBoxArtMaxAgeSeconds)) {
                 [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
                 exists = NO;
             }
@@ -445,6 +568,13 @@ static NSString * const GPBoxArtSignatureDefaultsKey = @"GPBoxArtListSignaturesV
                     noArt[key] = [NSDate date];
                 }
             }
+            // A new cover landed: enforce the total cache
+            // budget (oldest-first eviction, this file
+            // protected) so the cache cannot grow without
+            // bound across apps/hosts.
+            if (finished.retrievalOutcome == AppAssetRetrievalOutcomeWroteFile) {
+                [AppAssetManager gpEnforceBoxArtCacheBudgetProtectingPath:path];
+            }
             // GP v2.9 (E-01): a stale-write delete (D-01) can land
             // after a fresh retriever's write to the same path and
             // remove the FRESH art; the retriever reports failure
@@ -520,6 +650,12 @@ static NSString * const GPBoxArtSignatureDefaultsKey = @"GPBoxArtListSignaturesV
     if (storedSignature == nil || signatureChanged) {
         [self persistSignature:signature forHostKey:hostKey];
     }
+    // Also enforce the total budget on a pass that wrote
+    // nothing (a pre-cap cache can already be far over it);
+    // this host's own directory is protected so the pass
+    // does not evict art it just decided to keep.
+    [AppAssetManager gpEnforceBoxArtCacheBudgetProtectingPath:
+        [AppAssetManager boxArtDirectoryForHostKey:hostKey]];
 }
 
 - (void) stopRetrieving {

@@ -149,10 +149,18 @@
         // instead — callers already treat a missing tag as absent.
         if (value != nil && key != nil
             && [_elements objectForKey:key] == nil) {
-            if (value.length > 8192) {
+            // plaincert is the hex-encoded PEM server
+            // certificate: a 4096-bit or extension-heavy cert
+            // legitimately exceeds 8192 hex characters, and
+            // truncating it made pairing fail on a valid cert.
+            // It gets a larger, still sane bound (64K hex =
+            // 32 KB of PEM); every other tag keeps 8192.
+            NSUInteger cap = [key isEqualToString:@"plaincert"]
+                ? 65536 : 8192;
+            if (value.length > cap) {
                 // Review-15 B8: composed boundary, as above.
                 value = [value substringWithRange:
-                    [value rangeOfComposedCharacterSequencesForRange:NSMakeRange(0, 8192)]];
+                    [value rangeOfComposedCharacterSequencesForRange:NSMakeRange(0, cap)]];
             }
             [_elements setObject:value forKey:key];
         }

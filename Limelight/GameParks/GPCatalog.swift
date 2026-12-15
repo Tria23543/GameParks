@@ -285,8 +285,17 @@ enum GPCatalog {
     /// 3. nil — the views render their title tile instead.
     /// While host art is still arriving, the bundled cover (or the
     /// tile) is the placeholder.
-    static func coverImage(for app: TemporaryApp, host: TemporaryHost) -> UIImage? {
-        if let art = hostBoxArt(for: app, host: host) {
+    /// Review-30: `requestIfMissing: false` is the
+    /// visibility-friendly form — offscreen tiles and
+    /// screens covered by the stream render the bundled
+    /// cover/title tile without queueing a decode, so a
+    /// rebuild nobody can see cannot start (or restart)
+    /// the decode -> notify -> rebuild cycle. Visible
+    /// screens keep the default.
+    static func coverImage(for app: TemporaryApp, host: TemporaryHost,
+                           requestIfMissing: Bool = true) -> UIImage? {
+        if let art = hostBoxArt(for: app, host: host,
+                                requestIfMissing: requestIfMissing) {
             return art
         }
         guard let name = info(for: app).coverImageName else { return nil }
@@ -304,8 +313,18 @@ enum GPCatalog {
     /// entries, with their date bookkeeping, until the
     /// tracked total is back under it. The NSCache limits
     /// stay as a backstop for memory pressure.
-    private static let boxArtCacheCostLimit = 48 * 1024 * 1024
-    private static let boxArtCacheCountLimit = 256
+    // Review-30: covers display at ~110 pt (<=330 px at
+    // 3x); decoding up to ~10 MP for that made one cover
+    // cost up to ~40 MB, so the 48 MB/256 cache evicted
+    // constantly and every eviction re-queued a decode on
+    // the next rebuild — a self-sustaining cycle. Decode
+    // is now capped at 512 px on the long side (~0.7 MB
+    // for a 2:3 cover) and the budget holds a large
+    // library's worth without squatting on memory the
+    // stream needs.
+    private static let boxArtMaxPixelSize = 512
+    private static let boxArtCacheCostLimit = 24 * 1024 * 1024
+    private static let boxArtCacheCountLimit = 96
     private static let boxArtCache: NSCache<NSString, UIImage> = {
         let cache = NSCache<NSString, UIImage>()
         cache.totalCostLimit = boxArtCacheCostLimit
@@ -325,7 +344,7 @@ enum GPCatalog {
     /// Bounded decode concurrency: a whole library's
     /// tiles rebuilding at once used to queue one decode
     /// per app on an unbounded concurrent queue, each
-    /// holding a downsampled copy of up to ~10 MP —
+    /// holding a downsampled copy (now <=512 px) —
     /// transient memory scaled with the
     /// library size. Four at a time (the same bound the
     /// host-art retrievers run under) caps it; the rest
@@ -338,13 +357,102 @@ enum GPCatalog {
         queue.maxConcurrentOperationCount = 4
         return queue
     }()
-    /// Keys whose decode is currently in flight (main-thread
+    /// Keys whose decode is currently in flight, mapped to
+    /// the cache generation that queued them (main-thread
     /// confined: coverImage is only ever called from screen
-    /// rebuilds). A key is inserted when its decode starts and
-    /// removed when that decode completes, success or failure — so
-    /// an NSCache eviction or one failed decode can always be
-    /// retried by a later rebuild.
-    private static var boxArtRequested = Set<NSString>()
+    /// rebuilds). A key is inserted when its decode starts
+    /// and removed when that decode completes, success or
+    /// failure. Review-30: the generation lets a memory-
+    /// warning clear discard in-flight completions without
+    /// their cleanup removing a newer decode's entry.
+    private static var boxArtRequested: [NSString: Int] = [:]
+    /// Bumped when the cache is cleared (memory warning);
+    /// completions from an older generation are dropped
+    /// instead of repopulating a cache the system just
+    /// asked us to shed.
+    private static var boxArtGeneration = 0
+    /// Review-30 eviction tombstones: key -> (when evicted,
+    /// file date at eviction). An evicted cover is not
+    /// re-decoded for a cooldown, however many rebuilds
+    /// ask — that re-request was the loop's fuel (decode
+    /// -> notify -> every screen rebuilds -> evicted
+    /// covers re-request -> decode ...). A changed file
+    /// date (host replaced the art) bypasses the cooldown.
+    private static var boxArtEvictedAt: [NSString: (Date, Date?)] = [:]
+    private static let boxArtEvictionCooldown: TimeInterval = 30
+    /// Review-30: decode completions coalesce into one
+    /// app-list notification per window instead of one per
+    /// cover — a library arriving used to rebuild every
+    /// screen once per decoded tile.
+    private static var boxArtPendingHosts: [ObjectIdentifier: TemporaryHost] = [:]
+    private static var boxArtPendingKeys = Set<String>()
+    private static var boxArtNotifyScheduled = false
+
+    /// Lifecycle hooks, registered once on first use:
+    /// memory warning sheds the whole decoded cache (the
+    /// on-disk art remains; visible covers re-decode at
+    /// 512 px on the next rebuild), resign-active suspends
+    /// the decode queue so covers never compete with the
+    /// stream/background for CPU and memory.
+    private static let boxArtLifecycleObservers: [NSObjectProtocol] = {
+        let center = NotificationCenter.default
+        return [
+            center.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification,
+                               object: nil, queue: .main) { _ in
+                clearBoxArtCache()
+            },
+            center.addObserver(forName: UIApplication.willResignActiveNotification,
+                               object: nil, queue: .main) { _ in
+                boxArtDecodeQueue.isSuspended = true
+            },
+            center.addObserver(forName: UIApplication.didBecomeActiveNotification,
+                               object: nil, queue: .main) { _ in
+                boxArtDecodeQueue.isSuspended = false
+            },
+        ]
+    }()
+
+    private static func clearBoxArtCache() {
+        boxArtGeneration += 1
+        boxArtDecodeQueue.cancelAllOperations()
+        boxArtCache.removeAllObjects()
+        boxArtCosts.removeAll()
+        boxArtOrder.removeAll()
+        boxArtTotalCost = 0
+        boxArtFileDates.removeAll()
+        // In-flight keys stay until their (now stale)
+        // completions remove them, so a rebuild cannot
+        // queue a duplicate decode of the same cover.
+        // Tombstones go: after a shed, visible covers may
+        // re-decode immediately rather than sitting on
+        // placeholders for the cooldown.
+        boxArtEvictedAt.removeAll()
+        boxArtPendingHosts.removeAll()
+        boxArtPendingKeys.removeAll()
+    }
+
+    /// Posts one coalesced GPAppListChanged per affected
+    /// host after a short window, carrying the decoded
+    /// keys in userInfo ("GPBoxArtKeys") so screens can
+    /// skip rebuilds that don't touch what they show.
+    private static func scheduleBoxArtNotification(host: TemporaryHost, key: NSString) {
+        boxArtPendingHosts[ObjectIdentifier(host)] = host
+        boxArtPendingKeys.insert(key as String)
+        guard !boxArtNotifyScheduled else { return }
+        boxArtNotifyScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+            boxArtNotifyScheduled = false
+            let hosts = Array(boxArtPendingHosts.values)
+            let keys = boxArtPendingKeys
+            boxArtPendingHosts.removeAll()
+            boxArtPendingKeys.removeAll()
+            for pendingHost in hosts {
+                NotificationCenter.default.post(
+                    name: .GPAppListChanged, object: pendingHost,
+                    userInfo: ["GPBoxArtKeys": keys])
+            }
+        }
+    }
     /// The on-disk modification date each decoded entry was read
     /// from (main-thread confined, like boxArtRequested). If the
     /// file's date no longer matches, the entry is stale — the
@@ -383,6 +491,13 @@ enum GPCatalog {
         // NSCache evicted under memory pressure must not
         // inflate the tracked aggregate (or grow the
         // order list) for the life of the process.
+        // Review-30: entries NSCache evicted on its own get
+        // tombstones too, or the next rebuild re-decodes
+        // them straight back into the same pressure.
+        for key in boxArtCosts.keys
+        where boxArtCache.object(forKey: key) == nil {
+            boxArtEvictedAt[key] = (Date(), boxArtFileDates[key])
+        }
         boxArtCosts = boxArtCosts.filter {
             boxArtCache.object(forKey: $0.key) != nil
         }
@@ -448,7 +563,14 @@ enum GPCatalog {
                 || boxArtOrder.count > boxArtCacheCountLimit),
               boxArtOrder.count > 1,
               let oldest = boxArtOrder.first, oldest != key {
+            // Review-30: tombstone the victim (see
+            // boxArtEvictedAt) before dropping its date.
+            boxArtEvictedAt[oldest] = (Date(), boxArtFileDates[oldest])
             removeBoxArtEntry(forKey: oldest)
+        }
+        if boxArtEvictedAt.count > 256 {
+            let cutoff = Date().addingTimeInterval(-boxArtEvictionCooldown)
+            boxArtEvictedAt = boxArtEvictedAt.filter { $0.value.0 > cutoff }
         }
     }
 
@@ -485,7 +607,9 @@ enum GPCatalog {
     /// scrolling list never pays the decode cost. When a decode
     /// lands, the normal app-list notification re-renders the
     /// screens and they pick the image up from the memory cache.
-    static func hostBoxArt(for app: TemporaryApp, host: TemporaryHost) -> UIImage? {
+    static func hostBoxArt(for app: TemporaryApp, host: TemporaryHost,
+                           requestIfMissing: Bool = true) -> UIImage? {
+        _ = boxArtLifecycleObservers // register once, lazily
         // GP v2.7 (B-21): the host is explicit, exactly as on the
         // write side — the path and the key's UUID derive from the
         // host the caller is rendering, never from app.host, which
@@ -493,8 +617,13 @@ enum GPCatalog {
         // missing-art check (which already used the explicit host)
         // sees the file present and never re-triggers.
         // Review-10 B-L2: uuid is nullable in the bridging now.
+        // Review-30: no identity, no art — the write side
+        // already skips UUID-less hosts (AppAssetManager
+        // C-10), but the read key fell back to "" and every
+        // UUID-less host collided on the same covers.
         let uuid = host.uuid ?? ""
-        guard let appID = app.id else { return nil }
+        guard !uuid.isEmpty, let appID = app.id, !appID.isEmpty
+        else { return nil }
         // The app name is part of the key (not just host UUID + app
         // id): if Sunshine renumbers its app ids, a renamed app must
         // not inherit the previous game's decoded cover.
@@ -534,10 +663,20 @@ enum GPCatalog {
                 return nil
             }
         }
-        guard let path = path,
+        // Review-30: offscreen callers and recently-evicted
+        // covers (tombstone, unless the file changed) do
+        // not queue a decode.
+        if let tombstone = boxArtEvictedAt[key],
+           Date().timeIntervalSince(tombstone.0) < boxArtEvictionCooldown,
+           tombstone.1 == fileDate {
+            return nil
+        }
+        guard requestIfMissing,
+              let path = path,
               FileManager.default.fileExists(atPath: path),
-              !boxArtRequested.contains(key) else { return nil }
-        boxArtRequested.insert(key)
+              boxArtRequested[key] == nil else { return nil }
+        let generation = boxArtGeneration
+        boxArtRequested[key] = generation
         let decodedDate = fileDate
         boxArtDecodeQueue.addOperation {
             var decoded: UIImage?
@@ -566,48 +705,21 @@ enum GPCatalog {
                 if let source = CGImageSourceCreateWithData(data as CFData, nil),
                    CGImageSourceGetCount(source) > 0,
                    let sourceSize = Self.boxArtSourceSize(source: source, data: data) {
-                    // GP v2.6 (B-11): an image whose own cost meets
-                    // the whole 48 MB cache limit can never be
-                    // retained by NSCache, which looped the same way
-                    // the dateless entry did. Downscale oversize
-                    // host art before caching (cap ~10 MP, keeping
-                    // the aspect ratio). drawSize now only sets
-                    // the thumbnail's max pixel size; the
-                    // thumbnail preserves aspect, so its pixel
-                    // count stays at the cap drawSize computed.
-                    var drawSize = sourceSize
-                    let pixels = drawSize.width * drawSize.height
-                    if pixels > 10_000_000 {
-                        let factor = (10_000_000 / pixels).squareRoot()
-                        drawSize = CGSize(width: (drawSize.width * factor).rounded(),
-                                          height: (drawSize.height * factor).rounded())
-                        // GP v2.10 (F-02): flooring the short
-                        // dimension at 1 breaks the cap at extreme
-                        // aspect ratios — the scaled long dimension
-                        // runs to ~sqrt(cap x aspect), so a
-                        // 100,000,000x1 source would thumbnail to
-                        // ~31.6M px (~126 MB), 3.16x the cap.
-                        // Floor both dimensions here and clamp the
-                        // long one so width x height <= cap at any
-                        // aspect ratio. This bound is the display
-                        // side's alone: the retriever
-                        // (AppAssetRetriever.m) validates with a
-                        // 512 px thumbnail and writes the
-                        // original bytes, so oversize art still
-                        // arrives here to be capped.
-                        // The short dimension here is at most ~3163
-                        // (the scaled short side of any over-cap
-                        // image), so the division cannot yield 0.
-                        drawSize.width = max(1, drawSize.width)
-                        drawSize.height = max(1, drawSize.height)
-                        if drawSize.width * drawSize.height > 10_000_000 {
-                            if drawSize.width >= drawSize.height {
-                                drawSize.width = (10_000_000 / drawSize.height).rounded(.down)
-                            } else {
-                                drawSize.height = (10_000_000 / drawSize.width).rounded(.down)
-                            }
-                        }
-                    }
+                    // Review-30: display-size cap. Covers
+                    // render at ~110 pt; the old ~10 MP cap
+                    // (with its extreme-aspect clamp, F-02)
+                    // let one cover cost ~40 MB and drove
+                    // the evict/re-decode cycle. A 512 px
+                    // long-side thumbnail preserves aspect
+                    // at any source ratio, so the pixel
+                    // count is bounded by 512x512 outright.
+                    // The retriever still writes original
+                    // bytes, so oversize art arrives here
+                    // to be capped.
+                    let maxPixelSize = min(
+                        Self.boxArtMaxPixelSize,
+                        max(1, Int(max(sourceSize.width,
+                                       sourceSize.height).rounded())))
                     let thumbnailOptions: [CFString: Any] = [
                         kCGImageSourceCreateThumbnailFromImageAlways: true,
                         // Apply EXIF orientation in the decoder,
@@ -615,8 +727,7 @@ enum GPCatalog {
                         // header reader reports for orientations
                         // 5-8; the result is upright (.up below).
                         kCGImageSourceCreateThumbnailWithTransform: true,
-                        kCGImageSourceThumbnailMaxPixelSize:
-                            max(1, Int(max(drawSize.width, drawSize.height).rounded())),
+                        kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
                         kCGImageSourceShouldCacheImmediately: true,
                     ]
                     if let thumbnail = CGImageSourceCreateThumbnailAtIndex(
@@ -657,9 +768,18 @@ enum GPCatalog {
             }
             DispatchQueue.main.async {
                 // The decode is no longer in flight, whatever its
-                // outcome: the key leaves the set so a failure (or a
-                // later cache eviction) can be retried on a rebuild.
-                boxArtRequested.remove(key)
+                // outcome: the key leaves the map so a failure can
+                // be retried on a rebuild (evictions retry after
+                // their tombstone cooldown). Only our own
+                // generation's entry is removed.
+                if boxArtRequested[key] == generation {
+                    boxArtRequested.removeValue(forKey: key)
+                }
+                // Review-30: a memory-warning clear bumped the
+                // generation while this decode ran — drop the
+                // result instead of repopulating the shed cache
+                // (and don't notify: nothing changed on screen).
+                guard generation == boxArtGeneration else { return }
                 guard let decoded = decoded else {
                     // No image is cached for this key, so no
                     // date may stay bound to it — a leftover
@@ -698,7 +818,8 @@ enum GPCatalog {
                 // of leaving a date bound to no image.
                 insertBoxArt(decoded, forKey: key, cost: cost)
                 pruneBoxArtFileDates()
-                NotificationCenter.default.post(name: .GPAppListChanged, object: host)
+                // Review-30: coalesced, not one post per cover.
+                scheduleBoxArtNotification(host: host, key: key)
             }
         }
         return nil

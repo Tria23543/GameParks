@@ -16,6 +16,10 @@
 /// reported "Wake-up sent".
 + (BOOL) isValidMacAddress:(NSString*)mac;
 /// Returns NO (sending nothing) when the MAC is unusable.
+/// YES means a magic packet was sent to a unicast local
+/// candidate or a derived directed subnet broadcast; the
+/// limited broadcast (255.255.255.255) is also tried but a
+/// send to it alone does not count as success.
 + (BOOL) wakeHost:(TemporaryHost*)host;
 
 @end

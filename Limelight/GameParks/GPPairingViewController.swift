@@ -29,6 +29,11 @@ final class GPPairingViewController: UIViewController {
     private let closeButton = gpPrimaryButton("Done")
     private let tryAgainButton = gpPrimaryButton("Try again")
     private var finished = false
+    /// Round-30: a terminal failure card is up — Try again
+    /// is offered on it (the copy always said "then try
+    /// again" but the button was hidden and finished
+    /// blocked the handler).
+    private var terminalFailure = false
     // A-35: pairing is kicked off on the first appearance only.
     private var didStartPairing = false
     // A-51: whatever callbacks were installed before this sheet,
@@ -329,6 +334,30 @@ final class GPPairingViewController: UIViewController {
         GPSessionController.shared().pairSelectedHost()
     }
 
+    /// Sunshine PIN page URL for this host: strip any port
+    /// from the active address, bracket bare IPv6, and use
+    /// the web-UI port (httpsPort + 6, default 47990).
+    private static func sunshinePinURL(for host: TemporaryHost) -> String {
+        let raw = [host.activeAddress, host.localAddress, host.address]
+            .compactMap { $0 }.first(where: { !$0.isEmpty }) ?? ""
+        let webPort = host.httpsPort > 0 && host.httpsPort + 6 <= 65535
+            ? Int(host.httpsPort) + 6 : 47990
+        guard !raw.isEmpty else { return "https://localhost:47990/pin" }
+        let hostPart: String
+        if raw.hasPrefix("[") {
+            hostPart = String(raw.prefix(while: { $0 != "]" })) + "]"
+        } else if raw.filter({ $0 == ":" }).count == 1,
+                  let colon = raw.lastIndex(of: ":"),
+                  raw[raw.index(after: colon)...].allSatisfy({ $0.isNumber }) {
+            hostPart = String(raw[..<colon])
+        } else if raw.contains(":") {
+            hostPart = "[\(raw)]" // bare IPv6
+        } else {
+            hostPart = raw
+        }
+        return "https://\(hostPart):\(webPort)/pin"
+    }
+
     private func showPIN(_ pin: String) {
         guard !finished else { return }
         spinnerTimeoutWorkItem?.cancel() // Review-23 B3: PIN timeout takes over
@@ -338,7 +367,10 @@ final class GPPairingViewController: UIViewController {
         pinLabel.text = pin
         pinLabel.isHidden = false
         tryAgainButton.isHidden = true
-        messageLabel.text = "On your PC, open Sunshine, go to its PIN page, and enter this PIN. Pairing finishes by itself once you do." // Review-13 B-L19
+        // Round-30: name the actual Sunshine PIN address.
+        // Web UI port is httpsPort + 6 (47984 -> 47990).
+        let pinURL = Self.sunshinePinURL(for: host)
+        messageLabel.text = "On your PC, open \(pinURL) in a browser (Sunshine's PIN page; accept its certificate warning), enter this PIN and send. On the PC itself, https://localhost:47990/pin works too. Pairing finishes by itself once you do."
         // A-52: if nothing comes back, say so and offer a retry.
         pinTimeoutWorkItem?.cancel()
         let workItem = DispatchWorkItem { [weak self] in
@@ -352,10 +384,10 @@ final class GPPairingViewController: UIViewController {
     }
 
     @objc private func tryAgainTapped() {
-        // A finished sheet never restarts pairing (the
-        // button is hidden then, but the invariant is
-        // the same one viewDidAppear checks).
-        guard !finished else { return }
+        // Round-30: Try again is valid from the PIN timeout
+        // (not finished) and from a terminal failure card.
+        // A success card never restarts pairing.
+        guard !finished || terminalFailure else { return }
         // D-12: a blocked sheet must not cancel or re-pair the
         // owner's session-global attempt — it only dismisses.
         guard ownsPairingCallbacks else {
@@ -364,6 +396,12 @@ final class GPPairingViewController: UIViewController {
         }
         pinTimeoutWorkItem?.cancel()
         pinTimeoutWorkItem = nil
+        // Round-30: reset the terminal card back to working.
+        finished = false
+        terminalFailure = false
+        titleLabel.text = "Pairing with \(host.name ?? "your PC")"
+        cancelButton.isHidden = false
+        closeButton.isHidden = true
         tryAgainButton.isHidden = true
         pinLabel.isHidden = true
         messageLabel.text = "Contacting your PC…"
@@ -419,7 +457,13 @@ final class GPPairingViewController: UIViewController {
         spinner.isHidden = true
         pinLabel.isHidden = true
         cancelButton.isHidden = true
-        tryAgainButton.isHidden = true
+        // Round-30: terminal failure offers Try again in
+        // place, unless this sheet doesn't own pairing or
+        // the PC is no longer in the list (retrying that
+        // can only fail the same way; copy says add it again).
+        terminalFailure = !success
+        tryAgainButton.isHidden = success || !ownsPairingCallbacks
+            || resolveMembership() == nil
         closeButton.isHidden = false
         if success {
             titleLabel.text = "Paired"

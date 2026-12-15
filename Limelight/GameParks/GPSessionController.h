@@ -118,9 +118,10 @@ extern NSString * const GPHostInfoErrorMessageKey;
 - (void)addHostAtAddress:(NSString *)address
               completion:(void (^)(BOOL success, NSString *_Nullable error))completion;
 
-/// Runs the subnet sweep (throttled unless a sweep is due). This is
-/// the LiveContainer-proof auto-discovery; Bonjour still runs via
-/// DiscoveryManager in parallel and both feed the same host list.
+/// Explicit user refresh (Search again / pull-to-refresh):
+/// forces the subnet sweep past its throttle, restarts
+/// discovery, and reactivates/refetches the selected host.
+/// The selection itself is persisted by UUID across launches.
 - (void)rescanLocalNetwork;
 
 /// Upstream findRunningApp:.

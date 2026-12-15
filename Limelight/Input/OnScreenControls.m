@@ -418,22 +418,34 @@ static float L3_Y;
                                _l3Touch ?: [NSNull null]]) {
         if (gpTouch != (id)[NSNull null]
             && gpTouch.phase != UITouchPhaseEnded
-            && gpTouch.phase != UITouchPhaseCancelled) {
+            && gpTouch.phase != UITouchPhaseCancelled
+            && ![gpStillDown containsObject:gpTouch]) {
             [gpStillDown addObject:gpTouch];
         }
     }
+    // Review-30: fingers dead-parked by an earlier rebuild
+    // (Auto hide, rotation) are resume candidates too —
+    // they were excluded before, so a finger held through
+    // hide->show never resumed even after the level came
+    // back. Ended/cancelled dead touches are dropped.
     for (UITouch* gpTouch in [_deadTouches copy]) {
         if (gpTouch.phase == UITouchPhaseEnded
             || gpTouch.phase == UITouchPhaseCancelled) {
             [_deadTouches removeObject:gpTouch];
+        } else if (![gpStillDown containsObject:gpTouch]) {
+            [gpStillDown addObject:gpTouch];
         }
     }
-    [_deadTouches addObjectsFromArray:gpStillDown];
+    for (UITouch* gpTouch in gpStillDown) {
+        if (![_deadTouches containsObject:gpTouch]) {
+            [_deadTouches addObject:gpTouch];
+        }
+    }
     _aTouch = _bTouch = _xTouch = _yTouch = _dpadTouch = nil;
     _lsTouch = _rsTouch = _startTouch = _selectTouch = nil;
-    // Review-25: parked fingers stay dead across a rebuild
-    // (they are in _deadTouches above) — no resume into the
-    // new layout.
+    // Review-25/30: displacement stacks reset across a
+    // rebuild; the fingers themselves resume below by
+    // re-hit-testing their current positions.
     [_gpParkedLsTouches removeAllObjects];
     [_gpParkedRsTouches removeAllObjects];
     [_gpParkedDpadTouches removeAllObjects];
@@ -570,6 +582,53 @@ static float L3_Y;
         default:
             Log(LOG_W, @"Unknown on-screen controls level: %d", (int)_level);
             break;
+    }
+    // Review-30: resume still-down fingers into the new
+    // layout/level by re-running touch-down hit-testing at
+    // their current positions. Before, every rebuild
+    // (Auto hide/show, rotation, layout/level change)
+    // dead-parked them until lift — a held stick/button
+    // silently died mid-game. Level Off keeps them parked
+    // (claimed, inert) for a later show. L3/R3 latch
+    // buttons are excluded: resuming onto one would flip
+    // the latch. A resumed stick finger is marked dragged
+    // so its lift cannot fire the centre-tap pulse.
+    if (_level != OnScreenControlsLevelOff && gpStillDown.count > 0) {
+        NSMutableSet *gpResume = [NSMutableSet set];
+        for (UITouch *gpTouch in gpStillDown) {
+            CGPoint gpLoc = [gpTouch locationInView:_view];
+            BOOL gpOnLatch = (_l3Button.superlayer != nil
+                    && [_l3Button.presentationLayer hitTest:gpLoc])
+                || (_r3Button.superlayer != nil
+                    && [_r3Button.presentationLayer hitTest:gpLoc]);
+            if (!gpOnLatch) {
+                [gpResume addObject:gpTouch];
+                [_deadTouches removeObject:gpTouch];
+            }
+        }
+        if (gpResume.count > 0) {
+            [self handleTouchDownEvent:gpResume];
+            // A finger that resumed onto nothing (empty
+            // area in the new layout) stays claimed/inert
+            // until lift — unclaimed, its moves would leak
+            // into the mouse handler, which never saw it
+            // begin and would jump the cursor.
+            NSSet *gpClaimed = [self gpClaimedTouches];
+            for (UITouch *gpTouch in gpResume) {
+                if (![gpClaimed containsObject:gpTouch]
+                    && ![_deadTouches containsObject:gpTouch]) {
+                    [_deadTouches addObject:gpTouch];
+                }
+            }
+            if (_lsTouch != nil && [gpResume containsObject:_lsTouch]) {
+                _lsTapDragged = YES;
+                _lsTapStartDate = nil;
+            }
+            if (_rsTouch != nil && [gpResume containsObject:_rsTouch]) {
+                _rsTapDragged = YES;
+                _rsTapStartDate = nil;
+            }
+        }
     }
     if (gpHadInput || _gpClearedSendOwed) {
         _gpClearedSendOwed = NO; // Review-19 A1
@@ -1213,6 +1272,27 @@ static float L3_Y;
     return nil;
 }
 
+// Review-30: 8-way frosted d-pad. The nearest-centre test
+// could only ever report one direction, so diagonals were
+// impossible. Sector by component: a direction engages
+// when its component exceeds ~0.38 of the radius (a
+// ~45-degree sector each way, centre dead zone inside
+// 12 pt). gpTouchFlags carries the combined flag.
+- (int) gpFrostedDpadFlagsAtLocation:(CGPoint)loc {
+    float dx = loc.x - D_PAD_CENTER_X;
+    float dy = loc.y - D_PAD_CENTER_Y;
+    float radius = hypotf(dx, dy);
+    if (radius < 12 || radius >= 68) {
+        return 0;
+    }
+    int flags = 0;
+    if (dy < -0.38f * radius) flags |= UP_FLAG;
+    if (dy > 0.38f * radius) flags |= DOWN_FLAG;
+    if (dx < -0.38f * radius) flags |= LEFT_FLAG;
+    if (dx > 0.38f * radius) flags |= RIGHT_FLAG;
+    return flags;
+}
+
 - (BOOL) gpHandleFrostedClusterTouch:(UITouch*)touch location:(CGPoint)loc {
     if (!_visible) {
         return NO;
@@ -1232,12 +1312,9 @@ static float L3_Y;
     }
     if (_frostDpadBg.superlayer != nil &&
         hypotf(loc.x - D_PAD_CENTER_X, loc.y - D_PAD_CENTER_Y) < 68) {
-        CALayer* layer = [self gpNearestLayer:@[_upButton, _downButton, _leftButton, _rightButton] point:loc];
-        int flag = (layer == _upButton) ? UP_FLAG : (layer == _downButton) ? DOWN_FLAG :
-                   (layer == _leftButton) ? LEFT_FLAG : RIGHT_FLAG;
         [self gpClaimDpadSlot:touch];
-        [self gpTouchFlag:touch flag:flag];
-        [self gpSetPressed:layer pressed:YES];
+        [self gpTouchFlag:touch
+                     flag:[self gpFrostedDpadFlagsAtLocation:loc]];
         return YES;
     }
     return NO;
@@ -1323,10 +1400,13 @@ static float L3_Y;
             [self gpSetPressed:_rightButton pressed:NO];
             CALayer* dpadLayer = nil;
             if ([self gpFrosted]) {
-                if (hypotf(touchLocation.x - D_PAD_CENTER_X, touchLocation.y - D_PAD_CENTER_Y) < 68) {
-                    dpadLayer = [self gpNearestLayer:@[_upButton, _downButton, _leftButton, _rightButton]
-                                               point:touchLocation];
-                }
+                // Review-30: diagonal flags (see helper);
+                // dimming derives from the aggregate in
+                // gpRecomputeButtonFlags.
+                [self gpTouchFlag:touch
+                    flag:[self gpFrostedDpadFlagsAtLocation:touchLocation]];
+                buttonTouch = true;
+                continue;
             }
             if (dpadLayer == _upButton || (![self gpFrosted] && [_upButton.presentationLayer hitTest:touchLocation])) {
                 [self gpSetPressed:_upButton pressed:YES];
@@ -1347,13 +1427,44 @@ static float L3_Y;
             }
             
             buttonTouch = true;
-        } else if (touch == _aTouch) {
-            buttonTouch = true;
-        } else if (touch == _bTouch) {
-            buttonTouch = true;
-        } else if (touch == _xTouch) {
-            buttonTouch = true;
-        } else if (touch == _yTouch) {
+        } else if (touch == _aTouch || touch == _bTouch
+                   || touch == _xTouch || touch == _yTouch) {
+            // Review-30: ABXY slide-transfer. A finger that
+            // slides from one face button to another now
+            // transfers its flag (the slot pointer stays —
+            // flags aggregate per touch, and lift clears
+            // whatever flag the touch currently carries).
+            // Sliding off the cluster clears the flag;
+            // sliding back on re-engages. Frosted uses the
+            // cluster circle + nearest centre, other
+            // layouts hit-test the drawn layers.
+            int gpFlag = 0;
+            if ([self gpFrosted]) {
+                if (_frostAbxyBg.superlayer != nil
+                    && hypotf(touchLocation.x - BUTTON_CENTER_X,
+                              touchLocation.y - BUTTON_CENTER_Y) < 76) {
+                    CALayer* layer = [self gpNearestLayer:
+                        @[_aButton, _bButton, _xButton, _yButton]
+                        point:touchLocation];
+                    gpFlag = (layer == _aButton) ? A_FLAG
+                        : (layer == _bButton) ? B_FLAG
+                        : (layer == _xButton) ? X_FLAG : Y_FLAG;
+                }
+            } else if (_aButton.superlayer != nil
+                       && [_aButton.presentationLayer hitTest:touchLocation]) {
+                gpFlag = A_FLAG;
+            } else if (_bButton.superlayer != nil
+                       && [_bButton.presentationLayer hitTest:touchLocation]) {
+                gpFlag = B_FLAG;
+            } else if (_xButton.superlayer != nil
+                       && [_xButton.presentationLayer hitTest:touchLocation]) {
+                gpFlag = X_FLAG;
+            } else if (_yButton.superlayer != nil
+                       && [_yButton.presentationLayer hitTest:touchLocation]) {
+                gpFlag = Y_FLAG;
+            }
+            [self gpTouchFlag:touch flag:gpFlag];
+            updated = true;
             buttonTouch = true;
         } else if (touch == _startTouch) {
             buttonTouch = true;

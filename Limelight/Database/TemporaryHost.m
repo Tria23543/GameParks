@@ -140,6 +140,11 @@ static NSString *GPPropagatedAddress(NSString *value,
 
 - (id) init {
     self = [super init];
+    // Review-30: name/appList are nonnull to Swift, but
+    // init never set name — manual-add/populate only fill
+    // it when the hostname is non-empty, so a nameless host
+    // handed Swift a nil String and trapped on first use.
+    self.name = @"";
     self.appList = [[NSMutableSet alloc] init];
     self.currentGame = @"0";
     self.state = StateUnknown;

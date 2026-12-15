@@ -138,7 +138,13 @@ class GPBaseViewController: UIViewController, UIScrollViewDelegate {
     func gpPushOnce(_ viewController: UIViewController) -> Bool {
         guard let navigation = navigationController,
               navigation.topViewController === self,
-              navigation.transitionCoordinator == nil else {
+              navigation.transitionCoordinator == nil,
+              // Round-30: never push under a presented (or
+              // dismissing) modal — e.g. Resume tapped in the
+              // running-game sheet pushed beneath that sheet.
+              presentedViewController == nil,
+              navigation.presentedViewController == nil,
+              !isBeingDismissed else {
             return false
         }
         navigation.pushViewController(viewController, animated: true)
@@ -195,12 +201,38 @@ class GPBaseViewController: UIViewController, UIScrollViewDelegate {
         return true
     }
 
+    // Round-30: one-at-a-time pending-alert queue. Alerts used
+    // to be silently dropped when another alert/action sheet
+    // was up or dismissing (quit-failure under the running-game
+    // sheet, host-info error under an alert). They now wait
+    // their turn and present once the presenter is free.
+    private var gpPendingAlerts: [(title: String, message: String, buttonTitle: String)] = []
+    private var gpAlertQueueDraining = false
+    private var gpQueuedAlertUp = false
+
     func presentAlert(title: String, message: String, buttonTitle: String = "OK") {
-        let alert = UIAlertController(title: title, message: message, preferredStyle: .alert)
-        alert.addAction(UIAlertAction(title: buttonTitle, style: .default))
-        // Review-4 B-M4: present from the topmost controller —
-        // presenting on a covered self (a sheet/panel already
-        // up, or this screen pushed over) silently drops it.
+        gpPendingAlerts.append((title, message, buttonTitle))
+        // Bound the queue: a burst of identical errors must not
+        // stack a dozen OK taps. Keep the newest few.
+        if gpPendingAlerts.count > 3 {
+            gpPendingAlerts.removeFirst(gpPendingAlerts.count - 3)
+        }
+        drainPendingAlerts()
+    }
+
+    private func drainPendingAlerts() {
+        guard !gpAlertQueueDraining, !gpQueuedAlertUp,
+              !gpPendingAlerts.isEmpty else { return }
+        gpAlertQueueDraining = true
+        attemptPendingAlert(remainingAttempts: 90)
+    }
+
+    private func attemptPendingAlert(remainingAttempts: Int) {
+        guard !gpPendingAlerts.isEmpty else {
+            gpAlertQueueDraining = false
+            return
+        }
+        // Review-4 B-M4: present from the topmost controller.
         var presenter: UIViewController = navigationController?.topViewController ?? self
         while true {
             if let presented = presenter.presentedViewController {
@@ -212,13 +244,41 @@ class GPBaseViewController: UIViewController, UIScrollViewDelegate {
                 break
             }
         }
-        // Review-14 B-F5: never stack on an existing alert or
-        // present into a dismissal/transition (dropped or
-        // warning-spammed before).
-        guard !(presenter is UIAlertController),
-              presenter.presentedViewController == nil,
-              !presenter.isBeingDismissed,
-              presenter.transitionCoordinator == nil else { return }
+        let presenterFree = !(presenter is UIAlertController)
+            && presenter.presentedViewController == nil
+            && !presenter.isBeingDismissed
+            && !presenter.isBeingPresented
+            && presenter.transitionCoordinator == nil
+            && presenter.view.window != nil
+        guard presenterFree else {
+            // Sheet/alert up or dismissing: wait and retry
+            // instead of dropping the alert. Bounded (~30 s)
+            // so a permanently covered screen cannot spin.
+            guard remainingAttempts > 0 else {
+                gpAlertQueueDraining = false
+                gpPendingAlerts.removeAll()
+                return
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                self?.attemptPendingAlert(remainingAttempts: remainingAttempts - 1)
+            }
+            return
+        }
+        let next = gpPendingAlerts.removeFirst()
+        let alert = UIAlertController(title: next.title, message: next.message,
+                                      preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: next.buttonTitle, style: .default) { [weak self] _ in
+            // The handler runs before dismissal completes;
+            // clear our flag and let the drain retry loop
+            // wait out the dismissal for any next alert.
+            self?.gpQueuedAlertUp = false
+            self?.gpAlertQueueDraining = false
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+                self?.drainPendingAlerts()
+            }
+        })
+        gpQueuedAlertUp = true
+        gpAlertQueueDraining = false
         presenter.present(alert, animated: true)
     }
 
@@ -574,6 +634,15 @@ final class GPCardButton: GPGuardedControl {
     /// A-27: dedicated tap identity, so it no longer rides on
     /// accessibilityIdentifier.
     var appKey: String?
+    /// Round-30: a card that only displays facts must not pose
+    /// as a button (highlight + VoiceOver button trait with no
+    /// action). Info cards are non-interactive static text.
+    var isInfoOnly: Bool = false {
+        didSet {
+            isUserInteractionEnabled = !isInfoOnly
+            accessibilityTraits = isInfoOnly ? [.staticText] : [.button]
+        }
+    }
 
     /// A-27: spoken label assembled from the card's visible labels.
     override var accessibilityLabel: String? {
@@ -595,6 +664,8 @@ final class GPCardButton: GPGuardedControl {
         super.init(frame: .zero)
         backgroundColor = GPColor.panel
         layer.cornerRadius = 20
+        isAccessibilityElement = true
+        accessibilityTraits = [.button]
         stack.axis = .vertical
         stack.spacing = 6
         stack.isUserInteractionEnabled = false
@@ -609,6 +680,22 @@ final class GPCardButton: GPGuardedControl {
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    /// Round-30: a real button inside the card (the hero
+    /// Play pill) gets its taps; every other point in the
+    /// card is the card's own tap, even where stack views
+    /// or labels cover it.
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        guard isUserInteractionEnabled, !isHidden, alpha > 0.01,
+              self.point(inside: point, with: event) else {
+            return nil
+        }
+        let hit = super.hitTest(point, with: event)
+        if let button = hit as? UIButton, button !== self {
+            return button
+        }
+        return self
+    }
 
     override var isHighlighted: Bool {
         didSet { alpha = isHighlighted ? 0.75 : 1.0 }
@@ -636,6 +723,15 @@ final class GPRow: GPGuardedControl {
     /// row carries the object and only re-resolves by UUID
     /// when the UUID is usable.
     var host: TemporaryHost?
+    /// Round-30: fact rows (server, connection, controller,
+    /// most-played…) are not buttons — no highlight, no
+    /// VoiceOver button trait, no tap target expected.
+    var isInfoOnly: Bool = false {
+        didSet {
+            isUserInteractionEnabled = !isInfoOnly
+            accessibilityTraits = isInfoOnly ? [.staticText] : [.button]
+        }
+    }
 
     /// A-27: spoken label/value from the visible title, subtitle
     /// and value.
@@ -1027,5 +1123,79 @@ final class GPMessageView: UIView {
         } else {
             actionButton.isHidden = true
         }
+    }
+}
+
+// MARK: - Hidden apps & classic overrides (Round-30)
+
+/// GPCatalog (not editable in this pass) filters Sunshine-
+/// hidden apps out of every list and classifies classics from
+/// a hard-coded title list that misses some of Glenda's own
+/// installs (King of the Road, Midtown Madness, Stronghold…).
+/// These device-local overrides sit on top of it: a hidden app
+/// can be shown in GameParks again (Library's Hidden section /
+/// the game page), and any game's classic shelf can be set
+/// per game. Neither touches Sunshine or the host.
+enum GPAppPrefs {
+    private static let shownHiddenKey = "GPShownHiddenAppKeysV1"
+    private static let classicOverrideKey = "GPClassicOverrideV1"
+
+    static func isShownDespiteHidden(host: TemporaryHost, app: TemporaryApp) -> Bool {
+        let keys = UserDefaults.standard.stringArray(forKey: shownHiddenKey) ?? []
+        return keys.contains(GPCatalog.appKey(host: host, app: app))
+    }
+
+    static func setShownDespiteHidden(_ shown: Bool, host: TemporaryHost, app: TemporaryApp) {
+        var keys = UserDefaults.standard.stringArray(forKey: shownHiddenKey) ?? []
+        let key = GPCatalog.appKey(host: host, app: app)
+        keys.removeAll { $0 == key }
+        if shown { keys.append(key) }
+        UserDefaults.standard.set(Array(keys.suffix(500)), forKey: shownHiddenKey)
+    }
+
+    /// Every app the screens should render: Sunshine-visible
+    /// apps plus hidden ones the user chose to show here.
+    static func visibleApps(for host: TemporaryHost) -> [TemporaryApp] {
+        let apps = host.appList.compactMap { $0 as? TemporaryApp }
+            .filter { !$0.hidden || isShownDespiteHidden(host: host, app: $0) }
+        return apps.sorted {
+            ($0.name ?? "").localizedCaseInsensitiveCompare($1.name ?? "") == .orderedAscending
+        }
+    }
+
+    /// Apps Sunshine hides, for the unhide route.
+    static func hiddenApps(for host: TemporaryHost) -> [TemporaryApp] {
+        return host.appList.compactMap { $0 as? TemporaryApp }
+            .filter { $0.hidden }
+            .sorted {
+                ($0.name ?? "").localizedCaseInsensitiveCompare($1.name ?? "") == .orderedAscending
+            }
+    }
+
+    /// Classic shelf: per-game override first, then the
+    /// catalog, then the known own-install classics its list
+    /// misses. Exact/phrase matches only, like the catalog.
+    static func isClassic(host: TemporaryHost, app: TemporaryApp) -> Bool {
+        let overrides = UserDefaults.standard.dictionary(forKey: classicOverrideKey) as? [String: Bool] ?? [:]
+        if let override = overrides[GPCatalog.appKey(host: host, app: app)] {
+            return override
+        }
+        if GPCatalog.info(for: app).isClassic { return true }
+        let norm = GPCatalog.normalized(app.name ?? "")
+        let padded = " " + norm + " "
+        for phrase in ["king of the road", "midtown madness",
+                       "stronghold", "stronghold crusader"] {
+            if padded.contains(" " + phrase + " ") { return true }
+        }
+        return false
+    }
+
+    static func setClassicOverride(_ classic: Bool, host: TemporaryHost, app: TemporaryApp) {
+        var overrides = UserDefaults.standard.dictionary(forKey: classicOverrideKey) as? [String: Bool] ?? [:]
+        overrides[GPCatalog.appKey(host: host, app: app)] = classic
+        if overrides.count > 500 {
+            overrides = Dictionary(uniqueKeysWithValues: Array(overrides.prefix(500)))
+        }
+        UserDefaults.standard.set(overrides, forKey: classicOverrideKey)
     }
 }

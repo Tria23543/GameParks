@@ -421,13 +421,27 @@ static void GPUpdateCryptoCache(NSString *item, NSData *data) {
     BIO* keyBio = GPMemBIO(keyData);
     EVP_PKEY* pkey = keyBio != NULL ? PEM_read_bio_PrivateKey(keyBio, NULL, NULL, NULL) : NULL;
     BIO_free(keyBio);
-    // Review-12 B-L15: an expired (or not-yet-valid) identity
-    // cert wedged pairing/TLS the same way a corrupt one did —
-    // validate the validity window so it regenerates.
-    BOOL inValidityWindow = x509 != NULL
-        && X509_cmp_current_time(X509_get0_notBefore(x509)) <= 0
-        && X509_cmp_current_time(X509_get0_notAfter(x509)) >= 0;
-    if (x509 != NULL && pkey != NULL && inValidityWindow
+    // The validity window must NOT gate regeneration. The
+    // identity cert is minted for 20 years (mkcert NUM_YEARS),
+    // so "expired / not yet valid" in practice means the
+    // PHONE'S CLOCK is wrong — and regenerating on that alone
+    // silently replaced the identity every paired PC had
+    // pinned, invalidating all pairings, for a fault that
+    // fixing the clock would have cured. A cert/key/p12 set
+    // that parses and matches is kept whatever the window
+    // says; only mismatch/corruption (below) regenerates.
+    // Warn, so a genuinely out-of-window cert is diagnosable
+    // as a clock problem instead of a pairing mystery.
+    if (x509 != NULL
+        && (X509_cmp_current_time(X509_get0_notBefore(x509)) > 0
+            || X509_cmp_current_time(X509_get0_notAfter(x509)) < 0)) {
+        Log(LOG_W, @"CryptoManager: identity certificate is outside "
+            @"its validity window at the current device time; "
+            @"keeping the existing identity (check the device "
+            @"clock) instead of regenerating and invalidating "
+            @"pairings");
+    }
+    if (x509 != NULL && pkey != NULL
         && X509_check_private_key(x509, pkey) == 1) {
         const unsigned char* p12Bytes = [p12Data bytes];
         PKCS12* p12 = d2i_PKCS12(NULL, &p12Bytes, (long)[p12Data length]);

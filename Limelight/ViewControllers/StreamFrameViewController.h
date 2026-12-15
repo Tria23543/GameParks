@@ -12,6 +12,16 @@
 
 #import <UIKit/UIKit.h>
 
+// Review-30: stream-menu modal hooks for the input layer —
+// posted (object: the stream screen) when the in-stream
+// menu is about to cover the stream and when this screen
+// dismisses it, so touch/key handling can gate itself
+// while the modal is up instead of guessing from
+// presentedViewController. Dismissals initiated inside
+// the panel itself are not posted from here.
+extern NSNotificationName const GPStreamMenuWillPresentNotification;
+extern NSNotificationName const GPStreamMenuDidDismissNotification;
+
 #if TARGET_OS_TV
 @import GameController;
 

@@ -15,6 +15,63 @@
 #import <UIKit/UIKit.h>
 #import <ImageIO/ImageIO.h>
 
+// Dimension bounds for host-served art. Header dimensions
+// beyond these are refused BEFORE any decode: a tiny
+// compressed body can declare e.g. 100000x100000, and even
+// thumbnail decoding is not guaranteed to avoid a full-size
+// raster for every format. 8192 px / 32 MP is already far
+// beyond any real cover. Art merely large (over the stored
+// thresholds below) is re-encoded down instead of refused.
+static const double GPBoxArtMaxHeaderDimension = 8192;
+static const double GPBoxArtMaxHeaderPixels = 32 * 1000 * 1000;
+static const double GPBoxArtMaxStoredDimension = 2048;
+static const double GPBoxArtMaxStoredPixels = 4 * 1000 * 1000;
+
+// Re-encode art as a downsampled JPEG (PNG when it carries
+// real alpha, which JPEG would flatten to black) so what is
+// STORED is bounded regardless of the original's size or
+// dimensions. Returns nil on any failure; the caller then
+// stores nothing rather than the unbounded original.
+static NSData *GPReencodedBoxArt(NSData *data, size_t maxPixelSize, double quality) {
+    CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
+    if (source == NULL) {
+        return nil;
+    }
+    NSDictionary *options = @{
+        (__bridge NSString *)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+        (__bridge NSString *)kCGImageSourceCreateThumbnailWithTransform: @YES,
+        (__bridge NSString *)kCGImageSourceThumbnailMaxPixelSize: @(maxPixelSize),
+        (__bridge NSString *)kCGImageSourceShouldCacheImmediately: @YES,
+    };
+    CGImageRef image = CGImageSourceCreateThumbnailAtIndex(source, 0, (__bridge CFDictionaryRef)options);
+    CFRelease(source);
+    if (image == NULL) {
+        return nil;
+    }
+    CGImageAlphaInfo alpha = CGImageGetAlphaInfo(image);
+    BOOL hasAlpha = alpha != kCGImageAlphaNone
+        && alpha != kCGImageAlphaNoneSkipFirst
+        && alpha != kCGImageAlphaNoneSkipLast;
+    NSMutableData *encoded = [NSMutableData data];
+    // UTI strings directly: kUTTypeJPEG/kUTTypePNG need the
+    // deprecated MobileCoreServices import for two constants.
+    CGImageDestinationRef destination = CGImageDestinationCreateWithData(
+        (__bridge CFMutableDataRef)encoded,
+        (__bridge CFStringRef)(hasAlpha ? @"public.png" : @"public.jpeg"), 1, NULL);
+    if (destination == NULL) {
+        CGImageRelease(image);
+        return nil;
+    }
+    NSDictionary *properties = hasAlpha ? @{} : @{
+        (__bridge NSString *)kCGImageDestinationLossyCompressionQuality: @(quality),
+    };
+    CGImageDestinationAddImage(destination, image, (__bridge CFDictionaryRef)properties);
+    BOOL ok = CGImageDestinationFinalize(destination);
+    CFRelease(destination);
+    CGImageRelease(image);
+    return ok && encoded.length > 0 ? encoded : nil;
+}
+
 @implementation AppAssetRetriever
 static const double RETRY_DELAY = 2; // seconds
 static const int MAX_ATTEMPTS = 5;
@@ -89,10 +146,13 @@ static const int MAX_ATTEMPTS = 5;
             // is downsampled as it decodes and never
             // materialises the full raster (the same
             // downsample-in-the-decoder route the display
-            // side takes in GPCatalog); the original bytes
-            // are still what is written below, at their
-            // original size, so a large valid cover is not
-            // refused for size. FromImageAlways ignores any
+            // side takes in GPCatalog). What is written
+            // below is bounded separately: original bytes
+            // only within GPBoxArtMaxStoredBytes and the
+            // stored dimension/pixel caps, otherwise a
+            // re-encoded downsample — a large valid cover
+            // is shrunk, not refused, and never stored at
+            // host-controlled size. FromImageAlways ignores any
             // embedded thumbnail (a valid embedded preview
             // must not bless a corrupt main image) and
             // ShouldCacheImmediately forces the decode here.
@@ -115,6 +175,13 @@ static const int MAX_ATTEMPTS = 5;
             // DefinitiveNoArt (E-02).
             BOOL decodable = NO;
             BOOL probeRejected = NO;
+            // Header dimensions, kept for the stored-size
+            // decision below; oversizedArt is the pre-decode
+            // refusal (see GPBoxArtMaxHeaderDimension).
+            double artWidth = 0;
+            double artHeight = 0;
+            BOOL hasArtDimensions = NO;
+            BOOL oversizedArt = NO;
             CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
             if (source != NULL) {
                 if (CGImageSourceGetCount(source) > 0) {
@@ -141,9 +208,20 @@ static const int MAX_ATTEMPTS = 5;
                             || (hasHeaderHeight && headerHeight <= 0)) {
                             probeRejected = YES;
                         }
+                        if (hasHeaderWidth && hasHeaderHeight
+                            && headerWidth > 0 && headerHeight > 0) {
+                            artWidth = headerWidth;
+                            artHeight = headerHeight;
+                            hasArtDimensions = YES;
+                            if (headerWidth > GPBoxArtMaxHeaderDimension
+                                || headerHeight > GPBoxArtMaxHeaderDimension
+                                || headerWidth * headerHeight > GPBoxArtMaxHeaderPixels) {
+                                oversizedArt = YES;
+                            }
+                        }
                         CFRelease(properties);
                     }
-                    if (!probeRejected) {
+                    if (!probeRejected && !oversizedArt) {
                         NSDictionary *thumbnailOptions = @{
                             (__bridge NSString *)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
                             // Apply EXIF orientation in the
@@ -212,13 +290,56 @@ static const int MAX_ATTEMPTS = 5;
                 if (self.artEpochStillCurrentBlock != nil && !self.artEpochStillCurrentBlock()) {
                     break;
                 }
+                // Bounded storage: the original bytes are
+                // stored only within the byte/dimension/pixel
+                // caps. Anything larger is re-encoded as a
+                // <=1024 px downsample (<=512 px if that still
+                // exceeds the byte cap); if neither fits, store
+                // nothing — never fall back to the unbounded
+                // original. OtherFailure, not DefinitiveNoArt:
+                // art exists, a later pass may succeed, and
+                // the break below avoids re-downloading the
+                // same oversized body four more times now.
+                NSData *storedData = data;
+                BOOL needsReencode = data.length > GPBoxArtMaxStoredBytes
+                    || (hasArtDimensions
+                        && (artWidth > GPBoxArtMaxStoredDimension
+                            || artHeight > GPBoxArtMaxStoredDimension
+                            || artWidth * artHeight > GPBoxArtMaxStoredPixels));
+                if (needsReencode) {
+                    storedData = GPReencodedBoxArt(data, 1024, 0.85);
+                    if (storedData.length == 0
+                        || storedData.length > GPBoxArtMaxStoredBytes) {
+                        storedData = GPReencodedBoxArt(data, 512, 0.75);
+                    }
+                    if (storedData.length == 0
+                        || storedData.length > GPBoxArtMaxStoredBytes) {
+                        Log(LOG_W, @"AppAssetRetriever: box art for %@ "
+                            @"(%lu bytes, %.0fx%.0f) could not be "
+                            @"re-encoded within %d stored bytes; "
+                            @"not caching it",
+                            self.app.name, (unsigned long)data.length,
+                            artWidth, artHeight, GPBoxArtMaxStoredBytes);
+                        outcome = AppAssetRetrievalOutcomeOtherFailure;
+                        break;
+                    }
+                }
+                // Re-check after the re-encode: it is real work
+                // on a side queue, and a cancel/epoch move that
+                // landed during it must not write (same rule as
+                // the pre-write checks above).
+                if ([self isCancelled]
+                    || (self.artEpochStillCurrentBlock != nil
+                        && !self.artEpochStillCurrentBlock())) {
+                    break;
+                }
                 // GP v2.5 (A-67): path from the host this retriever was
                 // given (_host), via the manager's host-explicit variant.
                 NSString* boxArtPath = [AppAssetManager boxArtPathForApp:self.app host:_host];
                 [[NSFileManager defaultManager] createDirectoryAtPath:[boxArtPath stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:nil];
                 // GP v2.5 (A-04): atomic write, result checked; the
                 // callback below reports success only when this wrote.
-                success = [data writeToFile:boxArtPath atomically:YES];
+                success = [storedData writeToFile:boxArtPath atomically:YES];
                 // GP v2.8 (D-01): the pre-write checks above are a
                 // check-then-write window — a signature change (or
                 // cancellation) landing between them and the atomic
@@ -267,6 +388,19 @@ static const int MAX_ATTEMPTS = 5;
             // GP v2.8 (D-02): a probe rejected for size/dimensions
             // proved nothing about art existing — it must not set
             // this flag, so its outcome stays OtherFailure.
+            if (oversizedArt) {
+                // Dimensions beyond the header cap: retrying
+                // fetches the same refused art, so end now.
+                // Definitive (the no-art memory suppresses
+                // re-asking for an hour; an app-list signature
+                // change clears it sooner if the art is fixed).
+                Log(LOG_W, @"AppAssetRetriever: box art for %@ is "
+                    @"%.0fx%.0f, beyond the dimension cap; "
+                    @"not caching it",
+                    self.app.name, artWidth, artHeight);
+                outcome = AppAssetRetrievalOutcomeDefinitiveNoArt;
+                break;
+            }
             if (!probeRejected) {
                 attemptProvedNoArt = YES;
             }

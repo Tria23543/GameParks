@@ -93,12 +93,45 @@
 + (void)gpNoteRelativeCursorMove;
 + (NSUInteger)gpRelativeCursorMoveGeneration;
 + (void)gpReplayHeldInput;
+// Review-30: modal (stream menu / alert) input suspension.
+// While suspended, held mouse/key state is released to the
+// host but remembered; NEW presses that begin behind the
+// panel are ignored (not recorded, so they cannot replay
+// when it closes); releases of pre-suspension holds still
+// clear their records. Resuming replays what is still held.
++ (void)gpSetInputSuspended:(BOOL)suspended owner:(id)owner;
++ (BOOL)gpIsInputSuspended;
++ (BOOL)gpAnyMouseButtonHeld;
+// Review-30: plain-text typing/paste must not become a
+// shortcut under a held physical/toolbar modifier. Begin
+// releases held modifiers to the host (records kept, new
+// modifier presses recorded but unsent); End re-presses
+// those still held. Nesting is counted; the serial key
+// queue is the only caller, so begin/end always pair.
++ (void)gpBeginTypedTextModifierSuspension;
++ (void)gpEndTypedTextModifierSuspension;
+// Review-30: generation bumped by live input that changes
+// focus/intent (physical key down, any mouse-button press).
+// A paste in flight checks it between characters and
+// aborts instead of typing into wherever focus moved.
++ (NSUInteger)gpLiveInputGeneration;
+// Review-30: modifier mask (MODIFIER_* bits) currently held
+// by physical/toolbar sources — a queued tap-click
+// snapshots it so a modifier released in the queue gap
+// still modifies the click it was held for.
++ (char)gpHeldModifierMask;
 @end
 
 @interface ControllerSupport : NSObject
 
 -(id) initWithConfig:(StreamConfiguration*)streamConfig delegate:(id<ControllerSupportDelegate>)delegate;
 -(void) connectionEstablished;
+// Review-30: modal suspension (see GPInputGate): zeroes
+// pad/OSC state to the host on suspend, resends the live
+// held state on resume. StreamView drives it from modal
+// detection; StreamFrame may also call it directly around
+// presenting/dismissing the stream panel.
+-(void) gpSetInputSuspended:(BOOL)suspended;
 
 -(void) initAutoOnScreenControlMode:(OnScreenControls*)osc;
 // Review-3 A10: update OSC-enabled state when a level is applied.

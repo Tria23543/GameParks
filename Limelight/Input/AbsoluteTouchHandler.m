@@ -98,6 +98,23 @@
     [_gpActiveTouches removeAllObjects];
 }
 
+// Review-30: see the header.
+- (void)gpCancelCurrentGesture {
+    [longPressTimer invalidate];
+    longPressTimer = nil;
+    if ([_gpActiveTouches count] > 0 || _gpLeftPressed
+        || _gpLongPressFired) {
+        [self gpMouseButton:BUTTON_LEFT pressed:NO];
+        [self gpMouseButton:BUTTON_RIGHT pressed:NO];
+    }
+    _gpLeftPressed = NO;
+    _gpLongPressFired = NO;
+    [_gpActiveTouches removeAllObjects];
+    [_gpTouchOrigins removeAllObjects];
+    [_gpMoveCancelledTouches removeAllObjects];
+    lastTouchUp = nil; // no double-tap deadzone from a cancelled gesture
+}
+
 // Review-25: one arming path for touch-down and for the
 // return to a single finger (below).
 - (void)gpArmLongPressTimer {

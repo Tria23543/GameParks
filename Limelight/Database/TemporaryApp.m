@@ -8,7 +8,28 @@
 
 #import "TemporaryApp.h"
 
-@implementation TemporaryApp
+@implementation TemporaryApp {
+    // Review-30: snapshot of the host UUID for identity.
+    // host is weak; without this, hash/isEqual changed
+    // under an app already sitting in a set when its host
+    // deallocated, corrupting set lookups.
+    NSString *_hostUUIDSnapshot;
+}
+
+- (void)setHost:(TemporaryHost *)host {
+    _host = host;
+    if (host.uuid.length > 0) {
+        _hostUUIDSnapshot = [host.uuid copy];
+    }
+}
+
+- (NSString *)gpHostUUID {
+    if (_hostUUIDSnapshot.length == 0 && self.host.uuid.length > 0) {
+        // The host gained its UUID after being attached.
+        _hostUUIDSnapshot = [self.host.uuid copy];
+    }
+    return _hostUUIDSnapshot;
+}
 
 - (id) initFromApp:(App*)app withTempHost:(TemporaryHost*)tempHost {
     self = [self init];
@@ -39,20 +60,32 @@
 }
 
 - (NSUInteger)hash {
-    return [self.host.uuid hash] * 31 + [self.id intValue];
+    // Review-30: host is weak now and may be nil; messaging
+    // nil yields 0, which is consistent with isEqual below
+    // (identity-less apps are only equal to themselves).
+    return [[self gpHostUUID] hash] * 31 + [self.id hash];
 }
 
 - (BOOL)isEqual:(id)object {
     if (self == object) {
         return YES;
     }
-    
+
     if (![object isKindOfClass:[self class]]) {
         return NO;
     }
-    
-    return [self.host.uuid isEqualToString:((App*)object).host.uuid] &&
-    [self.id isEqualToString:((App*)object).id];
+
+    // Review-30: equality needs a non-empty host UUID and
+    // app id on both sides (mirrors TemporaryHost) — two
+    // identity-less apps (nil/empty UUID or id, e.g. after
+    // the weak host deallocated) are not the same app, and
+    // treating them as equal collapsed distinct entries in
+    // sets. The old cast to the CoreData App class was
+    // also wrong; the other object is a TemporaryApp.
+    TemporaryApp *other = (TemporaryApp*)object;
+    return [self gpHostUUID].length > 0 && self.id.length > 0 &&
+    [[self gpHostUUID] isEqualToString:[other gpHostUUID]] &&
+    [self.id isEqualToString:other.id];
 }
 
 @end

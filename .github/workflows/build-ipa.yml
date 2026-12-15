@@ -31,7 +31,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - name: Check out GameParks (with engine submodules)
-        uses: actions/checkout@v4
+        # Review-30: v5 is the first Node-24 major (v4's
+        # Node 20 runtime is removed from hosted runners).
+        uses: actions/checkout@v5
         with:
           submodules: recursive
 
@@ -69,6 +71,7 @@ jobs:
             -scheme GameParks \
             -configuration Release \
             -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
             -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
@@ -97,7 +100,9 @@ jobs:
           ls -lh "$IPA_FILE"
 
       - name: Upload IPA artifact
-        uses: actions/upload-artifact@v4
+        # Review-30: v6 is the first upload-artifact major
+        # defaulting to Node 24 (v5 still defaulted to 20).
+        uses: actions/upload-artifact@v6
         with:
           name: GameParks-unsigned-ipa-v${{ env.VERSION }}-${{ matrix.os }}
           path: ${{ env.IPA_FILE }}

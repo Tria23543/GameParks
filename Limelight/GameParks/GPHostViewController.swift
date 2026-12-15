@@ -195,7 +195,7 @@ import GameController
 
         // Status card
         let statusCard = GPCardButton()
-        statusCard.isUserInteractionEnabled = false
+        statusCard.isInfoOnly = true // Round-30: fact card, not a button
         let statusLine: String
         let detailLine: String
         switch host.state {
@@ -246,6 +246,7 @@ import GameController
         // Facts
         dynamicStack.addArrangedSubview(gpSectionHeader("This PC"))
         let serverRow = GPRow(showsChevron: false)
+        serverRow.isInfoOnly = true // Round-30
         serverRow.titleLabel.text = "Server software"
         // Review-12 B-L16: unknown until the host has actually
         // answered — not defaulting to "Sunshine".
@@ -255,6 +256,7 @@ import GameController
         dynamicStack.addArrangedSubview(serverRow)
 
         let connectionRow = GPRow(showsChevron: false)
+        connectionRow.isInfoOnly = true // Round-30
         connectionRow.titleLabel.text = "Connection"
         // A-48: claim "same network" only when the address in use is
         // the host's local address; otherwise stay neutral. The
@@ -278,20 +280,30 @@ import GameController
         dynamicStack.addArrangedSubview(connectionRow)
 
         let controllerRow = GPRow(showsChevron: false)
+        controllerRow.isInfoOnly = true // Round-30
         controllerRow.titleLabel.text = "Controller"
-        let controllerConnected = !GCController.controllers().isEmpty
-        controllerRow.subtitle = controllerConnected ? "Connected to iPhone" : "Connect a controller to play" // Review-12 B-L16: may be wired
-        controllerRow.valueLabel.text = controllerConnected ? "Ready" : "Not connected"
+        let controllers = GCController.controllers()
+        if controllers.isEmpty {
+            controllerRow.subtitle = "Connect a controller to play"
+            controllerRow.valueLabel.text = "Not connected"
+        } else {
+            let names = controllers.compactMap { $0.vendorName }.filter { !$0.isEmpty }
+            controllerRow.subtitle = names.isEmpty ? "Connected to this phone" : names.joined(separator: ", ")
+            controllerRow.valueLabel.text = controllers.count == 1 ? "Connected" : "\(controllers.count) connected"
+        }
         dynamicStack.addArrangedSubview(controllerRow)
 
-        let apps = GPCatalog.sortedApps(for: host)
+        let apps = GPAppPrefs.visibleApps(for: host) // Round-30
         let gamesRow = GPRow()
         // B-40: this row links to the Library — retitle it so the
         // page doesn't carry two "Games on this host" headings
         // (the games section below keeps that title), and count
         // the way Library counts: games only, not Desktop.
         gamesRow.titleLabel.text = "View in Library"
-        gamesRow.valueLabel.text = "\(apps.filter { !GPCatalog.isDesktop($0) }.count)"
+        // Round-30: count matches Library (games + Desktop).
+        let gameCount = apps.filter { !GPCatalog.isDesktop($0) }.count
+        gamesRow.valueLabel.text = apps.contains(where: { GPCatalog.isDesktop($0) })
+            ? "\(gameCount) + Desktop" : "\(gameCount)"
         gamesRow.addTarget(self, action: #selector(gamesRowTapped), for: .touchUpInside)
         dynamicStack.addArrangedSubview(gamesRow)
 
@@ -445,7 +457,7 @@ import GameController
     @objc private func appRowTapped(_ sender: GPAppRow) {
         guard resolveMembership() else { return } // Review-16 M1
         guard let key = sender.appKey,
-              let app = GPCatalog.sortedApps(for: host).first(where: { GPCatalog.appKey(host: host, app: $0) == key })
+              let app = GPAppPrefs.visibleApps(for: host).first(where: { GPCatalog.appKey(host: host, app: $0) == key })
         else { return }
         gpPushOnce(GPGameViewController(host: host, app: app)) // Review-13 B-L10
     }

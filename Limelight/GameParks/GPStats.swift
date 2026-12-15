@@ -32,7 +32,7 @@ struct GPSessionRecord {
     let countsAsSession: Bool
 }
 
-final class GPStats {
+@objc(GPStats) final class GPStats: NSObject {
     // Review-14 B-F15: corrupt-persistence clamps. NaN/infinite/
     // negative/huge durations, bitrates, timestamps and
     // aggregates reached formatting (Int overflow) and totals.
@@ -75,7 +75,7 @@ final class GPStats {
         return String(key.prefix(256))
     }
 
-    static let shared = GPStats()
+    @objc static let shared = GPStats()
 
     private let storageKey = "GPSessionsV2"
     private let activeSessionKey = "GPActiveSessionV1"
@@ -89,6 +89,14 @@ final class GPStats {
     /// Review-10 B-L4: whether a segment of the active session
     /// has already been recorded carrying the session marker.
     private var activeSessionRecorded = false
+    // Round-30: a launched-but-not-yet-connected session.
+    // Pending sessions are memory-only: never persisted,
+    // never heartbeated, and discarded without a record if
+    // the stream never connects — a failed connection must
+    // not count as playtime/session/last-played/data.
+    private var pendingKey: String?
+    private var pendingName: String?
+    private var pendingBitrateKbps: Int = 20000
 
     // Monotonic accumulation (A-44): banked seconds plus the
     // uptime at which the current un-paused stretch began.
@@ -111,8 +119,9 @@ final class GPStats {
     /// per-game figures instead of reverting to "Never".
     private var lifetimePerGame: [String: (name: String, seconds: TimeInterval, lastPlayed: Date?)] = [:]
 
-    private init() {
+    private override init() {
         records = Self.load()
+        super.init()
         loadAggregates()
         reconcilePersistedActiveSession()
         NotificationCenter.default.addObserver(self, selector: #selector(appWillResignActive),
@@ -124,6 +133,7 @@ final class GPStats {
     // MARK: - Recording
 
     func beginSession(appKey: String, appName: String, bitrateKbps: Int) {
+        discardPendingSession()
         // A-42: never silently overwrite a session in progress.
         if hasActiveSession {
             endSession()
@@ -147,7 +157,43 @@ final class GPStats {
         startHeartbeat()
     }
 
-    var hasActiveSession: Bool { activeStart != nil }
+    @objc var hasActiveSession: Bool { activeStart != nil }
+
+    /// Round-30: stage a session at launch. Nothing counts
+    /// until confirmPendingSession() — the stream screen
+    /// calls it from connectionStarted (first video is on
+    /// its way), so negotiation/failure time never counts.
+    @objc func beginPendingSession(appKey: String, appName: String, bitrateKbps: Int) {
+        if hasActiveSession {
+            endSession()
+        }
+        pendingKey = appKey
+        pendingName = appName
+        pendingBitrateKbps = Self.clampBitrate(bitrateKbps)
+    }
+
+    @objc var hasPendingSession: Bool { pendingKey != nil }
+
+    /// The stream connected: the pending session becomes a
+    /// real one, starting now. Idempotent — a restart swap
+    /// reconnecting must not reset a running session.
+    @objc func confirmPendingSession() {
+        guard !hasActiveSession,
+              let key = pendingKey, let name = pendingName else { return }
+        let bitrate = pendingBitrateKbps
+        pendingKey = nil
+        pendingName = nil
+        beginSession(appKey: key, appName: name, bitrateKbps: bitrate)
+    }
+
+    /// The stream never connected (or ended before it did):
+    /// drop the pending session with no record at all.
+    /// Safe to call when a confirmed session is running —
+    /// it only ever clears the pending slot.
+    @objc func discardPendingSession() {
+        pendingKey = nil
+        pendingName = nil
+    }
 
     /// Review-7: a stream-panel Apply & restart can change the
     /// bitrate mid-session; the session previously kept the
@@ -155,8 +201,14 @@ final class GPStats {
     /// estimate was wrong after any bitrate change. Close the
     /// elapsed stretch as a segment at the old bitrate (not a
     /// new session) and continue at the new one.
-    func updateActiveBitrate(_ bitrateKbps: Int) {
+    @objc func updateActiveBitrate(_ bitrateKbps: Int) {
         let newBitrate = Self.clampBitrate(bitrateKbps)
+        // Round-30: a bitrate change before connection just
+        // re-stages the pending session's bitrate.
+        if !hasActiveSession, pendingKey != nil {
+            pendingBitrateKbps = newBitrate
+            return
+        }
         guard let key = activeKey, let name = activeName, let start = activeStart,
               newBitrate != activeBitrateKbps else {
             return
@@ -183,7 +235,10 @@ final class GPStats {
         persistActiveSession()
     }
 
-    func endSession() {
+    @objc func endSession() {
+        // Round-30: ending with only a pending session means
+        // it never connected — discard, record nothing.
+        discardPendingSession()
         guard let key = activeKey, let name = activeName, let start = activeStart else {
             return
         }

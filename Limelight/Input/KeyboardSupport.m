@@ -9,6 +9,7 @@
 #import "KeyboardSupport.h"
 #import "ControllerSupport.h" // Review-14 A-F1/F7 gate
 #include <Limelight.h>
+@import GameController; // Review-30: coalesced-keyboard sampling
 
 @implementation KeyboardSupport
 
@@ -21,14 +22,20 @@ static NSMutableDictionary<NSNumber*, NSNumber*>* gpHeldKeys;
 // its modifiers; release now unwinds in reverse press order.
 static NSMutableArray<NSNumber*>* gpHeldKeyOrder;
 static __weak id gpHeldKeysOwner;
+// Review-30: last physical press-down time per keycode,
+// for the keyCommand/text-field dedupe (see the header).
+static NSMutableDictionary<NSNumber*, NSNumber*>* gpLastPhysicalDownTime;
 
 + (void) gpTrackKey:(short)keyCode down:(BOOL)down modifiers:(char)modifiers {
     @synchronized ([KeyboardSupport class]) {
         if (gpHeldKeys == nil) {
             gpHeldKeys = [NSMutableDictionary dictionary];
             gpHeldKeyOrder = [NSMutableArray array];
+            gpLastPhysicalDownTime = [NSMutableDictionary dictionary];
         }
         if (down) {
+            gpLastPhysicalDownTime[@(keyCode)] =
+                @([NSDate timeIntervalSinceReferenceDate]);
             if (gpHeldKeys[@(keyCode)] == nil) {
                 [gpHeldKeyOrder addObject:@(keyCode)];
             }
@@ -85,6 +92,87 @@ static __weak id gpHeldKeysOwner;
 + (void) gpReleaseHeldKeysIfOwnedBy:(id)owner {
     if ([self gpClearHeldKeysIfOwnedBy:owner]) {
         [GPInputGate gpReleaseKeySource:@"physical"];
+    }
+}
+
++ (BOOL) gpPhysicalKeyRecentlyPressed:(short)keycode atTime:(NSTimeInterval)time {
+    @synchronized ([KeyboardSupport class]) {
+        if (gpHeldKeys[@(keycode)] != nil) {
+            return YES; // held right now via presses
+        }
+        NSNumber *lastDown = gpLastPhysicalDownTime[@(keycode)];
+        return lastDown != nil
+            && fabs(time - lastDown.doubleValue) < 0.150;
+    }
+}
+
+// Review-30: VK -> GCKeyCode (HID usage) for the keys
+// sendKeyEvent: can produce, minus Caps Lock (see header).
++ (NSDictionary<NSNumber*, NSNumber*>*) gpVkToGcKeyCode {
+    static NSDictionary<NSNumber*, NSNumber*>* map;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSMutableDictionary<NSNumber*, NSNumber*>* m =
+            [NSMutableDictionary dictionary];
+        for (int i = 0; i < 26; i++) { // A-Z
+            m[@(0x41 + i)] = @(0x04 + i);
+        }
+        for (int i = 0; i < 9; i++) { // 1-9
+            m[@(0x31 + i)] = @(0x1E + i);
+        }
+        m[@0x30] = @0x27; // 0
+        for (int i = 0; i < 12; i++) { // F1-F12
+            m[@(0x70 + i)] = @(0x3A + i);
+        }
+        NSDictionary<NSNumber*, NSNumber*>* specials = @{
+            @0x0D: @0x28, @0x1B: @0x29, @0x08: @0x2A, @0x09: @0x2B,
+            @0x20: @0x2C, @0xBD: @0x2D, @0xBB: @0x2E, @0xDB: @0x2F,
+            @0xDD: @0x30, @0xDC: @0x31, @0xBA: @0x33, @0xDE: @0x34,
+            @0xC0: @0x35, @0xBC: @0x36, @0xBE: @0x37, @0xBF: @0x38,
+            @0x2C: @0x46, @0x91: @0x47, @0x13: @0x48, @0x2D: @0x49,
+            @0x24: @0x4A, @0x21: @0x4B, @0x2E: @0x4C, @0x23: @0x4D,
+            @0x22: @0x4E, @0x27: @0x4F, @0x25: @0x50, @0x28: @0x51,
+            @0x26: @0x52, @0x90: @0x53,
+            @0xA0: @0xE1, @0xA1: @0xE5, @0xA2: @0xE0, @0xA3: @0xE4,
+            @0xA4: @0xE2, @0xA5: @0xE6, @0x5B: @0xE3, @0x5C: @0xE7,
+        };
+        [m addEntriesFromDictionary:specials];
+        map = [m copy];
+    });
+    return map;
+}
+
++ (void) gpReconcileHeldKeys {
+    if (@available(iOS 14.0, tvOS 14.0, *)) {
+        GCKeyboardInput *input = GCKeyboard.coalescedKeyboard.keyboardInput;
+        if (input == nil) {
+            return; // no keyboard to sample; disconnect path releases
+        }
+        NSDictionary<NSNumber*, NSNumber*>* map = [self gpVkToGcKeyCode];
+        BOOL suspended = [GPInputGate gpIsInputSuspended];
+        for (NSNumber *vk in map) {
+            GCControllerButtonInput *button =
+                [input buttonForKeyCode:(GCKeyCode)map[vk].integerValue];
+            if (button == nil) {
+                continue; // layout has no such key: cannot tell
+            }
+            BOOL tracked;
+            @synchronized ([KeyboardSupport class]) {
+                tracked = gpHeldKeys[vk] != nil;
+            }
+            if (button.pressed && !tracked && !suspended) {
+                // Held on a joining keyboard, no press event
+                // ever fired for it in this stream.
+                [self gpTrackKey:(short)vk.integerValue down:YES modifiers:0];
+                [GPInputGate gpKey:(short)(0x8000 | vk.integerValue)
+                    down:YES modifier:0 nonNormalized:NO source:@"physical"];
+            } else if (!button.pressed && tracked) {
+                // Held only on a departed keyboard: stuck.
+                [self gpTrackKey:(short)vk.integerValue down:NO modifiers:0];
+                [GPInputGate gpKey:(short)(0x8000 | vk.integerValue)
+                    down:NO modifier:0 nonNormalized:NO source:@"physical"];
+            }
+        }
     }
 }
 

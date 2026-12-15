@@ -14,7 +14,137 @@
 #import <arpa/inet.h>
 #import <netdb.h>
 #import <net/if.h> // Review-14 B-F14 zone scope
+#include <ifaddrs.h>
 #include <limits.h>
+#include <poll.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+// Directed subnet broadcast candidates for Wake-on-LAN.
+// The limited broadcast (255.255.255.255) is dropped by some
+// routers/interfaces and never leaves the local link segment
+// it is sent on; the directed broadcast of the PC's own
+// subnet (e.g. 192.168.1.255 for a /24) is the address the
+// LAN actually delivers to every host on that subnet.
+// Derived, in order:
+//  - for each known local IPv4 candidate of the host: the
+//    broadcast of the phone's en0 subnet when the candidate
+//    sits in it (real netmask), else the candidate's /24
+//    broadcast (the home-LAN assumption the subnet scanner
+//    also makes; a wider real subnet still contains the /24
+//    broadcast as a valid directed broadcast for hosts that
+//    share the /24, and unicast candidates are sent too);
+//  - if the host has no local IPv4 candidate at all (MAC /
+//    IPv6 only), the phone's own en0 broadcast: the PC the
+//    user is waking is presumed to be on this LAN.
+// Each candidate carries the host candidate's port so the
+// dynamic-port offsets below stay relative to the right base.
+static BOOL GPIsLocalScopeIPv4(uint32_t h) {
+    uint32_t a = h >> 24, b = (h >> 16) & 0xFF;
+    return a == 10 || (a == 172 && b >= 16 && b <= 31)
+        || (a == 192 && b == 168)
+        || (a == 169 && b == 254)
+        || (a == 100 && b >= 64 && b <= 127);
+}
+
+static NSArray<NSString*> *GPDirectedBroadcastCandidates(
+        NSArray<NSString*> *hostCandidates) {
+    // Phone's en0 IPv4 subnets: (address, mask) host-order.
+    NSMutableArray<NSArray<NSNumber*>*> *en0Subnets = [NSMutableArray array];
+    struct ifaddrs *ifaddr = NULL;
+    if (getifaddrs(&ifaddr) == 0) {
+        for (struct ifaddrs *cur = ifaddr; cur != NULL; cur = cur->ifa_next) {
+            if (cur->ifa_addr == NULL
+                || cur->ifa_addr->sa_family != AF_INET
+                || cur->ifa_name == NULL
+                || strcmp(cur->ifa_name, "en0") != 0
+                || cur->ifa_netmask == NULL) {
+                continue;
+            }
+            uint32_t addr = ntohl(((struct sockaddr_in *)cur->ifa_addr)->sin_addr.s_addr);
+            uint32_t mask = ntohl(((struct sockaddr_in *)cur->ifa_netmask)->sin_addr.s_addr);
+            // A /31 or /32 has no usable broadcast; a zero or
+            // non-contiguous mask cannot derive one either.
+            if (mask == 0 || mask == 0xFFFFFFFFu || mask == 0xFFFFFFFEu
+                || !GPIsLocalScopeIPv4(addr)) {
+                continue;
+            }
+            uint32_t inverted = ~mask;
+            if ((inverted & (inverted + 1)) != 0) {
+                continue; // non-contiguous netmask
+            }
+            [en0Subnets addObject:@[@(addr), @(mask)]];
+        }
+        freeifaddrs(ifaddr);
+    }
+
+    NSMutableArray<NSString*> *result = [NSMutableArray array];
+    NSMutableSet<NSString*> *seen = [NSMutableSet set];
+    for (NSString *candidate in hostCandidates) {
+        if (candidate.length == 0) {
+            continue;
+        }
+        NSString *literal = [[Utils addressPortStringToAddress:candidate]
+            stringByTrimmingCharactersInSet:
+                [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        struct in_addr parsed;
+        if (inet_pton(AF_INET, [literal UTF8String], &parsed) != 1) {
+            continue;
+        }
+        uint32_t h = ntohl(parsed.s_addr);
+        if (!GPIsLocalScopeIPv4(h)) {
+            continue;
+        }
+        uint32_t broadcast = 0;
+        for (NSArray<NSNumber*> *subnet in en0Subnets) {
+            uint32_t addr = subnet[0].unsignedIntValue;
+            uint32_t mask = subnet[1].unsignedIntValue;
+            if ((h & mask) == (addr & mask)) {
+                broadcast = addr | ~mask;
+                break;
+            }
+        }
+        if (broadcast == 0) {
+            broadcast = h | 0x000000FFu; // /24 assumption
+        }
+        if (broadcast == h || broadcast == 0xFFFFFFFFu) {
+            continue;
+        }
+        struct in_addr broadcastAddr;
+        broadcastAddr.s_addr = htonl(broadcast);
+        char text[INET_ADDRSTRLEN];
+        if (inet_ntop(AF_INET, &broadcastAddr, text, sizeof(text)) == NULL) {
+            continue;
+        }
+        NSString *entry = [NSString stringWithFormat:@"%s:%u", text,
+            [Utils addressPortStringToPort:candidate]];
+        if (![seen containsObject:entry]) {
+            [seen addObject:entry];
+            [result addObject:entry];
+        }
+    }
+    if (result.count == 0) {
+        for (NSArray<NSNumber*> *subnet in en0Subnets) {
+            uint32_t broadcast = subnet[0].unsignedIntValue
+                | ~subnet[1].unsignedIntValue;
+            struct in_addr broadcastAddr;
+            broadcastAddr.s_addr = htonl(broadcast);
+            char text[INET_ADDRSTRLEN];
+            if (inet_ntop(AF_INET, &broadcastAddr, text, sizeof(text)) == NULL) {
+                continue;
+            }
+            NSString *entry = [NSString stringWithUTF8String:text];
+            if (![seen containsObject:entry]) {
+                [seen addObject:entry];
+                [result addObject:entry];
+            }
+        }
+    }
+    return result;
+}
 
 @implementation WakeOnLanManager
 
@@ -123,6 +253,15 @@ static const int dynamicPorts[numDynamicPorts] = {
             [candidates addObject:candidate];
         }
     }
+    // Directed subnet broadcast(s) derived from the host's
+    // local candidates / the phone's en0 subnet, then the
+    // limited broadcast as an extra attempt only: a packet
+    // that went out ONLY to 255.255.255.255 is not counted
+    // as a successful wake below (it is dropped by some
+    // routers/interfaces, so sendto succeeding proved
+    // nothing about delivery to the PC's subnet).
+    [candidates addObjectsFromArray:
+        GPDirectedBroadcastCandidates(candidates)];
     [candidates addObject:@"255.255.255.255"];
     NSMutableSet<NSString*> *seenCandidates = [NSMutableSet set];
     for (NSString* address in candidates) {
@@ -180,6 +319,9 @@ static const int dynamicPorts[numDynamicPorts] = {
         struct sockaddr_storage addr;
         memset(&addr, 0, sizeof(addr));
         socklen_t addrLen = 0;
+        // Only unicast and directed-broadcast sends confirm a
+        // wake; the limited broadcast is an extra attempt.
+        BOOL countsTowardSuccess = YES;
         struct sockaddr_in *v4 = (struct sockaddr_in *)&addr;
         struct sockaddr_in6 *v6 = (struct sockaddr_in6 *)&addr;
         if (inet_pton(AF_INET, [literal UTF8String], &v4->sin_addr) == 1) {
@@ -192,6 +334,9 @@ static const int dynamicPorts[numDynamicPorts] = {
                 || (a == 100 && b >= 64 && b <= 127);           // CGNAT LAN
             if (!localScope) {
                 continue; // public/loopback/multicast/reserved
+            }
+            if (h == 0xFFFFFFFFu) {
+                countsTowardSuccess = NO; // limited broadcast
             }
             v4->sin_family = AF_INET;
             addrLen = sizeof(struct sockaddr_in);
@@ -227,7 +372,7 @@ static const int dynamicPorts[numDynamicPorts] = {
             long err = sendto(wolSocket, [wolPayload bytes],
                               [wolPayload length], 0,
                               (struct sockaddr*)&addr, addrLen);
-            if (err == (long)[wolPayload length]) {
+            if (err == (long)[wolPayload length] && countsTowardSuccess) {
                 sentAny = YES;
             }
         }
@@ -241,7 +386,7 @@ static const int dynamicPorts[numDynamicPorts] = {
             long err = sendto(wolSocket, [wolPayload bytes],
                               [wolPayload length], 0,
                               (struct sockaddr*)&addr, addrLen);
-            if (err == (long)[wolPayload length]) {
+            if (err == (long)[wolPayload length] && countsTowardSuccess) {
                 sentAny = YES;
             }
         }
@@ -281,3 +426,208 @@ static const int dynamicPorts[numDynamicPorts] = {
 }
 
 @end
+
+// ------------------------------------------------------------------
+// Local replacement for moonlight-common-c's SimpleStun.c
+// LiFindExternalAddressIP4.
+//
+// Why local: moonlight-common-c is a git submodule. A fix
+// inside it is not part of this repository's tree — CI checks
+// out submodules at the pinned gitlink, and the build
+// workflow's path filter does not even include
+// moonlight-common/** — so a submodule-only patch would
+// neither trigger nor be included in a build until someone
+// commits it to a fork and bumps the gitlink. Defining the
+// symbol here (a Limelight source, in both app targets)
+// means the static archive's SimpleStun.o — which defines
+// only this one symbol — is not pulled in, and this
+// implementation is what ships. If the submodule is ever
+// bumped past an upstream fix, delete this and let the
+// archive provide it again.
+//
+// What was wrong upstream: attributes were advanced by
+// 4 + length with NO 4-byte padding, so any attribute whose
+// length was not a multiple of 4 misaligned every following
+// attribute (a spoofed or merely ordinary response could
+// yield a garbage "external" address); the header's message
+// length was ignored, so attributes were read from trailing
+// bytes beyond the STUN message; and the sender was never
+// checked (recvUdpSocket discards it), so any host that
+// could guess/observe the transaction ID — or race the real
+// server — could dictate the external address. The first
+// packet also ended the wait even if malformed.
+// This version: sender must match a resolved STUN server
+// address+port, attributes are bounded by the message
+// length and advanced with padding, the XOR-MAPPED-ADDRESS
+// type must match exactly (no comprehension-bit masking),
+// and non-matching/malformed packets are ignored until the
+// 3 s deadline instead of ending or winning the exchange.
+static BOOL GPParseStunBindingSuccess(const unsigned char *buf,
+                                      ssize_t length,
+                                      const unsigned char transactionId[12],
+                                      unsigned int *wanAddr) {
+    if (length < 20) {
+        return NO;
+    }
+    unsigned int messageType = (buf[0] << 8) | buf[1];
+    unsigned int messageLength = (buf[2] << 8) | buf[3];
+    static const unsigned char cookie[4] = {0x21, 0x12, 0xA4, 0x42};
+    if (messageType != 0x0101 // Binding Success Response
+        || memcmp(buf + 4, cookie, 4) != 0
+        || memcmp(buf + 8, transactionId, 12) != 0) {
+        return NO;
+    }
+    // Message length excludes the 20-byte header, is a
+    // multiple of 4, and bounds every attribute: trailing
+    // datagram bytes beyond it are not part of the message.
+    if ((messageLength % 4) != 0
+        || 20 + (ssize_t)messageLength > length) {
+        return NO;
+    }
+    ssize_t offset = 20;
+    ssize_t end = 20 + (ssize_t)messageLength;
+    while (end - offset >= 4) {
+        unsigned int attributeType = (buf[offset] << 8) | buf[offset + 1];
+        unsigned int attributeLength = (buf[offset + 2] << 8) | buf[offset + 3];
+        // Attribute values are padded to a multiple of 4;
+        // the padding is inside the message length.
+        ssize_t paddedLength = (ssize_t)((attributeLength + 3) & ~3u);
+        if (4 + paddedLength > end - offset) {
+            return NO;
+        }
+        if (attributeType == 0x0020) { // XOR-MAPPED-ADDRESS, exact
+            if (attributeLength != 8 || buf[offset + 5] != 0x01) {
+                return NO; // not an IPv4 XOR-mapped address
+            }
+            unsigned char addressBytes[4];
+            for (int i = 0; i < 4; i++) {
+                addressBytes[i] = buf[offset + 8 + i] ^ cookie[i];
+            }
+            unsigned int result = 0;
+            memcpy(&result, addressBytes, sizeof(result));
+            if (result == 0) {
+                return NO;
+            }
+            *wanAddr = result; // network byte order, as before
+            return YES;
+        }
+        offset += 4 + paddedLength;
+    }
+    return NO;
+}
+
+int LiFindExternalAddressIP4(const char *stunServer,
+                             unsigned short stunPort,
+                             unsigned int *wanAddr) {
+    if (stunServer == NULL || wanAddr == NULL) {
+        return -1;
+    }
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_DGRAM;
+    hints.ai_protocol = IPPROTO_UDP;
+    char portString[6];
+    snprintf(portString, sizeof(portString), "%u", stunPort);
+    struct addrinfo *stunAddrs = NULL;
+    if (getaddrinfo(stunServer, portString, &hints, &stunAddrs) != 0
+        || stunAddrs == NULL) {
+        Log(LOG_W, @"STUN: failed to resolve server");
+        if (stunAddrs != NULL) {
+            freeaddrinfo(stunAddrs);
+        }
+        return -1;
+    }
+    int sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (sock < 0) {
+        freeaddrinfo(stunAddrs);
+        return -1;
+    }
+
+    unsigned char request[20];
+    memset(request, 0, sizeof(request));
+    request[0] = 0x00;
+    request[1] = 0x01; // Binding Request; length 0, no attributes
+    request[4] = 0x21;
+    request[5] = 0x12;
+    request[6] = 0xA4;
+    request[7] = 0x42; // magic cookie
+    arc4random_buf(request + 8, 12); // transaction ID
+
+    struct timespec start;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    const double timeoutSeconds = 3.0;
+    double nextRetransmit = 0;
+    int result = -2; // no usable response before the deadline
+    while (result != 0) {
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        double elapsed = (now.tv_sec - start.tv_sec)
+            + (now.tv_nsec - start.tv_nsec) / 1000000000.0;
+        if (elapsed >= timeoutSeconds) {
+            break;
+        }
+        if (elapsed >= nextRetransmit) {
+            for (struct addrinfo *current = stunAddrs;
+                 current != NULL; current = current->ai_next) {
+                sendto(sock, request, sizeof(request), 0,
+                       current->ai_addr, (socklen_t)current->ai_addrlen);
+            }
+            nextRetransmit = elapsed + 1.0;
+        }
+        double waitSeconds = timeoutSeconds - elapsed;
+        double untilRetransmit = nextRetransmit - elapsed;
+        if (untilRetransmit < waitSeconds) {
+            waitSeconds = untilRetransmit;
+        }
+        struct pollfd pfd;
+        pfd.fd = sock;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int ready = poll(&pfd, 1, (int)(waitSeconds * 1000));
+        if (ready <= 0 || !(pfd.revents & POLLIN)) {
+            continue; // timeout slice or EINTR: re-check deadline
+        }
+        unsigned char buffer[1024];
+        struct sockaddr_storage sender;
+        socklen_t senderLength = sizeof(sender);
+        ssize_t received = recvfrom(sock, buffer, sizeof(buffer), 0,
+                                    (struct sockaddr *)&sender,
+                                    &senderLength);
+        if (received <= 0) {
+            continue;
+        }
+        // Verify the sender: it must be one of the resolved
+        // STUN server addresses, from the STUN port. Anything
+        // else is ignored, not accepted and not fatal.
+        BOOL senderKnown = NO;
+        if (sender.ss_family == AF_INET) {
+            struct sockaddr_in *sender4 = (struct sockaddr_in *)&sender;
+            for (struct addrinfo *current = stunAddrs;
+                 current != NULL; current = current->ai_next) {
+                struct sockaddr_in *server4 =
+                    (struct sockaddr_in *)current->ai_addr;
+                if (sender4->sin_addr.s_addr == server4->sin_addr.s_addr
+                    && sender4->sin_port == server4->sin_port) {
+                    senderKnown = YES;
+                    break;
+                }
+            }
+        }
+        if (!senderKnown) {
+            continue;
+        }
+        if (GPParseStunBindingSuccess(buffer, received, request + 8,
+                                      wanAddr)) {
+            result = 0;
+        }
+        // A malformed packet from the server does not end the
+        // exchange; the retransmit/deadline loop continues.
+    }
+    if (result != 0) {
+        Log(LOG_W, @"STUN: no usable response from server");
+    }
+    close(sock);
+    freeaddrinfo(stunAddrs);
+    return result;
+}

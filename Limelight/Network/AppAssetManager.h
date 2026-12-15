@@ -10,6 +10,15 @@
 #import "HttpManager.h"
 #import "TemporaryHost.h"
 
+// Box-art storage bounds. A cover is display art a few hundred
+// points across; nothing legitimate needs more than this on
+// disk. The retriever re-encodes anything larger instead of
+// storing the host's original bytes, and the manager evicts
+// oldest-first past the total budget — without both, a host
+// serving 16 MB covers for 1000 apps filled ~16 GB of cache.
+#define GPBoxArtMaxStoredBytes (2 * 1024 * 1024)
+#define GPBoxArtCacheBudgetBytes (256 * 1024 * 1024)
+
 @protocol AppAssetCallback <NSObject>
 
 - (void) receivedAssetForApp:(TemporaryApp*)app;

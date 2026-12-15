@@ -35,10 +35,24 @@
 #if !TARGET_OS_TV
 // GameParks v2.11: the in-stream menu (GPStreamPanelViewController,
 // Swift) reports its live effects through this delegate.
-@interface StreamFrameViewController () <GPStreamPanelDelegate>
+@interface StreamFrameViewController () <GPStreamPanelDelegate, UIGestureRecognizerDelegate>
 - (void)gpSizeMenuButton;
+- (void)gpReleaseMenuInputSuspension;
 @end
 #endif
+
+NSNotificationName const GPStreamMenuWillPresentNotification = @"GPStreamMenuWillPresent";
+NSNotificationName const GPStreamMenuDidDismissNotification = @"GPStreamMenuDidDismiss";
+
+// Review-30: process-global UIKit state (idle timer, nav
+// pop gesture) gets exactly one owner. On a restart swap
+// the new stream screen claims it before the old one
+// disappears/tears down; without an owner the old screen
+// restored idleTimerDisabled=NO / pop-gesture=YES over
+// the new stream. The pre-stream pop-gesture value is
+// captured only when no stream screen owns it.
+static __weak StreamFrameViewController *gpStreamChromeOwner;
+static BOOL gpPreStreamPopGestureEnabled = YES;
 
 @implementation StreamFrameViewController {
     ControllerSupport *_controllerSupport;
@@ -87,9 +101,89 @@
     // A-33: the pop gesture's enabled value before this screen
     // disabled it, restored verbatim on disappear.
     BOOL _gpSavedPopGestureEnabled;
+    // Review-30: set when a terminal callback released the
+    // idle timer, so a later viewDidAppear (menu/alert
+    // dismissal) does not re-disable it over a dead stream.
+    BOOL _gpIdleTimerReleased;
     
 #if !TARGET_OS_TV
     UIScreenEdgePanGestureRecognizer *_exitSwipeRecognizer;
+#endif
+}
+
+// Review-30: claim/re-assert the global stream chrome.
+// Idempotent for the owner; a successor claiming it is
+// what makes the predecessor's release a no-op.
+- (void)gpClaimStreamChrome {
+    if (_gpTornDown) {
+        return;
+    }
+    if (gpStreamChromeOwner == nil) {
+#if !TARGET_OS_TV
+        gpPreStreamPopGestureEnabled =
+            self.navigationController.interactivePopGestureRecognizer.enabled;
+#endif
+    }
+    gpStreamChromeOwner = self;
+    if (!_gpIdleTimerReleased) {
+        [UIApplication sharedApplication].idleTimerDisabled = YES;
+    }
+#if !TARGET_OS_TV
+    self.navigationController.interactivePopGestureRecognizer.enabled = NO;
+#endif
+}
+
+// Another stream screen in the stack that should inherit
+// the chrome instead of it being restored (restart swap).
+- (StreamFrameViewController *)gpSuccessorStreamScreen {
+    for (UIViewController *vc in self.navigationController.viewControllers) {
+        if (vc != self && [vc isKindOfClass:[StreamFrameViewController class]]) {
+            return (StreamFrameViewController *)vc;
+        }
+    }
+    return nil;
+}
+
+// Restore the global chrome — only by its owner, and only
+// when no successor stream screen is taking over.
+- (void)gpReleaseStreamChrome {
+    if (gpStreamChromeOwner != self) {
+        return; // a successor owns it now; touch nothing
+    }
+    StreamFrameViewController *successor = [self gpSuccessorStreamScreen];
+    if (successor != nil) {
+        gpStreamChromeOwner = successor;
+        return;
+    }
+    gpStreamChromeOwner = nil;
+    [UIApplication sharedApplication].idleTimerDisabled = NO;
+#if !TARGET_OS_TV
+    self.navigationController.interactivePopGestureRecognizer.enabled =
+        gpPreStreamPopGestureEnabled;
+#endif
+}
+
+// Terminal-callback idle release: same ownership rule,
+// but the pop gesture stays disabled until the screen
+// actually leaves (failure alert is still over it).
+- (void)gpReleaseIdleTimer {
+    _gpIdleTimerReleased = YES;
+    if (gpStreamChromeOwner == self
+        && [self gpSuccessorStreamScreen] == nil) {
+        [UIApplication sharedApplication].idleTimerDisabled = NO;
+    }
+}
+
+// Review-30: release the explicit menu input suspension
+// (see menuButtonPressed) and re-ask for pointer lock.
+// Idempotent — StreamView ignores an unchanged suspension
+// — so every dismissal path can call it unconditionally.
+- (void)gpReleaseMenuInputSuspension {
+#if !TARGET_OS_TV
+    [_streamView gpSetInputSuspended:NO];
+    if (@available(iOS 14.0, *)) {
+        [self setNeedsUpdateOfPrefersPointerLocked];
+    }
 #endif
 }
 
@@ -97,7 +191,20 @@
 {
     [super viewDidAppear:animated];
 
+    // Review-30: re-assert after modal dismissal and on
+    // becoming top again — a predecessor's teardown (or a
+    // menu presentation) must not leave the idle timer /
+    // pop gesture restored under a live stream.
+    [self gpClaimStreamChrome];
+
 #if !TARGET_OS_TV
+    // Review-30: back on top with nothing presented means
+    // no menu is up, so no explicit suspension may linger
+    // (covers any dismissal path that bypassed the hooks
+    // below). No-op when nothing was suspended.
+    if (self.presentedViewController == nil && !_gpTornDown) {
+        [self gpReleaseMenuInputSuspension];
+    }
     [[self revealViewController] setPrimaryViewController:self];
 #endif
 }
@@ -183,7 +290,10 @@
     [self.view addGestureRecognizer:_playPauseTapGestureRecognizer];
 
 #else
-    _exitSwipeRecognizer = [[UIScreenEdgePanGestureRecognizer alloc] initWithTarget:self action:@selector(edgeSwiped)];
+    _exitSwipeRecognizer = [[UIScreenEdgePanGestureRecognizer alloc] initWithTarget:self action:@selector(edgeSwiped:)];
+    // Review-30: StreamView vets the swipe (OSC-claimed
+    // touch, extra finger, keyboard, modal suspension).
+    _exitSwipeRecognizer.delegate = self;
     _exitSwipeRecognizer.edges = UIRectEdgeLeft;
     _exitSwipeRecognizer.delaysTouchesBegan = NO;
     _exitSwipeRecognizer.delaysTouchesEnded = NO;
@@ -339,9 +449,10 @@
 
     // GameParks v2.16: End Stream means the session ends completely,
     // not just this phone's connection — so also end it on the host.
-    // Only this deliberate exit (and the edge swipe below) does this;
-    // backgrounding, the inactivity timer and connection failures
-    // still disconnect only, leaving the session resumable.
+    // Only the deliberate exits (this button, the edge swipe and
+    // the gamepad combo below) do this; backgrounding, the
+    // inactivity timer and connection failures still disconnect
+    // only, leaving the session resumable.
     [[GPSessionController sharedController] endSessionForConfig:self.streamConfig];
     // Review-11 B-L10: if the launch HTTP is still in flight,
     // the quit above can fire before the game starts; make
@@ -395,7 +506,12 @@
     // also dismissed a connection-failure alert, whose OK was
     // the exit from a dead stream.
     if ([self.presentedViewController isKindOfClass:[GPStreamPanelViewController class]]) {
-        [self dismissViewControllerAnimated:YES completion:nil];
+        [self dismissViewControllerAnimated:YES completion:^{
+            [self gpReleaseMenuInputSuspension];
+            [[NSNotificationCenter defaultCenter]
+                postNotificationName:GPStreamMenuDidDismissNotification
+                              object:self];
+        }];
         return;
     }
     if (self.presentedViewController != nil) {
@@ -410,7 +526,42 @@
     panel.runningBitrateKbps = self.streamConfig.bitRate;
     panel.modalPresentationStyle = UIModalPresentationOverFullScreen;
     panel.modalTransitionStyle = UIModalTransitionStyleCrossDissolve;
+    // Review-30: input-layer hook (see header).
+    [[NSNotificationCenter defaultCenter]
+        postNotificationName:GPStreamMenuWillPresentNotification
+                      object:self];
+    // Review-30: suspend stream input behind the modal
+    // immediately (StreamView's own modal detection is
+    // the backstop) and drop pointer lock so the mouse
+    // can drive the panel.
+    [_streamView gpSetInputSuspended:YES];
+    if (@available(iOS 14.0, *)) {
+        [self setNeedsUpdateOfPrefersPointerLocked];
+    }
     [self presentViewController:panel animated:YES completion:nil];
+}
+
+// Review-30: the panel also dismisses itself (close
+// button, Open Keyboard, Paste, Apply & restart) — those
+// dismissals forward to the presenter, i.e. here, so this
+// override is what releases the explicit suspension on
+// those paths, before the dismissal completion runs
+// (paste/keyboard/restart must land unsuspended). The
+// explicit releases at the toggle-close / teardown /
+// failure-alert sites stay as belt-and-braces; all are
+// idempotent.
+- (void)dismissViewControllerAnimated:(BOOL)flag
+                           completion:(void (^)(void))completion {
+    BOOL wasStreamMenu = [self.presentedViewController
+        isKindOfClass:[GPStreamPanelViewController class]];
+    [super dismissViewControllerAnimated:flag completion:^{
+        if (wasStreamMenu) {
+            [self gpReleaseMenuInputSuspension];
+        }
+        if (completion != nil) {
+            completion();
+        }
+    }];
 }
 
 #pragma mark - GPStreamPanelDelegate (GameParks v2.11)
@@ -549,14 +700,26 @@
     // A-33: save the prior value; another screen may have disabled
     // the gesture for its own reasons.
     _gpSavedPopGestureEnabled = self.navigationController.interactivePopGestureRecognizer.enabled;
-    self.navigationController.interactivePopGestureRecognizer.enabled = NO;
+    // Review-30: claim through the owner token (captures
+    // the pre-stream value only when unowned, so a restart
+    // successor doesn't record the predecessor's NO as the
+    // value to restore).
+    [self gpClaimStreamChrome];
 }
 
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
 
-    // A-33: restore what viewWillAppear saved, not a hard-coded YES.
-    self.navigationController.interactivePopGestureRecognizer.enabled = _gpSavedPopGestureEnabled;
+    // Review-30: only an actual departure (pop / stack
+    // swap) releases the chrome, and only via the owner
+    // token — a modal (stream menu) covering this screen
+    // must not restore the pop gesture or idle timer, and
+    // a predecessor disappearing after its successor
+    // claimed the chrome must not restore anything.
+    // A-33's saved value lives in gpPreStreamPopGestureEnabled.
+    if (self.isMovingFromParentViewController || self.isBeingDismissed) {
+        [self gpReleaseStreamChrome];
+    }
 }
 
 // GameParks: this screen is pushed from a portrait app, so the view
@@ -652,9 +815,26 @@
     // Only cleanup when we're being destroyed
     if (parent == nil) {
         _gpTornDown = YES; // Review-4 A-M7
+        // Review-30: never carry an explicit suspension
+        // out of teardown — on a restart swap the
+        // successor must not inherit a suspended gate.
+        // (A superseded view's release is owner-gated in
+        // StreamView, so it cannot unsuspend the new
+        // stream either.)
+        [self gpReleaseMenuInputSuspension];
         [_streamView gpTeardown]; // Review-13 A6
         [_controllerSupport cleanup];
-        [UIApplication sharedApplication].idleTimerDisabled = NO;
+        // Review-30: resign the keyboard field with the
+        // stream. After cleanup, so textFieldDidEndEditing
+        // cannot flush toolbar-key releases ahead of the
+        // mouse teardown (Review-23 ordering); it still
+        // resets isInputingText and clears keysDown.
+        // Scoped to this view — never the window, whose
+        // first responder may already be the successor's.
+        [self.view endEditing:YES];
+        // Review-30: owner-token release (restart swap:
+        // the successor keeps the idle timer disabled).
+        [self gpReleaseStreamChrome];
         [_streamMan stopStream];
         // Review-3 B1: the repeating stats timer retains this
         // controller; leaving it running here leaks the screen.
@@ -782,12 +962,23 @@
 
 - (void) returnToMainFrame {
     _gpTornDown = YES; // Review-4 A-M7
+    // Review-30: leaving for good — release any menu
+    // suspension even if the panel already dismissed
+    // itself without a hook firing.
+    [self gpReleaseMenuInputSuspension];
 #if !TARGET_OS_TV
     // GameParks v2.11: if the in-stream menu is open, it leaves
     // with the stream — popping while a modal is still presented
     // would strand the panel over the root screens.
     if (self.presentedViewController != nil) {
+        BOOL wasStreamMenu = [self.presentedViewController
+            isKindOfClass:[GPStreamPanelViewController class]];
         [self dismissViewControllerAnimated:NO completion:nil];
+        if (wasStreamMenu) {
+            [[NSNotificationCenter defaultCenter]
+                postNotificationName:GPStreamMenuDidDismissNotification
+                              object:self];
+        }
     }
 #endif
     // Reset display mode back to default
@@ -845,7 +1036,28 @@
     [self returnToMainFrame];
 }
 
-- (void)edgeSwiped {
+#if !TARGET_OS_TV
+// Review-30: begin-vet the exit swipe (no translation
+// threshold yet — that is the action's full check).
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gestureRecognizer {
+    if (gestureRecognizer == _exitSwipeRecognizer) {
+        return [_streamView gpShouldAllowEdgeExitSwipeBegin:gestureRecognizer];
+    }
+    return YES;
+}
+#endif
+
+- (void)edgeSwiped:(UIScreenEdgePanGestureRecognizer *)recognizer {
+    // Review-30: exit only mid-swipe, once the full guard
+    // passes (deliberate rightward translation included);
+    // a swipe that fails it keeps streaming, and the
+    // recognizer is disabled first so Changed cannot
+    // re-fire the exit.
+    if (recognizer.state != UIGestureRecognizerStateChanged
+        || ![_streamView gpShouldAllowEdgeExitSwipe:recognizer]) {
+        return;
+    }
+    recognizer.enabled = NO;
     Log(LOG_I, @"User swiped to end stream");
 
     // GameParks v2.16: the edge swipe is the same deliberate exit as
@@ -861,7 +1073,23 @@
 // Dismiss whatever is up first, then present.
 - (void)gpPresentFailureAlert:(UIAlertController *)alert {
     if (self.presentedViewController != nil) {
+#if !TARGET_OS_TV
+        BOOL wasStreamMenu = [self.presentedViewController
+            isKindOfClass:[GPStreamPanelViewController class]];
+#else
+        BOOL wasStreamMenu = NO;
+#endif
         [self dismissViewControllerAnimated:NO completion:^{
+            if (wasStreamMenu) {
+                // Review-30: the panel is gone; the alert
+                // re-suspends via StreamView's modal
+                // detection and blocks pointer lock via
+                // presentedViewController.
+                [self gpReleaseMenuInputSuspension];
+                [[NSNotificationCenter defaultCenter]
+                    postNotificationName:GPStreamMenuDidDismissNotification
+                                  object:self];
+            }
             [self presentViewController:alert animated:YES completion:nil];
         }];
     } else {
@@ -878,6 +1106,10 @@
         if (self->_gpTornDown || self.parentViewController == nil) {
             return;
         }
+        // Round-30: the stream actually connected, so the
+        // pending stats session starts counting now (a
+        // restart swap reconnecting is a no-op in GPStats).
+        [[GPStats shared] confirmPendingSession];
         // Leave the spinner spinning until it's obscured by
         // the first frame of video.
         self->_stageLabel.hidden = YES;
@@ -955,8 +1187,16 @@
         if (self->_gpTornDown) {
             return;
         }
-        // Allow the display to go to sleep now
-        [UIApplication sharedApplication].idleTimerDisabled = NO;
+        // Round-30: if the stream died before connecting, the
+        // pending stats session records nothing. Safe after a
+        // confirmed session too — GPStats only clears the
+        // pending slot. After the torn-down guard, so a late
+        // termination from a swapped-out screen cannot discard
+        // its successor's pending session.
+        [[GPStats shared] discardPendingSession];
+        // Allow the display to go to sleep now (Review-30:
+        // only if this screen still owns the chrome).
+        [self gpReleaseIdleTimer];
 
         NSString* title;
         NSString* message;
@@ -1031,8 +1271,16 @@
 
 - (void) stageStarting:(const char*)stageName {
     Log(LOG_I, @"Starting %s", stageName);
+    // Review-30: copy the name now — the caller's buffer
+    // is not guaranteed to outlive the async block — and
+    // drop the update entirely after teardown.
+    NSString *stage = stageName != NULL
+        ? [NSString stringWithUTF8String:stageName] : @"";
     dispatch_async(dispatch_get_main_queue(), ^{
-        NSString* lowerCase = [NSString stringWithFormat:@"%s in progress...", stageName];
+        if (self->_gpTornDown) {
+            return;
+        }
+        NSString* lowerCase = [NSString stringWithFormat:@"%@ in progress...", stage];
         NSString* titleCase = [[[lowerCase substringToIndex:1] uppercaseString] stringByAppendingString:[lowerCase substringFromIndex:1]];
         [self->_stageLabel setText:titleCase];
         [self->_stageLabel sizeToFit];
@@ -1052,8 +1300,9 @@
         if (self->_gpTornDown) {
             return; // Review-5: see connectionTerminated:
         }
-        // Allow the display to go to sleep now
-        [UIApplication sharedApplication].idleTimerDisabled = NO;
+        // Allow the display to go to sleep now (Review-30:
+        // only if this screen still owns the chrome).
+        [self gpReleaseIdleTimer];
 
         NSString* message = [NSString stringWithFormat:@"%s failed with error %d", stageName, errorCode];
         if (portTestFlags != 0) {
@@ -1085,8 +1334,9 @@
         if (self->_gpTornDown) {
             return; // Review-5: see connectionTerminated:
         }
-        // Allow the display to go to sleep now
-        [UIApplication sharedApplication].idleTimerDisabled = NO;
+        // Allow the display to go to sleep now (Review-30:
+        // only if this screen still owns the chrome).
+        [self gpReleaseIdleTimer];
         
         UIAlertController* alert = [UIAlertController alertControllerWithTitle:@"Connection Error"
                                                                        message:message
@@ -1126,12 +1376,15 @@
 - (void)connectionStatusUpdate:(int)status {
     Log(LOG_W, @"Connection status update: %d", status);
 
-    // The stats overlay takes precedence over these warnings
-    if (_statsUpdateTimer != nil) {
-        return;
-    }
-    
     dispatch_async(dispatch_get_main_queue(), ^{
+        // Review-30: read the stats timer on the main
+        // thread that owns/invalidates it (this callback
+        // arrives off-main), and drop late updates after
+        // teardown. The stats overlay takes precedence
+        // over these warnings.
+        if (self->_gpTornDown || self->_statsUpdateTimer != nil) {
+            return;
+        }
         switch (status) {
             case CONN_STATUS_OKAY:
                 [self updateOverlayText:nil];
@@ -1181,13 +1434,22 @@
 - (void) setHdrMode:(bool)enabled {
     Log(LOG_I, @"HDR is now: %s", enabled ? "active" : "inactive");
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (self->_gpTornDown) {
+            return; // Review-30: late callback, dead screen
+        }
         [self updatePreferredDisplayMode:YES];
     });
 }
 
 - (void) videoContentShown {
-    [_spinner stopAnimating];
-    [self.view setBackgroundColor:[UIColor blackColor]];
+    // Review-30: UIKit work on main, dropped after teardown.
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self->_gpTornDown) {
+            return;
+        }
+        [self->_spinner stopAnimating];
+        [self.view setBackgroundColor:[UIColor blackColor]];
+    });
 }
 
 - (void)didReceiveMemoryWarning
@@ -1214,7 +1476,13 @@
 
 - (void) streamExitRequested {
     Log(LOG_I, @"Gamepad combo requested stream exit");
-    
+
+    // The gamepad combo is the same deliberate exit as the
+    // End Stream button and the edge swipe, so it ends the
+    // host session too (not the game process itself).
+    [[GPSessionController sharedController] endSessionForConfig:self.streamConfig];
+    [self gpStopStreamAndQuitApp]; // Review-11 B-L10
+
     [self returnToMainFrame];
 }
 
@@ -1272,7 +1540,10 @@
     // Pointer lock breaks the UIKit mouse APIs, which is a problem because
     // GCMouse is horribly broken on iOS 14.0 for certain mice. Only lock
     // the cursor if there is a GCMouse present.
-    return [GCMouse mice].count > 0;
+    // Review-30: never while a modal (stream menu, alert)
+    // is up — the mouse must drive the panel instead.
+    return [GCMouse mice].count > 0
+        && self.presentedViewController == nil;
 }
 #endif
 

@@ -49,12 +49,15 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
 @property (nonatomic, readwrite, nullable) TemporaryHost *selectedHost;
 - (void)armPairingWatchdogForGeneration:(NSUInteger)generation;
 - (void)armPairingWatchdogForGeneration:(NSUInteger)generation delay:(NSTimeInterval)delay;
+- (void)restartDiscoveryAfterStalePairingExitForGeneration:(NSUInteger)generation;
 - (void)startPairing:(NSString *)PIN generation:(NSUInteger)generation;
 - (void)pairSuccessful:(NSData *)serverCert generation:(NSUInteger)generation;
 - (void)pairFailed:(NSString *)message generation:(NSUInteger)generation;
 - (void)alreadyPairedWithGeneration:(NSUInteger)generation;
 - (void)updateAllHosts:(NSArray *)hosts
      removalGeneration:(NSUInteger)removalGeneration;
+- (void)gpPersistSelectedHost;
+- (TemporaryHost *)hostWithUUID:(NSString *)uuid;
 @end
 
 // GP v2.5 (A-13): PairManager's callbacks carry no sender, so each
@@ -89,7 +92,7 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
 
     NSArray<TemporaryHost *> *_hosts;
     NSMutableDictionary<NSString *, NSString *> *_appListErrors;
-    NSMutableDictionary<NSString *, NSNumber *> *_pingSamplesMs;
+    NSMutableDictionary<NSString *, NSMutableArray<NSNumber *> *> *_pingSamplesMs;
 
     TemporaryHost *_pairingHost;
     BOOL _pairingInProgress;
@@ -257,10 +260,20 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
                                                  name:UIApplicationWillResignActiveNotification
                                                object:nil];
 
-    // Upstream: with exactly one known PC, select it right away
-    // (not user-initiated, so this never starts pairing on its own).
-    if (_hosts.count == 1) {
-        _selectedHost = _hosts.firstObject;
+    // Round-30: restore the host selected last time (by UUID)
+    // instead of forgetting it and falling back to the
+    // alphabetically first PC. With no stored choice, the
+    // first known PC is selected explicitly (the screens
+    // rendered it anyway) so selection, activation and the
+    // rendered host agree. Not user-initiated, so this never
+    // starts pairing on its own.
+    NSString *storedUUID = [[NSUserDefaults standardUserDefaults]
+        stringForKey:@"GPSelectedHostUUIDV1"];
+    TemporaryHost *restored = storedUUID.length > 0
+        ? [self hostWithUUID:storedUUID] : nil;
+    _selectedHost = restored ?: _hosts.firstObject;
+    if (_selectedHost != nil) {
+        [self gpPersistSelectedHost];
         [self activateHost:_selectedHost userInitiated:NO skipFastPath:NO];
     }
 }
@@ -344,6 +357,19 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
     return [self hostWithUUID:host.uuid] == host || host == _selectedHost;
 }
 
+/// Round-30: persist the selection by UUID so a relaunch
+/// returns to the same PC. A UUID-less host cannot be
+/// restored, so nothing is stored for it; clearing the
+/// selection clears the stored choice.
+- (void)gpPersistSelectedHost {
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    if (_selectedHost.uuid.length > 0) {
+        [defaults setObject:_selectedHost.uuid forKey:@"GPSelectedHostUUIDV1"];
+    } else if (_selectedHost == nil) {
+        [defaults removeObjectForKey:@"GPSelectedHostUUIDV1"];
+    }
+}
+
 /// GP v2.6 (A-55 completion): moving the selection to a DIFFERENT
 /// host bumps the previous host's generation, so any activation or
 /// fetch still in flight for it recognises itself as superseded and
@@ -353,6 +379,7 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
 - (void)setSelectedHostInternal:(TemporaryHost *)host {
     TemporaryHost *previous = _selectedHost;
     _selectedHost = host;
+    [self gpPersistSelectedHost];
     if (previous == nil || previous == host) {
         return;
     }
@@ -723,6 +750,7 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
             self->_hosts = [self sortedHosts:merged];
             if (self->_selectedHost == nil) {
                 self->_selectedHost = host;
+                [self gpPersistSelectedHost]; // Round-30
             }
             [self postHostsChanged];
         }
@@ -732,7 +760,28 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
 #pragma mark - Subnet scan
 
 - (void)rescanLocalNetwork {
-    [self scanLocalNetworkForce:NO];
+    // Round-30: this is the explicit user refresh (Search
+    // again / pull-to-refresh) — it must never silently
+    // no-op on the 20 s sweep throttle, and it must also
+    // reactivate/refetch the selected host, not just sweep.
+    if (_pairingInProgress || _streamActive) {
+        return;
+    }
+    [_discMan resetDiscoveryState];
+    [_discMan startDiscovery];
+    [self scanLocalNetworkForce:YES];
+    if (_selectedHost == nil && _hosts.count > 0) {
+        _selectedHost = _hosts.firstObject;
+        [self gpPersistSelectedHost];
+    }
+    TemporaryHost *selected = _selectedHost;
+    if (selected != nil && [self knownHostForHost:selected] != nil) {
+        [self activateHost:selected userInitiated:NO
+              skipFastPath:YES mayPair:NO];
+        if (selected.pairState == PairStatePaired) {
+            [self fetchAppListForHost:selected];
+        }
+    }
 }
 
 - (void)scanLocalNetworkForce:(BOOL)force {
@@ -763,16 +812,32 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
     _scanGeneration += 1;
     NSUInteger scanGeneration = _scanGeneration;
     // Review-12 B-L13: custom-port candidates from known hosts.
+    // Harvest ONLY from local addresses (the recorded local
+    // address and the ranked mDNS candidates): those ports are
+    // the GameStream HTTP port this PC actually uses on the
+    // LAN. The active/manual/external (WAN) address ports and
+    // httpsPort + 5 used to be harvested too — a WAN forward
+    // (443/8080/…) or an HTTPS port that was never the LAN
+    // base then swept that port on every LAN address,
+    // probing unrelated services. A custom-port PC known
+    // only by a manual/WAN address is not sweep-discovered
+    // on that port until a local address is recorded for it;
+    // manual add/activation at that address is unchanged.
+    // The scanner's own plausible-port filter still applies
+    // on top of this provenance restriction.
     NSMutableSet<NSNumber*> *candidatePorts = [NSMutableSet set];
     for (TemporaryHost *known in _hosts) {
-        for (NSString *address in @[known.activeAddress ?: @"", known.localAddress ?: @"",
-                                     known.address ?: @"", known.externalAddress ?: @""]) {
+        NSMutableArray<NSString *> *localAddresses =
+            [NSMutableArray array];
+        if (known.localAddress.length > 0) {
+            [localAddresses addObject:known.localAddress];
+        }
+        [localAddresses addObjectsFromArray:
+            known.gpLocalAddressCandidates ?: @[]];
+        for (NSString *address in localAddresses) {
             if (address.length > 0) {
                 [candidatePorts addObject:@([Utils addressPortStringToPort:address])];
             }
-        }
-        if (known.httpsPort > 0 && known.httpsPort + 5 <= 65535) {
-            [candidatePorts addObject:@(known.httpsPort + 5)];
         }
     }
     // Deterministic order (set enumeration is arbitrary);
@@ -949,21 +1014,57 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
         // on a reachable PC could only recover if a discovery poll
         // happened to beat the wait's deadline.
 
+        // Tag the serverinfo answer by how it was obtained,
+        // matching DiscoveryWorker/PairManager: a known
+        // paired/pinned host (pinned cert, or a recorded
+        // pairing whose cert is gone) may only be populated
+        // from a pinned-HTTPS answer. The old single request
+        // carried an HTTP fallback (401 / cert-trust), and
+        // its unauthenticated answer was populated — and
+        // later persisted — exactly like an authenticated
+        // one, so an impersonator at the address reporting
+        // the known UUID could rewrite name/MAC/addresses/
+        // httpsPort/pairState/codec/currentGame. Now the
+        // two are separate explicit requests with no
+        // HttpManager fallback: HTTP is probed only when
+        // pinned HTTPS definitively refuses us, and its
+        // answer is tagged unauthenticated (below it may
+        // only signal re-pair for a protected host).
+        // Certless/unpaired hosts poll over plain HTTP as
+        // before — first pairing has nothing pinned yet.
+        // Snapshotted before the request, like the worker:
+        // the fields must describe one moment.
+        BOOL protectedHost = host.serverCert.length > 0
+            || host.pairState == PairStatePaired;
         HttpManager *hMan = [[HttpManager alloc] initWithHost:host];
         ServerInfoResponse *serverInfoResp = [[ServerInfoResponse alloc] init];
 
         NSDate *requestStart = [NSDate date];
         // Exempt this host from discovery while handling the request.
         [self->_discMan pauseDiscoveryForHost:host];
+        NSURLRequest *primaryRequest = [hMan newServerInfoRequest:false];
+        BOOL authenticated =
+            [primaryRequest.URL.scheme isEqualToString:@"https"];
         [hMan executeRequestSynchronously:[HttpRequest requestForResponse:serverInfoResp
-                                                          withUrlRequest:[hMan newServerInfoRequest:false]
-                                                           fallbackError:401
-                                                         fallbackRequest:[hMan newHttpServerInfoRequest]]];
+                                                          withUrlRequest:primaryRequest]];
+        if (authenticated && ![serverInfoResp isStatusOk]
+            && (serverInfoResp.statusCode == 401
+                || serverInfoResp.statusCode
+                    == NSURLErrorServerCertificateUntrusted)) {
+            // Pinned HTTPS refused us (server unpaired this
+            // client, or its cert changed): one explicit
+            // unauthenticated HTTP probe, as the old fallback
+            // did — but tagged, never mistaken for HTTPS.
+            authenticated = NO;
+            serverInfoResp = [[ServerInfoResponse alloc] init];
+            [hMan executeRequestSynchronously:[HttpRequest requestForResponse:serverInfoResp
+                                                              withUrlRequest:[hMan newHttpServerInfoRequest]]];
+        }
         [self->_discMan resumeDiscoveryForHost:host];
 
         // Review-26: a status-OK response from a DIFFERENT
-        // PC (the address was reassigned; the HTTPS cert
-        // check fell back to HTTP serverinfo) is a failure
+        // PC (the address was reassigned; pinned HTTPS
+        // refused and the HTTP probe answered) is a failure
         // for this host, never a populate: it used to
         // overwrite the known host's UUID/pair state and
         // then fetch — or pair — the wrong PC.
@@ -1014,8 +1115,31 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
             return;
         }
 
-        // Update the host object with this data.
-        [serverInfoResp populateHost:host];
+        if (!authenticated && protectedHost) {
+            // Unauthenticated HTTP answering with the known
+            // UUID (identity checked above): re-pair signal
+            // only, exactly as in DiscoveryWorker. Nothing
+            // is populated and nothing is persisted from
+            // this answer — no name/MAC/addresses/httpsPort/
+            // codec/currentGame, and the claimed PairStatus
+            // is not adopted either. The in-memory pair
+            // state flips to unpaired (so the UI offers
+            // pairing, and the mayPair path below starts a
+            // fresh PIN pairing through PairManager, which
+            // re-probes and clears any stale server-side
+            // pairing); a later pinned-HTTPS answer
+            // repopulates the real values. The answering
+            // address needs no recording here: activation
+            // already probed host.activeAddress.
+            Log(LOG_W, @"Unauthenticated serverinfo for known paired host %@; signalling re-pair only", host.uuid);
+            host.pairState = PairStateUnpaired;
+        } else {
+            // Authenticated pinned-HTTPS answer, or a
+            // certless/unpaired host's HTTP answer (first
+            // pairing): update the host object with this
+            // data.
+            [serverInfoResp populateHost:host];
+        }
         // GP v2.6 (B-07): populateHost: never assigns state — but a
         // successful server-info round trip IS proof the PC is
         // online, so activation restores StateOnline itself. (The
@@ -1102,6 +1226,16 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
         self->_pairingGeneration += 1;
         generation = self->_pairingGeneration;
         claimed = YES;
+        // Arm the watchdog AT CLAIM, not after queueing:
+        // identity generation and stopDiscoveryBlocking
+        // below run on this background thread and can stall
+        // (or be cancelled under) before any operation is
+        // queued — an attempt wedged there had no watchdog
+        // at all and pairing stayed claimed for the life
+        // of the process. The wake block's generation /
+        // PIN-window / predecessor deferrals already
+        // assume a claim-time arm.
+        [self armPairingWatchdogForGeneration:generation];
     };
     if ([NSThread isMainThread]) {
         claim();
@@ -1120,6 +1254,37 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
     if (_clientCert.length == 0) {
         [self pairFailed:@"Couldn't create this phone's pairing identity. Restart the app and try again."
               generation:generation];
+        // If a cancel/watchdog superseded this attempt
+        // during identity generation, pairFailed: above is
+        // dropped as stale and its discovery restart never
+        // runs — the stale-exit helper covers that (after a
+        // current attempt's pairFailed: it merely repeats
+        // that restart, which is idempotent).
+        [self restartDiscoveryAfterStalePairingExitForGeneration:generation];
+        return;
+    }
+
+    // Recheck currency immediately before stopping
+    // discovery. A cancel during identity generation
+    // already restarted discovery; without this check
+    // this thread then stopped it again and stale-exited
+    // at the store check below with no restart, leaving
+    // discovery dead until the next foreground/stream
+    // transition. (A cancel landing between this check
+    // and the stop completing is covered by the stale
+    // exit at the store check.)
+    __block BOOL currentBeforeStop = NO;
+    void (^recheck)(void) = ^{
+        currentBeforeStop = self->_pairingGeneration == generation
+            && self->_pairingInProgress;
+    };
+    if ([NSThread isMainThread]) {
+        recheck();
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), recheck);
+    }
+    if (!currentBeforeStop) {
+        [self restartDiscoveryAfterStalePairingExitForGeneration:generation];
         return;
     }
 
@@ -1153,26 +1318,51 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
     }
     if (!stillCurrent) {
         [pMan cancel];
+        // A cancel/watchdog during stopDiscoveryBlocking
+        // restarted discovery, then the stop completed
+        // after it and killed it again — this stale exit
+        // owes the restart (unless a newer attempt owns
+        // pairing now; the helper checks).
+        [self restartDiscoveryAfterStalePairingExitForGeneration:generation];
         return;
     }
     // Review-10 B-L5: serialize attempts (see the ivar note).
-    if (previousPairManager != nil && previousPairManager != pMan
-        && ![previousPairManager isFinished]) {
+    BOOL hasPreviousDependency = previousPairManager != nil
+        && previousPairManager != pMan
+        && ![previousPairManager isFinished];
+    if (hasPreviousDependency) {
         [pMan addDependency:previousPairManager];
-        // Drop the dependency once done, or the retained latest
-        // attempt would chain-retain every earlier attempt.
-        __weak PairManager *weakPairManager = pMan;
-        pMan.completionBlock = ^{
-            [weakPairManager removeDependency:previousPairManager];
-        };
     }
+    // Review-30: release the retained attempt once it
+    // finishes — _previousPairManager (with its
+    // HttpManager, cert and callback proxy) otherwise
+    // stayed alive for the life of the process after the
+    // last pairing. The dependency only needs it while
+    // unfinished; a successor that already replaced it is
+    // protected by the identity check. Also drops the
+    // dependency, or the retained latest attempt would
+    // chain-retain every earlier attempt.
+    __weak PairManager *weakPairManager = pMan;
+    __weak GPSessionController *weakSelf = self;
+    pMan.completionBlock = ^{
+        if (hasPreviousDependency) {
+            [weakPairManager removeDependency:previousPairManager];
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            GPSessionController *strongSelf = weakSelf;
+            if (strongSelf != nil
+                && strongSelf->_previousPairManager == weakPairManager) {
+                strongSelf->_previousPairManager = nil;
+            }
+        });
+    };
     [_opQueue addOperation:pMan];
 
-    // GP v2.5 (A-54) / v2.7 (C-15): watchdog — a PairManager that
-    // ends without a callback must not wedge pairing for the life
-    // of the process, but it must not fire before the pairing
-    // sheet's own PIN timeout either (see the helper).
-    [self armPairingWatchdogForGeneration:generation];
+    // GP v2.5 (A-54) / v2.7 (C-15): the watchdog was armed
+    // at claim (see the claim block) — it covers identity
+    // generation, the discovery stop and this queueing,
+    // not only the queued operation, and its wake block
+    // defers to the PIN window / predecessor as before.
 }
 
 /// Pairing stops discovery outright (startPairingWithHost:), so
@@ -1194,6 +1384,31 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
         return;
     }
     [_discMan startDiscovery];
+}
+
+/// Stale pairing-start exit (superseded during identity
+/// generation / the discovery stop, before the operation
+/// was queued): restart discovery only when this attempt
+/// really was superseded (generation moved past it) AND
+/// no newer attempt owns pairing now — a newer owner's
+/// own start stops discovery and its exits restart it, so
+/// restarting under it would resurrect polling mid-pair.
+/// Checked on the main queue at execution time, not call
+/// time, so a claim landing in between is seen. The
+/// stream/app-state guards live in
+/// restartDiscoveryAfterPairingExit; startDiscovery is
+/// idempotent when discovery is already running (the
+/// cancel that superseded this attempt may already have
+/// restarted it, and this thread may not have stopped it
+/// again).
+- (void)restartDiscoveryAfterStalePairingExitForGeneration:(NSUInteger)generation {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self->_pairingInProgress
+            || self->_pairingGeneration == generation) {
+            return;
+        }
+        [self restartDiscoveryAfterPairingExit];
+    });
 }
 
 /// GP v2.7 (C-15): arms the A-54 pairing watchdog for one attempt.
@@ -1736,6 +1951,12 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
     if (_selectedHost == host
         || (host.uuid.length > 0 && [_selectedHost.uuid isEqualToString:host.uuid])) {
         _selectedHost = nil;
+        [self gpPersistSelectedHost]; // Round-30: forget it too
+    } else if (host.uuid.length > 0
+               && [[[NSUserDefaults standardUserDefaults]
+                    stringForKey:@"GPSelectedHostUUIDV1"] isEqualToString:host.uuid]) {
+        [[NSUserDefaults standardUserDefaults]
+            removeObjectForKey:@"GPSelectedHostUUIDV1"];
     }
     if (host.uuid.length > 0) {
         [_appListErrors removeObjectForKey:host.uuid];
@@ -1917,6 +2138,14 @@ launchGeneration:(NSNumber *)launchGeneration
             });
             return;
         }
+        // Snapshotted with the HttpManager's pinned cert,
+        // before any request (as in activation): whether
+        // this is a protected host must describe the moment
+        // the quit started, so a re-pair signal landing
+        // mid-quit cannot downgrade the post-quit
+        // verification below to trusting plain HTTP.
+        BOOL protectedHost = host.serverCert.length > 0
+            || host.pairState == PairStatePaired;
         HttpManager *hMan = [[HttpManager alloc] initWithHost:host];
         HttpResponse *quitResponse = [[HttpResponse alloc] init];
         HttpRequest *quitRequest = [HttpRequest requestForResponse:quitResponse
@@ -1939,24 +2168,72 @@ launchGeneration:(NSNumber *)launchGeneration
         [self->_discMan pauseDiscoveryForHost:host];
         [hMan executeRequestSynchronously:quitRequest];
         if (quitResponse.statusCode == 200) {
+            // Tag the verifying serverinfo by how it was
+            // obtained, exactly as activation does: the old
+            // single request carried an HTTP fallback (401 /
+            // cert-trust), and its unauthenticated answer
+            // both verified the quit and was populated (and
+            // later persisted) like an authenticated one —
+            // an impersonator at the address reporting the
+            // known UUID and a non-busy state could fake a
+            // successful quit and rewrite the known paired
+            // host. Now the two are separate explicit
+            // requests with no HttpManager fallback: HTTP is
+            // probed only when pinned HTTPS definitively
+            // refuses us, and its answer stays tagged
+            // unauthenticated. Certless/unpaired hosts verify
+            // over plain HTTP as before.
             ServerInfoResponse *serverInfoResp = [[ServerInfoResponse alloc] init];
+            NSURLRequest *primaryRequest = [hMan newServerInfoRequest:false];
+            BOOL authenticated =
+                [primaryRequest.URL.scheme isEqualToString:@"https"];
             [hMan executeRequestSynchronously:[HttpRequest requestForResponse:serverInfoResp
-                                                              withUrlRequest:[hMan newServerInfoRequest:false]
-                                                               fallbackError:401
-                                                             fallbackRequest:[hMan newHttpServerInfoRequest]]];
+                                                              withUrlRequest:primaryRequest]];
+            if (authenticated && ![serverInfoResp isStatusOk]
+                && (serverInfoResp.statusCode == 401
+                    || serverInfoResp.statusCode
+                        == NSURLErrorServerCertificateUntrusted)) {
+                // Pinned HTTPS refused us: one explicit
+                // unauthenticated HTTP probe, as the old
+                // fallback did — but tagged, never mistaken
+                // for HTTPS.
+                authenticated = NO;
+                serverInfoResp = [[ServerInfoResponse alloc] init];
+                [hMan executeRequestSynchronously:[HttpRequest requestForResponse:serverInfoResp
+                                                                  withUrlRequest:[hMan newHttpServerInfoRequest]]];
+            }
             // Review-26: the verifying serverinfo must be
             // THIS host's — a different PC answering at the
             // address neither proves the quit nor gets to
             // populate the known host.
             if (![serverInfoResp isStatusOk]
-                || ![serverInfoResp gpIsForHostUUID:host.uuid]
-                || [[serverInfoResp getStringTag:@"state"] hasSuffix:@"_SERVER_BUSY"]) {
+                || ![serverInfoResp gpIsForHostUUID:host.uuid]) {
                 // On newer host versions, the quit request succeeds even though the app doesn't
                 // really quit if another client tries to kill your app. Patch the response to
                 // look like an error in that case, so the UI behaves (upstream's reasoning).
                 quitResponse.statusCode = 599;
             }
-            else if ([serverInfoResp isStatusOk]) {
+            else if (!authenticated && protectedHost) {
+                // Unauthenticated HTTP answering with the
+                // known UUID: re-pair signal only, exactly
+                // as in activation — nothing is populated
+                // (so nothing from this answer is later
+                // persisted) and the claimed state is not
+                // adopted. It also cannot verify the quit:
+                // patch to the same failure as an unverified
+                // quit above, so success/currentGame are
+                // not claimed on an impersonator's word.
+                Log(LOG_W, @"Unauthenticated serverinfo for known paired host %@; signalling re-pair only, quit unverified", host.uuid);
+                host.pairState = PairStateUnpaired;
+                quitResponse.statusCode = 599;
+            }
+            else if ([[serverInfoResp getStringTag:@"state"] hasSuffix:@"_SERVER_BUSY"]) {
+                quitResponse.statusCode = 599;
+            }
+            else {
+                // Authenticated pinned-HTTPS answer, or a
+                // certless/unpaired host's HTTP answer:
+                // verified, update the host as before.
                 [serverInfoResp populateHost:host];
             }
         }

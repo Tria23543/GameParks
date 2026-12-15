@@ -81,6 +81,7 @@ final class GPStatsViewController: GPBaseViewController {
             dynamicStack.addArrangedSubview(gpSectionHeader("Most played"))
             for entry in mostPlayed {
                 let row = GPRow(showsChevron: false)
+                row.isInfoOnly = true // Round-30: fact row, not a button
                 row.titleLabel.text = entry.name
                 row.valueLabel.text = gpFormatPlaytime(entry.seconds)
                 dynamicStack.addArrangedSubview(row)

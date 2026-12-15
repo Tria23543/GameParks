@@ -26,41 +26,96 @@ static inline NSString *GPCleanServerString(NSString *raw, NSUInteger cap) {
     return clean;
 }
 
-// Review-14 B-F17: only an optional XML prolog may precede the
-// root element. DOCTYPE (internal entities), comments and
-// processing instructions before the root are rejected outright
-// — libxml2 options alone still parse internal entities.
+// Review-14 B-F17: only an optional XML declaration may
+// precede the root element. A DOCTYPE (internal entities),
+// comment or processing instruction in the prolog is rejected
+// outright — libxml2 options alone still parse internal
+// entities. The scan covers the PROLOG ONLY: a DOCTYPE can
+// legally appear nowhere else, so "<!DOCTYPE" inside CDATA, a
+// comment or an attribute value in the body is character
+// data, not a declaration — the old whole-body scan rejected
+// valid documents carrying that text (e.g. in an app name),
+// while a DOCTYPE after the root is malformed XML libxml2
+// rejects and can define no entities. UTF-16 bodies are
+// recognised (BOM, or the NUL pattern of a leading '<') and
+// scanned in their own encoding instead of being rejected
+// for their NUL bytes; HttpManager also transcodes them to
+// UTF-8 before parsing, so this is the second line of defence
+// for any body that reaches a response object directly.
+static inline int GPXmlPrologChar(const unsigned char *bytes,
+                                  NSUInteger len,
+                                  NSUInteger byteIndex,
+                                  NSUInteger unitSize,
+                                  BOOL bigEndian) {
+    if (byteIndex + unitSize > len) return -1;
+    if (unitSize == 1) return bytes[byteIndex];
+    return bigEndian
+        ? (bytes[byteIndex] << 8) | bytes[byteIndex + 1]
+        : bytes[byteIndex] | (bytes[byteIndex + 1] << 8);
+}
+
 static inline BOOL GPXmlPrologOnlyOk(NSData *data) {
     if (data.length == 0 || data.length > INT_MAX) return NO;
     const unsigned char *bytes = [data bytes];
-    NSUInteger i = 0, len = data.length;
-    if (len >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF) i = 3;
-    while (i < len && (bytes[i] == ' ' || bytes[i] == '\t' || bytes[i] == '\r' || bytes[i] == '\n')) i++;
-    // Review-15 B4: i + 5 < len — at i + 5 == len the byte
-    // after "<?xml" was read out of bounds. A newline after
-    // <?xml is legal prolog whitespace and was rejected.
-    if (i + 5 < len && memcmp(bytes + i, "<?xml", 5) == 0
-        && (bytes[i + 5] == ' ' || bytes[i + 5] == '\t'
-            || bytes[i + 5] == '\r' || bytes[i + 5] == '\n'
-            || bytes[i + 5] == '?')) {
-        // Skip to the closing ?> of the prolog.
-        NSUInteger j = i + 5;
+    NSUInteger len = data.length;
+    NSUInteger unitSize = 1;
+    BOOL bigEndian = NO;
+    NSUInteger i = 0; // byte offset of the current character
+    if (len >= 4 && bytes[0] == 0xFF && bytes[1] == 0xFE
+        && bytes[2] == 0x00 && bytes[3] == 0x00) return NO; // UTF-32LE
+    if (len >= 4 && bytes[0] == 0x00 && bytes[1] == 0x00
+        && bytes[2] == 0xFE && bytes[3] == 0xFF) return NO; // UTF-32BE
+    if (len >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE) {
+        unitSize = 2; i = 2; // UTF-16LE BOM
+    } else if (len >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF) {
+        unitSize = 2; bigEndian = YES; i = 2; // UTF-16BE BOM
+    } else if (len >= 4 && bytes[0] == '<' && bytes[1] == 0x00
+               && bytes[2] != 0x00 && bytes[3] == 0x00) {
+        unitSize = 2; // UTF-16LE, no BOM
+    } else if (len >= 4 && bytes[0] == 0x00 && bytes[1] == '<'
+               && bytes[2] == 0x00 && bytes[3] != 0x00) {
+        unitSize = 2; bigEndian = YES; // UTF-16BE, no BOM
+    } else if (len >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB
+               && bytes[2] == 0xBF) {
+        i = 3; // UTF-8 BOM
+    }
+#define GP_CHAR_AT(offset) GPXmlPrologChar(bytes, len, (offset), unitSize, bigEndian)
+#define GP_IS_WS(c) ((c) == ' ' || (c) == '\t' || (c) == '\r' || (c) == '\n')
+    while (GP_IS_WS(GP_CHAR_AT(i))) i += unitSize;
+    // Optional XML declaration: "<?xml" + whitespace or '?'.
+    // (Review-15 B4: every read is bounds-checked by
+    // GPXmlPrologChar returning -1 past the end.)
+    if (GP_CHAR_AT(i) == '<' && GP_CHAR_AT(i + unitSize) == '?'
+        && GP_CHAR_AT(i + 2 * unitSize) == 'x'
+        && GP_CHAR_AT(i + 3 * unitSize) == 'm'
+        && GP_CHAR_AT(i + 4 * unitSize) == 'l'
+        && (GP_IS_WS(GP_CHAR_AT(i + 5 * unitSize))
+            || GP_CHAR_AT(i + 5 * unitSize) == '?')) {
+        NSUInteger j = i + 5 * unitSize;
         BOOL closed = NO;
-        while (j + 1 < len) {
-            if (bytes[j] == '?' && bytes[j + 1] == '>') { closed = YES; j += 2; break; }
-            j++;
+        while (GP_CHAR_AT(j) != -1) {
+            if (GP_CHAR_AT(j) == '?'
+                && GP_CHAR_AT(j + unitSize) == '>') {
+                closed = YES;
+                j += 2 * unitSize;
+                break;
+            }
+            j += unitSize;
         }
         if (!closed) return NO;
         i = j;
-        while (i < len && (bytes[i] == ' ' || bytes[i] == '\t' || bytes[i] == '\r' || bytes[i] == '\n')) i++;
+        while (GP_IS_WS(GP_CHAR_AT(i))) i += unitSize;
     }
     // Root must be a plain element start, never <! or <?.
-    if (i + 1 >= len || bytes[i] != '<' || bytes[i + 1] == '!' || bytes[i + 1] == '?') return NO;
-    // No DOCTYPE anywhere (entity smuggling after the root too).
-    for (NSUInteger k = 0; k + 9 <= len; k++) {
-        if (memcmp(bytes + k, "<!DOCTYPE", 9) == 0) return NO;
-    }
+    // This is also the DOCTYPE rejection: a prolog DOCTYPE,
+    // comment or PI all begin with one of those two.
+    int rootFirst = GP_CHAR_AT(i);
+    int rootSecond = GP_CHAR_AT(i + unitSize);
+    if (rootFirst != '<' || rootSecond == -1
+        || rootSecond == '!' || rootSecond == '?') return NO;
     return YES;
+#undef GP_IS_WS
+#undef GP_CHAR_AT
 }
 
 @protocol Response <NSObject>

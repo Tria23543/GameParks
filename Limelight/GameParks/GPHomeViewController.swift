@@ -26,6 +26,8 @@ final class GPHomeViewController: GPBaseViewController {
     /// A-113: a pull is waiting for its first notification.
     private var refreshAwaitingNotification = false
     private var railScrollViews: [UIScrollView] = []
+    /// Round-30: hosts shown in the switcher, by chip tag.
+    private var switcherHosts: [TemporaryHost] = []
     /// Review-6: the greeting label, refreshed on every rebuild —
     /// this tab root lives for the whole process, so a greeting
     /// computed once in viewDidLoad went stale across the day.
@@ -119,6 +121,13 @@ final class GPHomeViewController: GPBaseViewController {
 
         dynamicStack.addArrangedSubview(hostCard(for: host))
 
+        // Round-30: multi-host switcher — selection used to be
+        // changeable only via Settings/Host pages and was
+        // forgotten on relaunch (now persisted in the session).
+        if session.hosts.count > 1 {
+            dynamicStack.addArrangedSubview(hostSwitcher(current: host))
+        }
+
         switch host.pairState {
         case .paired:
             rebuildPairedContent(for: host)
@@ -144,7 +153,7 @@ final class GPHomeViewController: GPBaseViewController {
 
     private func rebuildPairedContent(for host: TemporaryHost) {
         let session = GPSessionController.shared()
-        let apps = GPCatalog.sortedApps(for: host)
+        let apps = GPAppPrefs.visibleApps(for: host) // Round-30: shown-hidden included
 
         // A-21: a paired PC that is offline says so up front, with
         // the same Wake route the unpaired branch offers.
@@ -178,7 +187,10 @@ final class GPHomeViewController: GPBaseViewController {
 
         // Continue playing: the most recently played game that's
         // still in the list.
+        // Round-30: Desktop is not a game — it never belongs
+        // in Continue Playing.
         let lastPlayed = apps
+            .filter { !GPCatalog.isDesktop($0) }
             .map { (app: $0, date: GPStats.shared.lastPlayed(forAppKey: GPCatalog.appKey(host: host, app: $0))) }
             .filter { $0.date != nil }
             .sorted { ($0.date ?? .distantPast) > ($1.date ?? .distantPast) }
@@ -188,13 +200,13 @@ final class GPHomeViewController: GPBaseViewController {
             dynamicStack.addArrangedSubview(heroCard(host: host, app: hero.app))
         }
 
-        let bigGames = apps.filter { !GPCatalog.info(for: $0).isClassic && !GPCatalog.isDesktop($0) }
+        let bigGames = apps.filter { !GPAppPrefs.isClassic(host: host, app: $0) && !GPCatalog.isDesktop($0) }
         if !bigGames.isEmpty {
             dynamicStack.addArrangedSubview(gpSectionHeader("Jump back in", subtitle: "Your big games"))
             dynamicStack.addArrangedSubview(rail(for: host, apps: bigGames, seeAllFilter: "big"))
         }
 
-        let classics = apps.filter { GPCatalog.info(for: $0).isClassic }
+        let classics = apps.filter { GPAppPrefs.isClassic(host: host, app: $0) }
         if !classics.isEmpty {
             dynamicStack.addArrangedSubview(gpSectionHeader("Your classics", subtitle: "Your own copies"))
             dynamicStack.addArrangedSubview(rail(for: host, apps: classics, seeAllFilter: "classics"))
@@ -208,6 +220,37 @@ final class GPHomeViewController: GPBaseViewController {
             dynamicStack.addArrangedSubview(card)
             _ = desktop
         }
+    }
+
+    private func hostSwitcher(current: TemporaryHost) -> UIView {
+        switcherHosts = GPSessionController.shared().hosts
+        let scroll = GPScrollView()
+        scroll.showsHorizontalScrollIndicator = false
+        railScrollViews.removeAll { $0.superview == nil }
+        railScrollViews.append(scroll) // rebuild waits for it too
+        let row = UIStackView()
+        row.axis = .horizontal
+        row.spacing = 8
+        row.translatesAutoresizingMaskIntoConstraints = false
+        scroll.addSubview(row)
+        for (index, candidate) in switcherHosts.enumerated() {
+            let chip = GPChipButton(title: candidate.name ?? "PC")
+            chip.tag = index
+            chip.chipSelected = candidate === current
+                || (!(candidate.uuid?.isEmpty ?? true) && candidate.uuid == current.uuid)
+            chip.addTarget(self, action: #selector(hostChipTapped(_:)), for: .touchUpInside)
+            row.addArrangedSubview(chip)
+        }
+        NSLayoutConstraint.activate([
+            row.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor),
+            row.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor),
+            row.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor),
+            row.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor),
+            row.heightAnchor.constraint(equalTo: scroll.frameLayoutGuide.heightAnchor),
+        ])
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        scroll.heightAnchor.constraint(equalToConstant: 52).isActive = true
+        return scroll
     }
 
     private func searchingView() -> UIView {
@@ -301,12 +344,20 @@ final class GPHomeViewController: GPBaseViewController {
         // v2.15: the pill is a real capsule button — fixed 34pt
         // height, fully rounded ends, honest padding — instead of a
         // label hugging its own text.
-        let playPill = gpLabel("    ▶  Play    ", font: GPFont.display(14, weight: .bold), color: GPColor.onAccent, lines: 1)
+        // Round-30: the Play pill is a real button that
+        // launches; tapping the rest of the card still opens
+        // the game page. (It was a label — Play only opened
+        // the page, a second tap from playing.)
+        let playPill = GPGuardedButton(type: .system)
+        playPill.setTitle("    ▶  Play    ", for: .normal)
+        playPill.setTitleColor(GPColor.onAccent, for: .normal)
+        playPill.titleLabel?.font = GPFont.display(14, weight: .bold)
         playPill.backgroundColor = GPColor.accent
         playPill.layer.cornerRadius = 17
         playPill.clipsToBounds = true
-        playPill.textAlignment = .center
         playPill.heightAnchor.constraint(equalToConstant: 34).isActive = true
+        playPill.addTarget(self, action: #selector(heroPlayTapped), for: .touchUpInside)
+        card.stack.isUserInteractionEnabled = true
         let pillRow = UIStackView(arrangedSubviews: [playPill, UIView()])
         pillRow.axis = .horizontal
         // v2.14: the pill keeps its natural height even if the row
@@ -439,20 +490,59 @@ final class GPHomeViewController: GPBaseViewController {
         // resolves, do nothing — never recompute most-recent here.
         guard let host = currentHost(),
               let key = sender.appKey ?? heroAppKey,
-              let app = GPCatalog.sortedApps(for: host).first(where: { GPCatalog.appKey(host: host, app: $0) == key })
+              let app = GPAppPrefs.visibleApps(for: host).first(where: { GPCatalog.appKey(host: host, app: $0) == key })
         else { return }
         gpPushOnce(GPGameViewController(host: host, app: app)) // Review-13 B-L10
     }
 
+    @objc private func hostChipTapped(_ sender: GPChipButton) {
+        guard switcherHosts.indices.contains(sender.tag) else { return }
+        let candidate = switcherHosts[sender.tag]
+        // Resolve against live membership before selecting.
+        let hosts = GPSessionController.shared().hosts
+        guard let host = hosts.first(where: { $0 === candidate
+            || (!(candidate.uuid?.isEmpty ?? true) && $0.uuid == candidate.uuid) })
+        else { requestContentRebuild(); return }
+        GPSessionController.shared().selectHost(host)
+        GPSessionController.shared().activateHost(host, userInitiated: false,
+                                                  skipFastPath: false, mayPair: false)
+        performContentRebuild()
+    }
+
+    /// Round-30: Play launches. If a different game is
+    /// running, the game page owns the resume/quit choice,
+    /// so Play opens it instead of silently switching.
+    @objc private func heroPlayTapped() {
+        guard let host = currentHost(), let key = heroAppKey,
+              let app = GPAppPrefs.visibleApps(for: host).first(where: {
+                  GPCatalog.appKey(host: host, app: $0) == key })
+        else { return }
+        let running = GPSessionController.shared().runningApp(for: host)
+        let runningID = running?.id ?? ""
+        let appID = app.id ?? ""
+        if running == nil || (!runningID.isEmpty && runningID == appID) {
+            gpPushOnce(GPConnectingViewController(host: host, app: app))
+        } else {
+            gpPushOnce(GPGameViewController(host: host, app: app))
+        }
+    }
+
     @objc private func desktopCardTapped() {
         guard let host = currentHost(),
-              let desktop = GPCatalog.sortedApps(for: host).first(where: { GPCatalog.isDesktop($0) }) else { return }
-        gpPushOnce(GPGameViewController(host: host, app: desktop)) // Review-13 B-L10
+              let desktop = GPAppPrefs.visibleApps(for: host).first(where: { GPCatalog.isDesktop($0) }) else { return }
+        // "Stream Desktop" streams; the resume/quit choice
+        // for another running game still goes via its page.
+        let running = GPSessionController.shared().runningApp(for: host)
+        if running == nil || GPCatalog.isDesktop(running!) {
+            gpPushOnce(GPConnectingViewController(host: host, app: desktop))
+        } else {
+            gpPushOnce(GPGameViewController(host: host, app: desktop))
+        }
     }
 
     @objc private func posterTapped(_ sender: GPPosterView) {
         guard let host = currentHost(), let key = sender.appKey,
-              let app = GPCatalog.sortedApps(for: host).first(where: { GPCatalog.appKey(host: host, app: $0) == key })
+              let app = GPAppPrefs.visibleApps(for: host).first(where: { GPCatalog.appKey(host: host, app: $0) == key })
         else { return }
         gpPushOnce(GPGameViewController(host: host, app: app)) // Review-13 B-L10
     }

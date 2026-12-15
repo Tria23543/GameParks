@@ -520,7 +520,8 @@ final class GPLibraryViewController: GPBaseViewController {
         }
 
         renderingHost = host
-        let allApps = GPCatalog.sortedApps(for: host)
+        let allApps = GPAppPrefs.visibleApps(for: host) // Round-30
+        let hiddenApps = GPAppPrefs.hiddenApps(for: host)
 
         if host.pairState != .paired {
             // A-72: this branch returns before the count assignment
@@ -549,6 +550,9 @@ final class GPLibraryViewController: GPBaseViewController {
             }
             message.actionButton.addTarget(self, action: #selector(retryAppList), for: .touchUpInside)
             dynamicStack.addArrangedSubview(message)
+            // Round-30: hidden apps are not trapped even when
+            // nothing visible remains.
+            addHiddenSection(host: host, hiddenApps: hiddenApps)
             return
         }
 
@@ -556,16 +560,22 @@ final class GPLibraryViewController: GPBaseViewController {
         // actually render, counts games only (not Desktop), drops
         // the unchecked provenance clause, and pluralises.
         let gameCount = allApps.filter { !GPCatalog.isDesktop($0) }.count
-        subtitleLabel.text = gameCount == 1 ? "1 game" : "\(gameCount) games"
+        // Round-30: the All list includes Desktop, so the
+        // count says so instead of mismatching the rows; the
+        // host name says whose library this is (multi-host).
+        let countText = gameCount == 1 ? "1 game" : "\(gameCount) games"
+        let desktopText = allApps.contains(where: { GPCatalog.isDesktop($0) })
+            ? " + Desktop" : ""
+        subtitleLabel.text = "\(host.name ?? "Your PC") · \(countText)\(desktopText)"
 
         var apps = allApps
         switch filter {
         case .all:
             break
         case .big:
-            apps = apps.filter { !GPCatalog.info(for: $0).isClassic && !GPCatalog.isDesktop($0) }
+            apps = apps.filter { !GPAppPrefs.isClassic(host: host, app: $0) && !GPCatalog.isDesktop($0) }
         case .classics:
-            apps = apps.filter { GPCatalog.info(for: $0).isClassic }
+            apps = apps.filter { GPAppPrefs.isClassic(host: host, app: $0) }
         case .favourites:
             apps = apps.filter { GPCatalog.isFavourite(host: host, app: $0) }
         }
@@ -586,6 +596,9 @@ final class GPLibraryViewController: GPBaseViewController {
             }
             dynamicStack.addArrangedSubview(gpLabel(emptyText,
                                                     font: GPFont.body(14), color: GPColor.textSecondary, lines: 0))
+            if filter == .all && query.isEmpty {
+                addHiddenSection(host: host, hiddenApps: hiddenApps)
+            }
             return
         }
 
@@ -598,6 +611,36 @@ final class GPLibraryViewController: GPBaseViewController {
             row.accessibilityIdentifier = GPCatalog.appKey(host: host, app: app)
             row.appKey = GPCatalog.appKey(host: host, app: app)
             row.addTarget(self, action: #selector(appRowTapped(_:)), for: .touchUpInside)
+            dynamicStack.addArrangedSubview(row)
+        }
+        if filter == .all && query.isEmpty {
+            addHiddenSection(host: host, hiddenApps: hiddenApps)
+        }
+    }
+
+    /// Round-30: Sunshine-hidden apps get an unhide route —
+    /// show them in GameParks without touching Sunshine.
+    private func addHiddenSection(host: TemporaryHost, hiddenApps: [TemporaryApp]) {
+        guard !hiddenApps.isEmpty else { return }
+        dynamicStack.addArrangedSubview(gpSectionHeader(
+            "Hidden by Sunshine",
+            subtitle: "Turn one on to show it in GameParks"))
+        for app in hiddenApps {
+            let row = GPSwitchRow()
+            row.titleLabel.text = app.name ?? "Game"
+            row.subtitle = GPAppPrefs.isShownDespiteHidden(host: host, app: app)
+                ? "Shown in GameParks" : "Hidden"
+            row.isOn = GPAppPrefs.isShownDespiteHidden(host: host, app: app)
+            row.onToggle = { [weak self] isOn in
+                guard let self = self, let current = self.currentActionHost() else { return }
+                // Re-resolve the app on the live host by key.
+                let key = GPCatalog.appKey(host: host, app: app)
+                if let live = GPAppPrefs.hiddenApps(for: current).first(where: {
+                    GPCatalog.appKey(host: current, app: $0) == key }) {
+                    GPAppPrefs.setShownDespiteHidden(isOn, host: current, app: live)
+                }
+                self.performContentRebuild()
+            }
             dynamicStack.addArrangedSubview(row)
         }
     }
@@ -628,7 +671,7 @@ final class GPLibraryViewController: GPBaseViewController {
         // dedicated appKey (A-27).
         guard let host = currentActionHost(),
               let key = sender.appKey,
-              let app = GPCatalog.sortedApps(for: host).first(where: { GPCatalog.appKey(host: host, app: $0) == key })
+              let app = GPAppPrefs.visibleApps(for: host).first(where: { GPCatalog.appKey(host: host, app: $0) == key })
         else { return }
         gpPushOnce(GPGameViewController(host: host, app: app)) // Review-13 B-L10
     }

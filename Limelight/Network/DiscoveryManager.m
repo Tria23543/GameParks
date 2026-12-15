@@ -65,6 +65,15 @@
     // retained per removed UUID — bounded by the number
     // of distinct PCs ever removed in one run.
     NSMutableDictionary* _removalGenerationsByUUID;
+    // Per-host data version, bumped whenever the manager
+    // merges a sighting into, pauses, removes or (re-)adds
+    // a host. A discovery worker captures it with its
+    // snapshot and rechecks it around its out-of-lock save
+    // so a stale snapshot cannot overwrite newer host data
+    // (see DiscoveryWorker gpSaveSnapshotConditionally:).
+    // Monotonic per UUID for the life of the process, like
+    // the removal generations above.
+    NSMutableDictionary* _dataVersionsByUUID;
 }
 
 - (id)initWithHosts:(NSArray *)hosts andCallback:(id<DiscoveryCallback>)callback {
@@ -80,6 +89,7 @@
     _pausedCountsByUUID = [NSMutableDictionary dictionary];
     _pausedUUIDlessCounts = [NSMutableDictionary dictionary];
     _removalGenerationsByUUID = [NSMutableDictionary dictionary];
+    _dataVersionsByUUID = [NSMutableDictionary dictionary];
     for (TemporaryHost* host in hosts)
     {
         [self addHostToDiscovery:host];
@@ -245,9 +255,13 @@
 }
 
 - (ServerInfoResponse*) getServerInfoResponseForAddress:(NSString*)address {
+    // Certless, address-only probe: plain HTTP by
+    // construction, sent explicitly as such. The answer is
+    // unauthenticated — callers must not let it populate or
+    // merge into a known paired host (see discoverHost:).
     HttpManager* hMan = [[HttpManager alloc] initWithAddress:address httpsPort:0 serverCert:nil];
     ServerInfoResponse* serverInfoResponse = [[ServerInfoResponse alloc] init];
-    [hMan executeRequestSynchronously:[HttpRequest requestForResponse:serverInfoResponse withUrlRequest:[hMan newServerInfoRequest:false] fallbackError:401 fallbackRequest:[hMan newHttpServerInfoRequest]]];
+    [hMan executeRequestSynchronously:[HttpRequest requestForResponse:serverInfoResponse withUrlRequest:[hMan newHttpServerInfoRequest]]];
     return serverInfoResponse;
 }
 
@@ -300,7 +314,37 @@
             callback(nil, @"That address answered, but didn't identify itself as a Sunshine PC. Check Sunshine is running there, then try again.");
             return;
         }
-        
+
+        // Known paired host: this probe was unauthenticated
+        // HTTP, so whoever answered reporting the known
+        // UUID must not merge its name/MAC/addresses/HTTPS
+        // port/pair state/codec/current game into (and
+        // through the worker's save, persist over) the
+        // known record. Hand back the known host untouched
+        // with the updated marker — a manual re-add still
+        // selects it, a sweep still must not adopt it, and
+        // its pinned-HTTPS worker poll remains the only
+        // writer of its identity fields. (Address
+        // relocation for a paired host still happens via
+        // the validated mDNS merge and the worker poll.)
+        TemporaryHost *knownHost = nil;
+        @synchronized (_hostQueue) {
+            TemporaryHost *queued = [self getHostInDiscovery:host.uuid];
+            if (queued != nil
+                && (queued.serverCert.length > 0
+                    || queued.pairState == PairStatePaired)) {
+                knownHost = queued;
+            }
+        }
+        if (knownHost != nil) {
+            if (shouldAddToDiscovery != nil && !shouldAddToDiscovery()) {
+                callback(nil, @"Discovery superseded");
+                return;
+            }
+            callback(knownHost, @"Host information updated");
+            return;
+        }
+
         // Check if this is a new PC
         if (![self getHostInDiscovery:host.uuid]) {
             BOOL lanProven = NO; // Review-21 B2
@@ -564,6 +608,15 @@
         [NSValue valueWithPointer:(__bridge void*)host]];
 }
 
+// Caller holds @synchronized (_hostQueue).
+- (void) gpBumpDataVersionForUUIDLocked:(NSString*)uuid {
+    if (uuid.length == 0) {
+        return;
+    }
+    _dataVersionsByUUID[uuid] =
+        @([_dataVersionsByUUID[uuid] unsignedIntegerValue] + 1);
+}
+
 // Review-12 B-L13: shouldDiscover is read/written from main,
 // mDNS and worker threads; all transitions and reads go
 // through the host-queue lock.
@@ -657,9 +710,56 @@
         // NB: Our logic here depends on the fact that we never propagate
         // the entire TemporaryHost to existingHost. In particular, when mDNS
         // discovers a PC and we poll it, we will do so over HTTP which will
-        // not have accurate pair state. The fields explicitly copied below
-        // are accurate though.
-        
+        // not have accurate pair state. For a known paired
+        // host the merge below is address relocation only:
+        // state and codec support from an unauthenticated
+        // sighting are not copied over the pinned record
+        // (its HTTPS worker poll owns those fields).
+        BOOL protectedExisting = existingHost.serverCert.length > 0
+            || existingHost.pairState == PairStatePaired;
+
+        // The sighting's activeAddress is the address that
+        // actually answered (validated mDNS probe, worker
+        // poll, manual add) — or, for a raw mDNS sighting,
+        // its first-ranked candidate. When it is a
+        // local-scope address it outranks the sighting's
+        // localAddress/candidate order: the mDNS fallback
+        // merge used to install the dead primary candidate
+        // as localAddress and first candidate even though
+        // activeAddress had been corrected to the answering
+        // fallback, so every worker poll burned a timeout
+        // on the dead address first (it polls address,
+        // then localAddress, then candidates). Put the
+        // answering address first in both.
+        NSString *effectiveLocalAddress = host.localAddress;
+        NSArray<NSString*> *effectiveCandidates =
+            host.gpLocalAddressCandidates;
+        NSString *activeLocal = [TemporaryHost
+            gpValidatedAddress:host.activeAddress
+                      forField:@"localAddress"];
+        NSInteger activeRank = activeLocal != nil
+            ? [Utils gpLocalRankForAddressPortString:activeLocal] : -1;
+        BOOL activeIsLocalScope = (activeRank >= 0 && activeRank <= 2)
+            || (activeRank >= 4 && activeRank <= 6);
+        NSString *provenActiveKey = nil;
+        if (activeIsLocalScope) {
+            effectiveLocalAddress = activeLocal;
+            NSString *activeKey = [Utils
+                gpCanonicalAddressKeyForAddressPortString:activeLocal];
+            provenActiveKey = activeKey;
+            NSMutableArray<NSString*> *reordered =
+                [NSMutableArray arrayWithObject:activeLocal];
+            for (NSString *candidate in host.gpLocalAddressCandidates) {
+                NSString *key = [Utils
+                    gpCanonicalAddressKeyForAddressPortString:candidate];
+                if (activeKey != nil && [key isEqualToString:activeKey]) {
+                    continue; // canonical duplicate of the head
+                }
+                [reordered addObject:candidate];
+            }
+            effectiveCandidates = [reordered copy];
+        }
+
         // Update address of existing host. Review-13 B-L12:
         // only non-empty values overwrite — an mDNS sighting
         // with empty fields used to blank the known addresses,
@@ -672,9 +772,28 @@
             gpValidatedAddress:host.address forField:@"address"];
         if (mergedAddress != nil) {
             existingHost.address = mergedAddress;
+        } else if (provenActiveKey != nil
+                   && existingHost.address.length > 0
+                   && host.localAddress.length > 0) {
+            // The worker polls address before localAddress:
+            // if the stored address IS the sighting's dead
+            // primary (the PC was added by that local IP),
+            // relocate it to the answering address too, or
+            // the dead address is still tried first every
+            // round. A stored public/hostname address (not
+            // canonically the dead primary) is untouched.
+            NSString *storedKey = [Utils
+                gpCanonicalAddressKeyForAddressPortString:existingHost.address];
+            NSString *primaryKey = [Utils
+                gpCanonicalAddressKeyForAddressPortString:host.localAddress];
+            if (storedKey != nil && primaryKey != nil
+                && [storedKey isEqualToString:primaryKey]
+                && ![storedKey isEqualToString:provenActiveKey]) {
+                existingHost.address = activeLocal;
+            }
         }
         NSString *mergedLocal = [TemporaryHost
-            gpValidatedAddress:host.localAddress
+            gpValidatedAddress:effectiveLocalAddress
                       forField:@"localAddress"];
         if (mergedLocal != nil) {
             existingHost.localAddress = mergedLocal;
@@ -708,7 +827,7 @@
                                         forField:@"address"] == nil) {
             existingHost.address = nil;
         }
-        if (host.localAddress.length == 0
+        if (effectiveLocalAddress.length == 0
             && [host.gpClearedAddressFields containsObject:@"localAddress"]
             && [TemporaryHost gpValidatedAddress:existingHost.localAddress
                                         forField:@"localAddress"] == nil) {
@@ -726,12 +845,12 @@
                                         forField:@"ipv6Address"] == nil) {
             existingHost.ipv6Address = nil;
         }
-        if (host.gpLocalAddressCandidates.count > 0) {
+        if (effectiveCandidates.count > 0) {
             // Review-20 B1, validated: only usable ranked
             // candidates merge, capped like every producer.
             NSMutableArray<NSString*> *candidates =
                 [NSMutableArray array];
-            for (NSString *candidate in host.gpLocalAddressCandidates) {
+            for (NSString *candidate in effectiveCandidates) {
                 NSString *validated = [TemporaryHost
                     gpValidatedAddress:candidate
                               forField:@"localAddress"];
@@ -745,7 +864,7 @@
                 existingHost.gpLocalAddressCandidates =
                     [candidates copy];
             }
-        } else if (host.localAddress.length > 0
+        } else if (effectiveLocalAddress.length > 0
                    && host.activeAddress.length > 0) {
             // Review-22 B2: a sighting that reached the host
             // on a local address outside the existing
@@ -755,7 +874,7 @@
             // sighting with no proven local address (empty
             // mDNS/DB merge) leaves candidates untouched.
             NSString *localKey = [Utils
-                gpCanonicalAddressKeyForAddressPortString:host.localAddress];
+                gpCanonicalAddressKeyForAddressPortString:effectiveLocalAddress];
             NSString *activeKey = [Utils
                 gpCanonicalAddressKeyForAddressPortString:host.activeAddress];
             BOOL provenLocal = localKey != nil
@@ -784,7 +903,7 @@
         // they cannot block merge-back or persist a clear
         // over the valid value later.
         [existingHost gpPruneClearedAddressFieldsForRepopulatedFields];
-        if (host.state != StateUnknown) {
+        if (!protectedExisting && host.state != StateUnknown) {
             existingHost.state = host.state;
         }
         // Review-26: codec support merges only when the
@@ -793,14 +912,16 @@
         // was dropped; copying unconditionally would let
         // a sighting with no codec tag (0) wipe the known
         // support the stream config negotiates from.
-        if (host.serverCodecModeSupport != 0) {
+        if (!protectedExisting && host.serverCodecModeSupport != 0) {
             existingHost.serverCodecModeSupport =
                 host.serverCodecModeSupport;
         }
+        [self gpBumpDataVersionForUUIDLocked:existingHost.uuid];
         return NO;
     }
     else {
         @synchronized (_hostQueue) {
+            [self gpBumpDataVersionForUUIDLocked:host.uuid];
             [_hostQueue addObject:host];
             if (shouldDiscover) {
                 [_opQueue addOperation:[self createWorkerForHost:host]];
@@ -835,6 +956,7 @@
             // worker save recheck.
             _removalGenerationsByUUID[host.uuid] =
                 @([_removalGenerationsByUUID[host.uuid] unsignedIntegerValue] + 1);
+            [self gpBumpDataVersionForUUIDLocked:host.uuid];
         }
         for (DiscoveryWorker* worker in [_opQueue operations]) {
             if ([self worker:worker matchesHost:host]) {
@@ -849,6 +971,10 @@
 
 - (void) pauseDiscoveryForHost:(TemporaryHost *)host {
     @synchronized (_hostQueue) {
+        // A pausing operation owns the host now: invalidate
+        // any worker snapshot taken before the pause so its
+        // conditional save cannot land under the operation.
+        [self gpBumpDataVersionForUUIDLocked:host.uuid];
         // Stop any worker for the host
         for (DiscoveryWorker* worker in [_opQueue operations]) {
             if ([self worker:worker matchesHost:host]) {
@@ -1119,7 +1245,12 @@
                 // the merge. The answering address becomes
                 // the active one — merging the sighting's
                 // dead primary over the known host's active
-                // address would undo the fallback.
+                // address would undo the fallback. The merge
+                // likewise installs it as localAddress and
+                // first candidate (see
+                // gpAddHostToDiscoveryLocked:), so the
+                // worker does not poll the dead primary
+                // first on every round.
                 @synchronized (_hostQueue) {
                     if (!shouldDiscover
                         || removalGeneration != _removalGeneration
@@ -1269,6 +1400,28 @@
         DiscoveryManager *strongSelf = weakSelf;
         return strongSelf != nil && uuid.length > 0
             && [strongSelf getHostInDiscovery:uuid] != nil;
+    };
+    worker.gpDataVersionForUUID = ^NSUInteger(NSString *uuid) {
+        DiscoveryManager *strongSelf = weakSelf;
+        if (strongSelf == nil || uuid.length == 0) {
+            return 0;
+        }
+        @synchronized (strongSelf->_hostQueue) {
+            return [strongSelf->_dataVersionsByUUID[uuid]
+                unsignedIntegerValue];
+        }
+    };
+    worker.gpHostIsPaused = ^BOOL(NSString *uuid) {
+        DiscoveryManager *strongSelf = weakSelf;
+        if (strongSelf == nil || uuid.length == 0) {
+            return NO;
+        }
+        @synchronized (strongSelf->_hostQueue) {
+            TemporaryHost *queued =
+                [strongSelf getHostInDiscovery:uuid];
+            return queued != nil
+                && [strongSelf isHostPaused:queued];
+        }
     };
     return worker;
 }

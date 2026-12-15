@@ -78,9 +78,10 @@ final class GPTabBarController: UITabBarController, UINavigationControllerDelega
         // stats session — noteStreamEnded() is idempotent, and if it
         // is skipped, discovery stays stopped for the life of the
         // process. End the stats session too, when one is active.
-        if GPStats.shared.hasActiveSession {
-            GPStats.shared.endSession()
-        }
+        // Round-30: unconditional — endSession records a
+        // confirmed session and discards a pending one that
+        // never connected, so a failed stream counts nothing.
+        GPStats.shared.endSession()
         GPSessionController.shared().noteStreamEnded()
     }
 }
