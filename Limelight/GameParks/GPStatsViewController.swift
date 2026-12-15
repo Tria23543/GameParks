@@ -20,8 +20,16 @@ final class GPStatsViewController: GPBaseViewController {
         dynamicStack.axis = .vertical
         dynamicStack.spacing = 16
         contentStack.addArrangedSubview(dynamicStack)
+        // Review-14: host membership/ping updates while visible.
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(hostsChanged),
+            name: .GPHostsChanged, object: nil)
         rebuildContent()
     }
+
+    deinit { NotificationCenter.default.removeObserver(self) }
+
+    @objc private func hostsChanged() { requestContentRebuild() }
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
@@ -45,7 +53,7 @@ final class GPStatsViewController: GPBaseViewController {
 
         // Tiles — A-47: the home ping is the selected (or first)
         // host's own measured ping, not an average across hosts.
-        let homeHost = session.selectedHost ?? session.hosts.first
+        let homeHost = gpCurrentHost() // Review-14 membership
         let homePingMs = homeHost != nil ? session.lastPingMs(for: homeHost!) : -1
         let homePing = homePingMs >= 0 ? "\(homePingMs) ms" : "—"
         let dataText = stats.totalStreamedGB >= 10

@@ -42,6 +42,7 @@
     VideoDecoderRenderer* _myRenderer;
     BOOL _gpTerminated;
     BOOL _gpStarted;
+    BOOL _gpValid; // Review-14 B-F1
 }
 
 static NSLock* initLock;
@@ -474,24 +475,42 @@ void ClSetControllerLED(uint16_t controllerNumber, uint8_t r, uint8_t g, uint8_t
     // or deinitializing a connection at a time.
     GPEnsureConnectionLocks(); // Review-12 B-M2
 
-    // Review-8: a nil/invalid-bracket host address (or a missing
-    // appVersion) makes the C string NULL and strncpy crashes.
+    // Review-14 B-F1: every C string nil-guarded (gfeVersion and
+    // rtspSessionUrl were not — strncpy(NULL) crash), and the
+    // whole config validated before main may start: empty host,
+    // empty/overlong versions, wrong-length riKey, missing
+    // callbacks/renderer or absurd dimensions refuse to start
+    // instead of launching an invisible/invalid connection.
     NSString *rawAddress = [Utils addressPortStringToAddress:config.host] ?: @"";
-    strncpy(_hostString,
-            [rawAddress cStringUsingEncoding:NSUTF8StringEncoding] ?: "",
-            sizeof(_hostString) - 1);
-    strncpy(_appVersionString,
-            [config.appVersion cStringUsingEncoding:NSUTF8StringEncoding] ?: "",
-            sizeof(_appVersionString) - 1);
+    NSRange addressRange = NSMakeRange(NSNotFound, 0);
+    BOOL hostParses = config.host.length > 0
+        && [Utils parseAddressPortString:config.host address:&addressRange port:NULL]
+        && addressRange.length > 0;
+    const char *hostCString = [rawAddress cStringUsingEncoding:NSUTF8StringEncoding];
+    const char *appCString = [config.appVersion cStringUsingEncoding:NSUTF8StringEncoding];
+    const char *gfeCString = [config.gfeVersion cStringUsingEncoding:NSUTF8StringEncoding];
+    const char *rtspCString = [config.rtspSessionUrl cStringUsingEncoding:NSUTF8StringEncoding];
+    _gpValid = config != nil && callbacks != nil && myRenderer != nil
+        && hostParses && hostCString != NULL && hostCString[0] != '\0'
+        && strlen(hostCString) < sizeof(_hostString)
+        && appCString != NULL && appCString[0] != '\0'
+        && strlen(appCString) < sizeof(_appVersionString)
+        && (config.gfeVersion == nil
+            || (gfeCString != NULL && strlen(gfeCString) < sizeof(_gfeVersionString)))
+        && (config.rtspSessionUrl == nil
+            || (rtspCString != NULL && strlen(rtspCString) < sizeof(_rtspSessionUrl)))
+        && config.riKey.length == sizeof(_streamConfig.remoteInputAesKey)
+        && config.width >= 320 && config.width <= 7680
+        && config.height >= 240 && config.height <= 4320
+        && config.frameRate >= 10 && config.frameRate <= 240
+        && config.bitRate >= 100 && config.bitRate <= 200000;
+    strncpy(_hostString, hostCString ?: "", sizeof(_hostString) - 1);
+    strncpy(_appVersionString, appCString ?: "", sizeof(_appVersionString) - 1);
     if (config.gfeVersion != nil) {
-        strncpy(_gfeVersionString,
-                [config.gfeVersion cStringUsingEncoding:NSUTF8StringEncoding],
-                sizeof(_gfeVersionString) - 1);
+        strncpy(_gfeVersionString, gfeCString ?: "", sizeof(_gfeVersionString) - 1);
     }
     if (config.rtspSessionUrl != nil) {
-        strncpy(_rtspSessionUrl,
-                [config.rtspSessionUrl cStringUsingEncoding:NSUTF8StringEncoding],
-                sizeof(_rtspSessionUrl) - 1);
+        strncpy(_rtspSessionUrl, rtspCString ?: "", sizeof(_rtspSessionUrl) - 1);
     }
 
     LiInitializeServerInformation(&_serverInfo);
@@ -536,8 +555,10 @@ void ClSetControllerLED(uint16_t controllerNumber, uint8_t r, uint8_t g, uint8_t
 
     // Review-8: clamp to the fixed key field — a longer riKey
     // would overflow the stream config struct.
-    memcpy(_streamConfig.remoteInputAesKey, [config.riKey bytes],
-           MIN([config.riKey length], sizeof(_streamConfig.remoteInputAesKey)));
+    if (config.riKey.length > 0) {
+        memcpy(_streamConfig.remoteInputAesKey, [config.riKey bytes],
+               MIN([config.riKey length], sizeof(_streamConfig.remoteInputAesKey)));
+    }
     memset(_streamConfig.remoteInputAesIv, 0, 16);
     int riKeyId = htonl(config.riKeyId);
     memcpy(_streamConfig.remoteInputAesIv, &riKeyId, sizeof(riKeyId));
@@ -582,6 +603,13 @@ void ClSetControllerLED(uint16_t controllerNumber, uint8_t r, uint8_t g, uint8_t
         // stream nobody is watching (the terminate path's
         // LiStop may already have run, so starting now would
         // leave it running unstopped).
+        if (!_gpValid) {
+            // Review-14 B-F1: surface, never start.
+            id<ConnectionCallbacks> callbacks = _myCallbacks;
+            [initLock unlock];
+            [callbacks launchFailed:@"Invalid stream configuration."];
+            return;
+        }
         if (_gpTerminated || _myCallbacks == nil) {
             // Review-6: a dead screen (weak callbacks nil) must
             // never start an invisible stream either.

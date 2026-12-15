@@ -25,6 +25,7 @@
 // swiftlint:disable line_length
 
 import CoreBluetooth
+import Foundation // Review-14 A-F9 pow/backoff
 
 @objc enum X1MouseButton: UInt8 {
     case left = 0
@@ -53,6 +54,7 @@ class X1Mouse: NSObject {
     static let xyReport: UInt16 = 0x0201
 
     @objc func start() {
+        stopped = false
         centralManager = CBCentralManager(delegate: self, queue: nil)
     }
 
@@ -61,6 +63,32 @@ class X1Mouse: NSObject {
     // forgot another mouse's held buttons, and simultaneous
     // mice diffed against each other's state.
     var lastButtonsStateByPeripheral: [UUID: UInt8] = [:]
+    // Review-14 A-F9: reconnect backoff per peripheral. Immediate
+    // reconnect on disconnect/failure spun a tight BLE loop when
+    // the mouse was off or out of range.
+    var reconnectAttempts: [UUID: Int] = [:]
+    var reconnectWorkItems: [UUID: DispatchWorkItem] = [:]
+    var stopped = false
+
+    func scheduleReconnect(_ peripheral: CBPeripheral) {
+        guard !stopped else { return }
+        let attempt = (reconnectAttempts[peripheral.identifier] ?? 0) + 1
+        reconnectAttempts[peripheral.identifier] = attempt
+        let delay = min(pow(2.0, Double(attempt - 1)), 30.0) // 1,2,4,...30s
+        reconnectWorkItems[peripheral.identifier]?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self, !self.stopped else { return }
+            self.reconnectWorkItems[peripheral.identifier] = nil
+            self.centralManager?.connect(peripheral)
+        }
+        reconnectWorkItems[peripheral.identifier] = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+    func cancelReconnects() {
+        for work in reconnectWorkItems.values { work.cancel() }
+        reconnectWorkItems.removeAll()
+        reconnectAttempts.removeAll()
+    }
 
     func releaseHeldButtons(for peripheral: CBPeripheral) {
         let state = lastButtonsStateByPeripheral[peripheral.identifier] ?? 0
@@ -76,6 +104,8 @@ class X1Mouse: NSObject {
     // Review-13 A6: stream teardown stops scanning/connecting
     // and releases anything held.
     @objc func stop() {
+        stopped = true
+        cancelReconnects()
         centralManager?.stopScan()
         for peripheral in x1Array {
             releaseHeldButtons(for: peripheral)
@@ -103,6 +133,7 @@ extension X1Mouse: CBCentralManagerDelegate {
             }
             x1Array.removeAll()
             lastButtonsStateByPeripheral.removeAll()
+            cancelReconnects()
 
         case .poweredOn:
             guard let peripherals = centralManager?.retrieveConnectedPeripherals(withServices: [X1Mouse.X1Service]) else { return }
@@ -133,6 +164,9 @@ extension X1Mouse: CBCentralManagerDelegate {
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        reconnectAttempts[peripheral.identifier] = nil
+        reconnectWorkItems[peripheral.identifier]?.cancel()
+        reconnectWorkItems[peripheral.identifier] = nil
         delegate?.connectedStateDidChange(identifier: peripheral.identifier, isConnected: true)
 
         peripheral.discoverServices(nil)
@@ -144,11 +178,11 @@ extension X1Mouse: CBCentralManagerDelegate {
         releaseHeldButtons(for: peripheral)
         delegate?.connectedStateDidChange(identifier: peripheral.identifier, isConnected: false)
 
-        centralManager?.connect(peripheral)
+        scheduleReconnect(peripheral) // Review-14 A-F9
     }
 
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
-        centralManager?.connect(peripheral)
+        scheduleReconnect(peripheral) // Review-14 A-F9
     }
 }
 

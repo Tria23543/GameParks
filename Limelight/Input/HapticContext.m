@@ -31,6 +31,7 @@
         [_hapticEngine stopWithCompletionHandler:nil];
         _hapticEngine = nil;
     }
+    _playing = NO; // Review-14 A-F10: cleanup left _playing latched
     }
 }
 
@@ -47,6 +48,13 @@
     if (amplitude == 0) {
         if (_playing) {
             [_hapticPlayer stopAtTime:0 error:&error];
+            // Review-14 A-F10: a failed stop leaves the player in
+            // an unknown state; drop it so the next nonzero
+            // amplitude recreates and actually starts.
+            if (error != nil) {
+                [_hapticPlayer cancelAndReturnError:nil];
+                _hapticPlayer = nil;
+            }
             _playing = NO;
         }
         
@@ -66,6 +74,8 @@
         _hapticPlayer = [_hapticEngine createPlayerWithPattern:hapticPattern error:&error];
         if (error != nil) {
             Log(LOG_W, @"Controller %d: Haptic player creation failed: %@", _playerIndex, error);
+            _hapticPlayer = nil;
+            _playing = NO;
             return;
         }
     }
@@ -74,6 +84,11 @@
     [_hapticPlayer sendParameters:[NSArray arrayWithObject:intensityParameter] atTime:CHHapticTimeImmediate error:&error];
     if (error != nil) {
         Log(LOG_W, @"Controller %d: Haptic player parameter update failed: %@", _playerIndex, error);
+        // Review-14 A-F10: _playing may claim playing on a dead
+        // player, so no later amplitude ever restarted it.
+        [_hapticPlayer cancelAndReturnError:nil];
+        _hapticPlayer = nil;
+        _playing = NO;
         return;
     }
     
@@ -81,6 +96,7 @@
         [_hapticPlayer startAtTime:0 error:&error];
         if (error != nil) {
             _hapticPlayer = nil;
+            _playing = NO;
             Log(LOG_W, @"Controller %d: Haptic playback start failed: %@", _playerIndex, error);
             return;
         }

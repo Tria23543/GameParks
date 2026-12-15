@@ -393,7 +393,7 @@ final class GPGameViewController: GPBaseViewController {
         // app. Anchor it to the Play button that summoned it.
         sheet.popoverPresentationController?.sourceView = sender
         sheet.popoverPresentationController?.sourceRect = sender.bounds
-        present(sheet, animated: true)
+        gpPresentOnce(sheet) // Review-14 B-F5
     }
 
     private func pushConnecting(app target: TemporaryApp) {

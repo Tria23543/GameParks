@@ -10,31 +10,41 @@
 #import "WakeOnLanManager.h"
 #include <arpa/inet.h>
 
-// Review-13 B-L14: server-supplied identity text is shown in
-// UI and used as keys — strip controls, cap length.
-static NSString* GPCleanServerString(NSString *raw, NSUInteger cap) {
-    if (raw == nil) return nil;
-    NSString *clean = [[raw componentsSeparatedByCharactersInSet:
-        [NSCharacterSet controlCharacterSet]] componentsJoinedByString:@" "];
-    clean = [clean stringByTrimmingCharactersInSet:
-        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    return clean.length > cap ? [clean substringToIndex:cap] : clean;
-}
-// Review-13 B-L14: a reported IP must parse as a literal and
-// not be unspecified; a "local" address must not be loopback.
-static BOOL GPIsUsableReportedIP(NSString *raw, BOOL rejectLoopback) {
+// Review-14 B-F11: reported-IP scope checks. Local: no
+// unspecified/loopback/multicast/broadcast/reserved (link-local
+// and private stay — a direct LAN can legitimately use them).
+// External: additionally no private/link-local/CGNAT/
+// documentation — a WAN address in those ranges is unreachable
+// from outside and only poisons later connection attempts.
+static BOOL GPIsUsableReportedIP(NSString *raw, BOOL isExternal) {
     struct in_addr v4;
     struct in6_addr v6;
+    if (raw.length == 0) return NO;
     if (inet_pton(AF_INET, [raw UTF8String], &v4) == 1) {
-        uint32_t host = ntohl(v4.s_addr);
-        if (host == 0) return NO;
-        if (rejectLoopback && (host >> 24) == 127) return NO;
+        uint32_t h = ntohl(v4.s_addr);
+        uint32_t a = h >> 24, b = (h >> 16) & 0xFF;
+        if (h == 0 || a == 0 || a == 127) return NO;          // unspecified/this-net/loopback
+        if (a >= 224) return NO;                              // multicast/reserved/broadcast
+        if (isExternal) {
+            if (a == 10 || (a == 172 && b >= 16 && b <= 31)
+                || (a == 192 && b == 168)) return NO;         // private
+            if (a == 169 && b == 254) return NO;              // link-local
+            if (a == 100 && b >= 64 && b <= 127) return NO;   // CGNAT
+            if (a == 192 && b == 0) return NO;                // IETF special / TEST-NET-1-ish
+            if (a == 198 && (b == 18 || b == 51)) return NO;  // benchmarking/TEST-NET-2
+            if (a == 203 && b == 0) return NO;                // TEST-NET-3
+        }
         return YES;
     }
     if (inet_pton(AF_INET6, [raw UTF8String], &v6) == 1) {
-        static const uint8_t zero[16] = {0};
-        if (memcmp(&v6, zero, 16) == 0) return NO;
-        if (rejectLoopback && IN6_IS_ADDR_LOOPBACK(&v6)) return NO;
+        if (IN6_IS_ADDR_UNSPECIFIED(&v6) || IN6_IS_ADDR_LOOPBACK(&v6)
+            || IN6_IS_ADDR_MULTICAST(&v6)) return NO;
+        if (isExternal) {
+            // Global unicast only (2000::/3), minus documentation.
+            if ((v6.s6_addr[0] & 0xE0) != 0x20) return NO;
+            if (v6.s6_addr[0] == 0x20 && v6.s6_addr[1] == 0x01
+                && v6.s6_addr[2] == 0x0D && v6.s6_addr[3] == 0xB8) return NO;
+        }
         return YES;
     }
     return NO;
@@ -99,7 +109,7 @@ static BOOL GPIsUsableReportedIP(NSString *raw, BOOL rejectLoopback) {
     // Review-7: a missing/empty LocalIP fell into this branch
     // (nil hasPrefix: is NO) and stored "(null):47989" / ":47989"
     // as the local address, which every later poll then tried.
-    if (lanAddr.length > 0 && GPIsUsableReportedIP(lanAddr, YES)) {
+    if (lanAddr.length > 0 && GPIsUsableReportedIP(lanAddr, NO)) {
         unsigned short localPort;
         
         // If we reached this host through this port, store our port there
@@ -141,7 +151,7 @@ static BOOL GPIsUsableReportedIP(NSString *raw, BOOL rejectLoopback) {
     // Modern GFE versions don't actually give us a WAN address anymore
     // so we leave the one that we populated from mDNS discovery via STUN.
     NSString *wanAddr = [[self getStringTag:TAG_EXTERNAL_IP] trim];
-    if (wanAddr.length > 0 && GPIsUsableReportedIP(wanAddr, NO)) {
+    if (wanAddr.length > 0 && GPIsUsableReportedIP(wanAddr, YES)) {
         host.externalAddress = [Utils addressAndPortToAddressPortString:wanAddr port:externalHttpPort];
     }
     else if (host.externalAddress) {

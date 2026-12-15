@@ -507,7 +507,7 @@ final class GPLibraryViewController: GPBaseViewController {
         dynamicStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
         let session = GPSessionController.shared()
 
-        guard let host = session.selectedHost ?? session.hosts.first else {
+        guard let host = gpCurrentHost() else { // Review-14 membership
             renderingHost = nil
             subtitleLabel.text = "No PC yet"
             let message = GPMessageView()
@@ -620,7 +620,7 @@ final class GPLibraryViewController: GPBaseViewController {
             }
             return nil
         }
-        return session.selectedHost ?? session.hosts.first
+        return gpCurrentHost() // Review-14 membership
     }
 
     @objc private func appRowTapped(_ sender: GPAppRow) {

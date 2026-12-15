@@ -18,6 +18,7 @@
     NSMutableArray* services;
     BOOL scanActive;
     BOOL timerPending;
+    NSMutableSet* retryPending; // Review-14 B-F13
 }
 
 static NSString* NV_SERVICE_TYPE = @"_nvstream._tcp";
@@ -33,6 +34,7 @@ static NSString* NV_SERVICE_TYPE = @"_nvstream._tcp";
     [mDNSBrowser setDelegate:self];
     
     services = [[NSMutableArray alloc] init];
+    retryPending = [[NSMutableSet alloc] init];
     
     return self;
 }
@@ -91,15 +93,28 @@ static NSString* NV_SERVICE_TYPE = @"_nvstream._tcp";
     struct sockaddr* addr = (struct sockaddr*)[addrData bytes];
     if (addr->sa_family == AF_INET
         && addrData.length >= sizeof(struct sockaddr_in)) {
-        inet_ntop(addr->sa_family, &((struct sockaddr_in*)addr)->sin_addr, addrStr, sizeof(addrStr));
-        unsigned short port = ntohs(((struct sockaddr_in*)addr)->sin_port);
+        struct sockaddr_in* sin = (struct sockaddr_in*)addr;
+        uint32_t h = ntohl(sin->sin_addr.s_addr);
+        unsigned short port = ntohs(sin->sin_port);
+        // Review-14 B-F13: port 0 / unspecified / loopback /
+        // multicast / reserved mDNS records are not a host.
+        if (port == 0 || h == 0 || (h >> 24) == 0 || (h >> 24) == 127
+            || (h >> 24) >= 224) {
+            return nil;
+        }
+        inet_ntop(addr->sa_family, &sin->sin_addr, addrStr, sizeof(addrStr));
         return [NSString stringWithFormat: @"%s:%u", addrStr, port];
     }
     else if (addr->sa_family == AF_INET6
              && addrData.length >= sizeof(struct sockaddr_in6)) {
         struct sockaddr_in6* sin6 = (struct sockaddr_in6*)addr;
+        unsigned short port = ntohs(sin6->sin6_port);
+        if (port == 0 || IN6_IS_ADDR_UNSPECIFIED(&sin6->sin6_addr)
+            || IN6_IS_ADDR_LOOPBACK(&sin6->sin6_addr)
+            || IN6_IS_ADDR_MULTICAST(&sin6->sin6_addr)) {
+            return nil; // Review-14 B-F13
+        }
         inet_ntop(addr->sa_family, &sin6->sin6_addr, addrStr, sizeof(addrStr));
-        unsigned short port = ntohs(((struct sockaddr_in6*)addr)->sin6_port);
         if (sin6->sin6_scope_id != 0) {
             // Link-local addresses with scope IDs are special
             return [NSString stringWithFormat: @"[%s%%%u]:%u", addrStr, sin6->sin6_scope_id, port];
@@ -214,6 +229,9 @@ static NSString* NV_SERVICE_TYPE = @"_nvstream._tcp";
     }
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         NSArray<NSData*>* addresses = [service addresses];
+        if (addresses.count > 32) { // Review-14 B-F13 cap
+            addresses = [addresses subarrayWithRange:NSMakeRange(0, 32)];
+        }
         
         for (NSData* addrData in addresses) {
             Log(LOG_I, @"Resolved address: %@ -> %@", [service hostName], [MDNSManager sockAddrToString: addrData]);
@@ -239,7 +257,15 @@ static NSString* NV_SERVICE_TYPE = @"_nvstream._tcp";
                 // for our PC's external address.
                 struct in_addr wanAddr;
                 int err = LiFindExternalAddressIP4("stun.moonlight-stream.org", 3478, &wanAddr.s_addr);
-                if (err == 0) {
+                uint32_t wanHost = ntohl(wanAddr.s_addr);
+                uint32_t wa = wanHost >> 24, wb = (wanHost >> 16) & 0xFF;
+                BOOL wanUsable = err == 0 && wanHost != 0 && wa != 0 && wa != 127
+                    && wa < 224 && wa != 10
+                    && !(wa == 172 && wb >= 16 && wb <= 31)
+                    && !(wa == 192 && wb == 168)
+                    && !(wa == 169 && wb == 254)
+                    && !(wa == 100 && wb >= 64 && wb <= 127);
+                if (wanUsable) { // Review-14 B-F13 STUN scope
                     char addrStr[INET_ADDRSTRLEN];
                     inet_ntop(AF_INET, &wanAddr, addrStr, sizeof(addrStr));
                     host.externalAddress = [NSString stringWithFormat: @"%s", addrStr];
@@ -251,6 +277,9 @@ static NSString* NV_SERVICE_TYPE = @"_nvstream._tcp";
             }
             
             host.localAddress = [MDNSManager sockAddrToString:addrData];
+            if (host.localAddress == nil) {
+                continue; // Review-14 B-F13 rejected record
+            }
             Log(LOG_I, @"Local address chosen: %@ -> %@", [service hostName], host.localAddress);
             break;
         }
@@ -270,7 +299,19 @@ static NSString* NV_SERVICE_TYPE = @"_nvstream._tcp";
         Log(LOG_I, @"IPv6 address chosen: %@ -> %@", [service hostName], host.ipv6Address);
         
         host.activeAddress = host.localAddress;
-        host.name = service.hostName;
+        // Review-14 B-F13: clean/cap the mDNS host name.
+        NSString *cleanName = [[service.hostName
+            componentsSeparatedByCharactersInSet:
+                [NSCharacterSet controlCharacterSet]]
+            componentsJoinedByString:@" "];
+        cleanName = [cleanName stringByTrimmingCharactersInSet:
+            [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (cleanName.length > 128) {
+            cleanName = [cleanName substringWithRange:
+                [cleanName rangeOfComposedCharacterSequencesForRange:
+                    NSMakeRange(0, 128)]];
+        }
+        host.name = cleanName.length > 0 ? cleanName : @"PC";
         if (![self gpScanActive]) {
             return; // Review-9 B-L3: stopped while resolving
         }
@@ -284,7 +325,12 @@ static NSString* NV_SERVICE_TYPE = @"_nvstream._tcp";
     if (![self gpScanActive]) {
         return; // Review-9 B-L3: no retries while stopped
     }
-    // Schedule a retry in 2 seconds
+    @synchronized (self) { // Review-14 B-F13 one retry per service
+        if ([retryPending containsObject:sender]) {
+            return;
+        }
+        [retryPending addObject:sender];
+    }
     [NSTimer scheduledTimerWithTimeInterval:2.0
                                      target:self
                                    selector:@selector(retryResolveTimerCallback:)
@@ -300,7 +346,8 @@ static NSString* NV_SERVICE_TYPE = @"_nvstream._tcp";
     }
     BOOL isNewService = NO;
     @synchronized (self) { // Review-12 B-L13
-        if (![services containsObject:aNetService]) {
+        if (![services containsObject:aNetService]
+            && services.count < 64) { // Review-14 B-F13 cap
             [services addObject:aNetService];
             isNewService = YES;
         }
@@ -352,6 +399,7 @@ static NSString* NV_SERVICE_TYPE = @"_nvstream._tcp";
     }
     
     NSNetService* service = timer.userInfo;
+    @synchronized (self) { [retryPending removeObject:service]; }
     Log(LOG_I, @"Retrying mDNS resolution for %@", service);
     
     if (service.hostName == nil) {

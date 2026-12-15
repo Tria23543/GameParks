@@ -182,7 +182,7 @@ final class GPConnectingViewController: GPBaseViewController {
         NotificationCenter.default.addObserver(self, selector: #selector(hostsChanged),
                                                name: .GPHostsChanged, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(appWillEnterForeground),
-                                               name: UIApplication.willEnterForegroundNotification, object: nil)
+                                               name: UIApplication.didBecomeActiveNotification, object: nil) // Review-14 B-F16
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -211,7 +211,15 @@ final class GPConnectingViewController: GPBaseViewController {
     /// A-50: foregrounding re-validates the current step — if the
     /// wait's state has gone stale, restart the wait for that step.
     @objc private func appWillEnterForeground() {
-        guard !launched, !cancelled else { return }
+        // Review-14 B-F16: only as the active, topmost, in-window
+        // screen — foregrounding under a modal/covered screen
+        // restarted steps and duplicated activation, and the
+        // willEnterForeground timing ran before active.
+        guard !launched, !cancelled,
+              UIApplication.shared.applicationState == .active,
+              view.window != nil,
+              navigationController?.topViewController === self,
+              presentedViewController == nil else { return }
         refreshHost()
         switch phase {
         case .waking, .starting:
@@ -393,6 +401,12 @@ final class GPConnectingViewController: GPBaseViewController {
     private func checkWait() {
         guard !cancelled, let onOnline = waitOnOnline, let onTimeout = waitOnTimeout,
               let deadline = waitDeadline else { return }
+        // Review-14 B-F16: no activation/launch progress while
+        // backgrounded or covered; the foreground handler
+        // re-checks (deadline preserved, not reset).
+        guard UIApplication.shared.applicationState == .active,
+              view.window != nil,
+              navigationController?.topViewController === self else { return }
         refreshHost()
         if host.state == .online {
             clearWait()
@@ -526,7 +540,8 @@ final class GPConnectingViewController: GPBaseViewController {
         }
         let generation = runGeneration
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-            guard let self = self, !self.cancelled, generation == self.runGeneration else { return }
+            guard let self = self, !self.cancelled, generation == self.runGeneration,
+                  UIApplication.shared.applicationState == .active else { return } // Review-14 B-F16
             self.launch(streamVC: streamVC)
         }
     }

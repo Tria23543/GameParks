@@ -315,7 +315,7 @@ import GameController
 
     @objc private func pairTapped() {
         GPSessionController.shared().selectHost(host)
-        present(GPPairingViewController(host: host), animated: true)
+        gpPresentOnce(GPPairingViewController(host: host)) // Review-14 B-F5
     }
 
     @objc private func wakeTapped() {
@@ -372,7 +372,7 @@ import GameController
             // with Back is the fallback.
             GPSessionController.shared().removeHost(self.host)
         })
-        present(alert, animated: true)
+        gpPresentOnce(alert) // Review-14 B-F5
     }
 
     @objc private func gamesRowTapped() {

@@ -21,6 +21,9 @@ enum GPSettingsStore {
     /// Posted when a save finds no settings record (A-18), so the
     /// failure is never silent.
     static let saveFailedNotification = Notification.Name("GPSettingsSaveFailed")
+    /// Review-14 B-F7: posted only after a confirmed save +
+    /// read-back, so observers refresh on real persistence.
+    static let savedNotification = Notification.Name("GPSettingsSaved")
 
     static func current() -> TemporarySettings? {
         return DataManager().getSettings()
@@ -44,33 +47,65 @@ enum GPSettingsStore {
         }
     }
 
+    /// Review-14 B-F6/F7: returns confirmed success. The old
+    /// Void save posted failure only for a missing record and
+    /// callers (panel Apply) restarted on unconfirmed writes.
+    @discardableResult
     static func save(width: Int? = nil, height: Int? = nil, fps: Int? = nil,
                      bitrateKbps: Int? = nil, codec: UInt32? = nil,
                      audioChannels: Int? = nil, onscreenControls: Int? = nil,
-                     statsOverlay: Bool? = nil, optimizeGames: Bool? = nil) {
+                     statsOverlay: Bool? = nil, optimizeGames: Bool? = nil) -> Bool {
         guard let cur = current() else {
-            // A-18: never no-op silently — log and notify.
             NSLog("GPSettingsStore.save: no settings record; save dropped")
             NotificationCenter.default.post(name: saveFailedNotification, object: nil)
-            return
+            return false
         }
-        DataManager().saveSettings(
-            withBitrate: bitrateKbps ?? cur.bitrate?.intValue ?? 20000,
-            framerate: fps ?? cur.framerate?.intValue ?? 60,
-            height: height ?? cur.height?.intValue ?? 1080,
-            width: width ?? cur.width?.intValue ?? 1920,
-            audioConfig: audioChannels ?? cur.audioConfig?.intValue ?? 2,
-            onscreenControls: onscreenControls ?? cur.onscreenControls?.intValue ?? 1,
+        let wantWidth = width ?? cur.width?.intValue ?? 1920
+        let wantHeight = height ?? cur.height?.intValue ?? 1080
+        let wantFps = fps ?? cur.framerate?.intValue ?? 60
+        let wantBitrate = bitrateKbps ?? cur.bitrate?.intValue ?? 20000
+        let wantAudio = audioChannels ?? cur.audioConfig?.intValue ?? 2
+        let wantOsc = onscreenControls ?? cur.onscreenControls?.intValue ?? 1
+        let wantCodec = codec ?? codecPref(of: cur)
+        let persisted = DataManager().saveSettings(
+            withBitrate: wantBitrate,
+            framerate: wantFps,
+            height: wantHeight,
+            width: wantWidth,
+            audioConfig: wantAudio,
+            onscreenControls: wantOsc,
             optimizeGames: optimizeGames ?? cur.optimizeGames,
             multiController: cur.multiController,
             swapABXYButtons: cur.swapABXYButtons,
             audioOnPC: cur.playAudioOnPC,
-            preferredCodec: codec ?? codecPref(of: cur),
+            preferredCodec: wantCodec,
             useFramePacing: cur.useFramePacing,
             enableHdr: cur.enableHdr,
             btMouseSupport: cur.btMouseSupport,
             absoluteTouchMode: cur.absoluteTouchMode,
             statsOverlay: statsOverlay ?? cur.statsOverlay)
+        // Read-back verify, allowing DataManager's documented
+        // clamps (size pair, bitrate/fps ranges, audio steps).
+        guard persisted, let after = current() else {
+            NotificationCenter.default.post(name: saveFailedNotification, object: nil)
+            return false
+        }
+        let sizeOk = (320...7680).contains(wantWidth) && (240...4320).contains(wantHeight)
+        let expectWidth = sizeOk ? wantWidth : 1920
+        let expectHeight = sizeOk ? wantHeight : 1080
+        let expectBitrate = wantBitrate <= 0 ? 20000 : min(max(wantBitrate, 1000), 200000)
+        let expectFps = wantFps <= 0 ? 60 : min(max(wantFps, 1), 240)
+        let verified = after.width?.intValue == expectWidth
+            && after.height?.intValue == expectHeight
+            && after.bitrate?.intValue == expectBitrate
+            && after.framerate?.intValue == expectFps
+            && (statsOverlay == nil || after.statsOverlay == statsOverlay)
+            && (optimizeGames == nil || after.optimizeGames == optimizeGames)
+            && (onscreenControls == nil
+                || after.onscreenControls?.intValue == ((0...3).contains(wantOsc) ? wantOsc : 1))
+        NotificationCenter.default.post(
+            name: verified ? savedNotification : saveFailedNotification, object: nil)
+        return verified
     }
 
     struct Preset {
@@ -198,7 +233,7 @@ final class GPSettingsViewController: GPBaseViewController {
         dynamicStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
 
         let session = GPSessionController.shared()
-        let host = session.selectedHost ?? session.hosts.first
+        let host = gpCurrentHost() // Review-14 membership
         let subtitle = host != nil && host!.pairState == .paired
             ? "GameParks · paired to \(host!.name ?? "your PC")"
             : "GameParks"
@@ -1045,9 +1080,32 @@ final class GPStreamPanelViewController: UIViewController {
         refreshApply()
     }
 
+    private var applyInFlight = false // Review-14 B-F6
+
     @objc private func applyTapped() {
-        GPSettingsStore.save(width: stagedWidth, height: stagedHeight,
-                             bitrateKbps: stagedBitrateKbps)
+        // Review-14 B-F6: unchanged / double-tap guard, and the
+        // restart happens only after a CONFIRMED save. A failed
+        // save keeps the panel open with a plain error instead
+        // of restarting into the old values as if applied.
+        guard !applyInFlight,
+              stagedWidth != savedWidth || stagedHeight != savedHeight
+                || stagedBitrateKbps != savedBitrateKbps else { return }
+        applyInFlight = true
+        applyButton?.isEnabled = false
+        guard GPSettingsStore.save(width: stagedWidth, height: stagedHeight,
+                                   bitrateKbps: stagedBitrateKbps) else {
+            applyInFlight = false
+            refreshApply()
+            let alert = UIAlertController(
+                title: "Couldn't save",
+                message: "Those stream settings couldn't be saved, so the stream wasn't restarted. Try again.",
+                preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "OK", style: .default))
+            if presentedViewController == nil, !isBeingDismissed {
+                present(alert, animated: true)
+            }
+            return
+        }
         savedWidth = stagedWidth
         savedHeight = stagedHeight
         savedBitrateKbps = stagedBitrateKbps

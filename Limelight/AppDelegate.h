@@ -18,7 +18,7 @@
 @property (readonly, strong, nonatomic) NSManagedObjectModel *managedObjectModel;
 @property (readonly, strong, nonatomic) NSPersistentStoreCoordinator *persistentStoreCoordinator;
 
-- (void)saveContext;
+- (BOOL)saveContext; // Review-14 B-F7
 - (NSURL *)applicationDocumentsDirectory;
 - (NSURL*) getStoreURL;
 

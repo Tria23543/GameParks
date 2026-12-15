@@ -11,6 +11,23 @@
 #import "DataManager.h"
 #import <libxml2/libxml/xmlreader.h>
 
+// Review-14 B-F2: control-strip + trim + cap on a composed
+// character boundary (substringToIndex could split a surrogate
+// pair / combining sequence into invalid text).
+static NSString *GPCleanCapped(NSString *raw, NSUInteger cap) {
+    if (raw == nil) return nil;
+    NSString *clean = [[raw componentsSeparatedByCharactersInSet:
+        [NSCharacterSet controlCharacterSet]] componentsJoinedByString:@" "];
+    clean = [clean stringByTrimmingCharactersInSet:
+        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (clean.length > cap) {
+        NSRange range = [clean rangeOfComposedCharacterSequencesForRange:
+            NSMakeRange(0, cap)];
+        clean = [clean substringWithRange:range];
+    }
+    return clean;
+}
+
 @implementation AppListResponse {
     NSMutableSet* _appList;
     // Review-11 B-L9: ids already seen in this response.
@@ -33,7 +50,7 @@ static const char* TAG_APP_INSTALL_PATH = "AppInstallPath";
 
 - (void) parseData {
     // Review-12 B-L11: entity-safe parse (see HttpResponse).
-    xmlDocPtr docPtr = self.data.length > 0
+    xmlDocPtr docPtr = GPXmlPrologOnlyOk(self.data)
         ? xmlReadMemory([self.data bytes], (int)[self.data length],
                         NULL, NULL,
                         XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING)
@@ -44,7 +61,7 @@ static const char* TAG_APP_INSTALL_PATH = "AppInstallPath";
     }
     
     xmlNodePtr node = xmlDocGetRootElement(docPtr);
-    if (node == NULL) {
+    if (node == NULL || node->type != XML_ELEMENT_NODE) { // Review-14 B-F2
         Log(LOG_W, @"No root XML element.");
         xmlFreeDoc(docPtr);
         return;
@@ -75,20 +92,25 @@ static const char* TAG_APP_INSTALL_PATH = "AppInstallPath";
     else {
         statusMsg = @"Server Error";
     }
-    self.statusMessage = statusMsg;
+    self.statusMessage = GPCleanCapped(statusMsg, 256) ?: @"Server Error"; // Review-14 B-F2
     
     node = node->children;
     
     while (node != NULL) {
-        //Log(LOG_D, @"node: %s", node->name);
-        if (!xmlStrcmp(node->name, (xmlChar*)TAG_APP)) {
+        if (_appList.count >= 1000) break; // Review-14 B-F2 cap
+        if (node->type == XML_ELEMENT_NODE
+            && !xmlStrcmp(node->name, (xmlChar*)TAG_APP)) {
             xmlNodePtr appInfoNode = node->xmlChildrenNode;
             NSString* appName = @"";
             NSString* appId = nil;
             NSString* hdrSupported = @"0";
             NSString* appInstallPath = nil;
             while (appInfoNode != NULL) {
-                if (!xmlStrcmp(appInfoNode->name, (xmlChar*)TAG_APP_TITLE)) {
+                if (appInfoNode->type != XML_ELEMENT_NODE) {
+                    appInfoNode = appInfoNode->next;
+                    continue;
+                }
+                if (!xmlStrcmp(appInfoNode->name, (xmlChar*)TAG_APP_TITLE) && appName.length == 0) {
                     xmlChar* nodeVal = xmlNodeListGetString(docPtr, appInfoNode->xmlChildrenNode, 1);
                     if (nodeVal != NULL) {
                         // Review-12 B-L6: invalid UTF-8 yields nil, which
@@ -96,19 +118,19 @@ static const char* TAG_APP_INSTALL_PATH = "AppInstallPath";
                         appName = [[NSString alloc] initWithCString:(const char*)nodeVal encoding:NSUTF8StringEncoding] ?: @"";
                         xmlFree(nodeVal);
                     }
-                } else if (!xmlStrcmp(appInfoNode->name, (xmlChar*)TAG_APP_ID)) {
+                } else if (!xmlStrcmp(appInfoNode->name, (xmlChar*)TAG_APP_ID) && appId == nil) {
                     xmlChar* nodeVal = xmlNodeListGetString(docPtr, appInfoNode->xmlChildrenNode, 1);
                     if (nodeVal != NULL) {
                         appId = [[NSString alloc] initWithCString:(const char*)nodeVal encoding:NSUTF8StringEncoding];
                         xmlFree(nodeVal);
                     }
-                } else if (!xmlStrcmp(appInfoNode->name, (xmlChar*)TAG_HDR_SUPPORTED)) {
+                } else if (!xmlStrcmp(appInfoNode->name, (xmlChar*)TAG_HDR_SUPPORTED) && [hdrSupported isEqualToString:@"0"]) {
                     xmlChar* nodeVal = xmlNodeListGetString(docPtr, appInfoNode->xmlChildrenNode, 1);
                     if (nodeVal != NULL) {
                         hdrSupported = [[NSString alloc] initWithCString:(const char*)nodeVal encoding:NSUTF8StringEncoding];
                         xmlFree(nodeVal);
                     }
-                } else if (!xmlStrcmp(appInfoNode->name, (xmlChar*)TAG_APP_INSTALL_PATH)) {
+                } else if (!xmlStrcmp(appInfoNode->name, (xmlChar*)TAG_APP_INSTALL_PATH) && appInstallPath == nil) {
                     xmlChar* nodeVal = xmlNodeListGetString(docPtr, appInfoNode->xmlChildrenNode, 1);
                     if (nodeVal != NULL) {
                         appInstallPath = [[NSString alloc] initWithCString:(const char*)nodeVal encoding:NSUTF8StringEncoding];
@@ -133,21 +155,21 @@ static const char* TAG_APP_INSTALL_PATH = "AppInstallPath";
             NSInteger parsedId = 0;
             BOOL idOk = [idScanner scanInteger:&parsedId] && [idScanner isAtEnd]
                 && parsedId >= 1 && parsedId <= INT_MAX;
-            if (idOk && ![_seenAppIds containsObject:appId]) {
-                [_seenAppIds addObject:appId];
-                NSString *cleanName = [[appName componentsSeparatedByCharactersInSet:
-                    [NSCharacterSet controlCharacterSet]] componentsJoinedByString:@" "];
-                cleanName = [cleanName stringByTrimmingCharactersInSet:
-                    [NSCharacterSet whitespaceAndNewlineCharacterSet]];
-                if (cleanName.length > 256) {
-                    cleanName = [cleanName substringToIndex:256];
-                }
+            // Review-14 B-F2: canonical numeric id ("001" == "1"),
+            // empty cleaned name rejected, HDR trimmed before the
+            // strict check, install path cleaned/capped safely.
+            NSString *canonicalId = idOk ? [@(parsedId) stringValue] : nil;
+            NSString *cleanName = GPCleanCapped(appName, 256);
+            if (idOk && cleanName.length > 0
+                && ![_seenAppIds containsObject:canonicalId]) {
+                [_seenAppIds addObject:canonicalId];
                 TemporaryApp* app = [[TemporaryApp alloc] init];
                 app.name = cleanName;
-                app.id = appId;
-                app.hdrSupported = [hdrSupported isEqualToString:@"1"];
-                app.installPath = appInstallPath.length > 1024
-                    ? [appInstallPath substringToIndex:1024] : appInstallPath;
+                app.id = canonicalId;
+                NSString *hdr = [hdrSupported stringByTrimmingCharactersInSet:
+                    [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                app.hdrSupported = [hdr isEqualToString:@"1"];
+                app.installPath = GPCleanCapped(appInstallPath, 1024);
                 [_appList addObject:app];
             }
         }

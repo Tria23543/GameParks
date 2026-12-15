@@ -172,7 +172,13 @@ static const float POLL_RATE = 2.0f; // Poll every 2 seconds
 - (BOOL) checkResponse:(ServerInfoResponse*)response {
     if ([response isStatusOk]) {
         // If the response is from a different host then do not update this host
-        if ((_host.uuid == nil || [[response getStringTag:TAG_UNIQUE_ID] isEqualToString:_host.uuid])) {
+        // Review-14 B-F3: compare cleaned-to-cleaned; empty host
+        // UUID is unknown, and a UUID-less response never proves
+        // this host (it used to succeed and mark the wrong PC).
+        NSString *responseUuid = GPCleanServerString([response getStringTag:TAG_UNIQUE_ID], 128);
+        NSString *hostUuid = GPCleanServerString(_host.uuid, 128);
+        if (responseUuid.length > 0
+            && (hostUuid.length == 0 || [responseUuid isEqualToString:hostUuid])) {
             return YES;
         } else {
             Log(LOG_I, @"Received response from incorrect host: %@ expected: %@", [response getStringTag:TAG_UNIQUE_ID], _host.uuid);

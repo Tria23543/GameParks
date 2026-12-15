@@ -148,8 +148,9 @@ static NSString* DB_NAME = @"Limelight_iOS.sqlite";
     [self saveContext];
 }
 
-- (void)saveContext
+- (BOOL)saveContext // Review-14 B-F7
 {
+    __block BOOL gpSaved = YES;
     NSManagedObjectContext *managedObjectContext = [self managedObjectContext];
     if (managedObjectContext != nil) {
         // Review-13 B-L18: synchronous parent save. The async
@@ -163,6 +164,7 @@ static NSString* DB_NAME = @"Limelight_iOS.sqlite";
             NSError *error = nil;
             if (![managedObjectContext save:&error]) {
                 Log(LOG_E, @"Critical database error: %@, %@", error, [error userInfo]);
+                gpSaved = NO;
             }
             
 #if TARGET_OS_TV
@@ -171,6 +173,7 @@ static NSString* DB_NAME = @"Limelight_iOS.sqlite";
 #endif
         }];
     }
+    return gpSaved;
 }
 
 #pragma mark - Core Data stack

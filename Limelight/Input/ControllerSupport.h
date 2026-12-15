@@ -19,6 +19,32 @@
 
 @end
 
+// Review-14 A-F1/F2/F7: one process-wide input gate. LiSend*
+// is global, so input produced before this stream's connection
+// is established (or by the dying stream during a restart swap)
+// otherwise lands on the wrong host or in the void, and a held
+// button/key shared by several sources was released by whichever
+// source lifted first. The gate tracks mouse buttons and keys
+// per source, reference-counts the aggregate, suppresses sends
+// until established, and replays the aggregate on establishment
+// — which is also how indirect/X1/physical held state survives a
+// restart swap (the source names are device-stable, not per-view).
+@interface GPInputGate : NSObject
++ (void)gpClaimOwner:(id)owner;
++ (BOOL)gpIsOwner:(id)owner;
++ (void)gpSetEstablished:(BOOL)established owner:(id)owner;
++ (BOOL)gpIsEstablished;
++ (NSUInteger)gpGeneration;
++ (void)gpMouseButton:(int)button pressed:(BOOL)pressed source:(NSString *)source;
++ (NSUInteger)gpMouseMaskForSource:(NSString *)source;
++ (void)gpReleaseMouseSource:(NSString *)source;
++ (void)gpReleaseMouseSourcesWithPrefix:(NSString *)prefix;
++ (void)gpKey:(short)keycode down:(BOOL)down modifier:(char)modifier
+    nonNormalized:(BOOL)nonNormalized source:(NSString *)source;
++ (void)gpReleaseKeySource:(NSString *)source;
++ (void)gpReplayHeldInput;
+@end
+
 @interface ControllerSupport : NSObject
 
 -(id) initWithConfig:(StreamConfiguration*)streamConfig delegate:(id<ControllerSupportDelegate>)delegate;

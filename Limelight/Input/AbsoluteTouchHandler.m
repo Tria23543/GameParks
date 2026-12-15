@@ -41,6 +41,10 @@
     CGPoint lastTouchUpLocation;
 }
 
+- (void)gpMouseButton:(int)button pressed:(BOOL)pressed {
+    [GPInputGate gpMouseButton:button pressed:pressed
+                        source:[NSString stringWithFormat:@"absolute:%p", self]];
+}
 - (id)initWithView:(StreamView*)view {
     self = [self init];
     self->view = view;
@@ -54,16 +58,16 @@
     [longPressTimer invalidate];
     longPressTimer = nil;
     if ([_gpActiveTouches count] > 0) {
-        LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_LEFT);
-        LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_RIGHT);
+        [self gpMouseButton:BUTTON_LEFT pressed:NO];
+        [self gpMouseButton:BUTTON_RIGHT pressed:NO];
     }
     [_gpActiveTouches removeAllObjects];
 }
 
 - (void)onLongPressStart:(NSTimer*)timer {
     // Raise the left click and start a right click
-    LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_LEFT);
-    LiSendMouseButtonEvent(BUTTON_ACTION_PRESS, BUTTON_RIGHT);
+    [self gpMouseButton:BUTTON_LEFT pressed:NO];
+    [self gpMouseButton:BUTTON_RIGHT pressed:YES];
 }
 
 - (void)touchesBegan:(NSSet *)touches withEvent:(UIEvent *)event {
@@ -92,7 +96,7 @@
     }
     
     // Press the left button down
-    LiSendMouseButtonEvent(BUTTON_ACTION_PRESS, BUTTON_LEFT);
+    [self gpMouseButton:BUTTON_LEFT pressed:YES];
     
     // Start the long press timer
     longPressTimer = [NSTimer scheduledTimerWithTimeInterval:LONG_PRESS_ACTIVATION_DELAY
@@ -135,10 +139,10 @@
         longPressTimer = nil;
 
         // Left button up on finger up
-        LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_LEFT);
+        [self gpMouseButton:BUTTON_LEFT pressed:NO];
 
         // Raise right button too in case we triggered a long press gesture
-        LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_RIGHT);
+        [self gpMouseButton:BUTTON_RIGHT pressed:NO];
         
         // Remember this last touch for touch-down deadzoning
         lastTouchUp = [touches anyObject];

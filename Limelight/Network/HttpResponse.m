@@ -51,7 +51,7 @@
     // Review-12 B-L11: entity-safe parse — no network access,
     // no external entity expansion (XXE / billion-laughs), and
     // libxml2's default size/depth limits stay on (no HUGE).
-    xmlDocPtr docPtr = self.data.length > 0
+    xmlDocPtr docPtr = GPXmlPrologOnlyOk(self.data)
         ? xmlReadMemory([self.data bytes], (int)[self.data length],
                         NULL, NULL,
                         XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING)

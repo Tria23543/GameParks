@@ -41,6 +41,7 @@ static dispatch_queue_t gpClickQueue(void) {
     // turned a mixed OSC+mouse tap into a right-click and a
     // mouse drag into a two-finger scroll.
     NSMutableSet* _gpActiveMouseTouches;
+    NSUInteger _gpClickGeneration; // Review-14 A-F3
     
 #if TARGET_OS_TV
     UIGestureRecognizer* remotePressRecognizer;
@@ -51,6 +52,12 @@ static dispatch_queue_t gpClickQueue(void) {
     __weak UIView* view;
 }
 
+// Review-14 A-F1/F7: every button through the gate, refcounted
+// against GCMouse/indirect/X1/touch sources holding the same one.
+- (void)gpMouseButton:(int)button pressed:(BOOL)pressed {
+    [GPInputGate gpMouseButton:button pressed:pressed
+                        source:[NSString stringWithFormat:@"relative:%p", self]];
+}
 - (id)initWithView:(StreamView*)view {
     self = [self init];
     self->view = view;
@@ -77,7 +84,7 @@ static dispatch_queue_t gpClickQueue(void) {
 - (void)onDragStart:(NSTimer*)timer {
     if (!touchMoved && !isDragging){
         isDragging = true;
-        LiSendMouseButtonEvent(BUTTON_ACTION_PRESS, BUTTON_LEFT);
+        [self gpMouseButton:BUTTON_LEFT pressed:YES];
     }
 }
 
@@ -85,11 +92,12 @@ static dispatch_queue_t gpClickQueue(void) {
 // this handler and would press the left button after the
 // stream ended) and release a live drag.
 - (void)gpInvalidateTimers {
+    _gpClickGeneration += 1; // Review-14 A-F3: retire queued clicks
     [dragTimer invalidate];
     dragTimer = nil;
     if (isDragging) {
         isDragging = false;
-        LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_LEFT);
+        [self gpMouseButton:BUTTON_LEFT pressed:NO];
     }
     [_gpActiveMouseTouches removeAllObjects];
     peakTouchCount = 0;
@@ -149,7 +157,7 @@ static dispatch_queue_t gpClickQueue(void) {
             int deltaY = (currentLocation.y - touchLocation.y) * (REFERENCE_HEIGHT / view.bounds.size.height);
             
             if (deltaX != 0 || deltaY != 0) {
-                LiSendMouseMoveEvent(deltaX, deltaY);
+                if ([GPInputGate gpIsEstablished]) LiSendMouseMoveEvent(deltaX, deltaY); // Review-14 A-F1
                 touchLocation = currentLocation;
                 
                 // If we've moved far enough to confirm this wasn't just human/machine error,
@@ -165,7 +173,7 @@ static dispatch_queue_t gpClickQueue(void) {
         
         CGPoint avgLocation = CGPointMake((firstLocation.x + secondLocation.x) / 2, (firstLocation.y + secondLocation.y) / 2);
         if (touchLocation.y != avgLocation.y) {
-            LiSendHighResScrollEvent((avgLocation.y - touchLocation.y) * 10);
+            if ([GPInputGate gpIsEstablished]) LiSendHighResScrollEvent((avgLocation.y - touchLocation.y) * 10); // Review-14 A-F1
         }
 
         // If we've moved far enough to confirm this wasn't just human/machine error,
@@ -228,31 +236,35 @@ static dispatch_queue_t gpClickQueue(void) {
     dragTimer = nil;
     if (isDragging) {
         isDragging = false;
-        LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_LEFT);
+        [self gpMouseButton:BUTTON_LEFT pressed:NO];
     } else if (!touchMoved) {
         if (peakTouchCount == 2) {
-            dispatch_async(gpClickQueue(), ^{ // Review-13 A8
+            NSUInteger gpGen = _gpClickGeneration; NSUInteger gpGateGen = [GPInputGate gpGeneration];
+            dispatch_async(gpClickQueue(), ^{ // Review-13 A8 / Review-14 A-F3
+                if (gpGen != self->_gpClickGeneration || gpGateGen != [GPInputGate gpGeneration]) return;
                 Log(LOG_D, @"Sending right mouse button press");
                 
-                LiSendMouseButtonEvent(BUTTON_ACTION_PRESS, BUTTON_RIGHT);
+                [self gpMouseButton:BUTTON_RIGHT pressed:YES];
                 
                 // Wait 100 ms to simulate a real button press
                 usleep(100 * 1000);
                 
-                LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_RIGHT);
+                [self gpMouseButton:BUTTON_RIGHT pressed:NO];
             });
         } else if (peakTouchCount == 1) {
-            dispatch_async(gpClickQueue(), ^{ // Review-13 A8
+            NSUInteger gpGen = _gpClickGeneration; NSUInteger gpGateGen = [GPInputGate gpGeneration];
+            dispatch_async(gpClickQueue(), ^{ // Review-13 A8 / Review-14 A-F3
+                if (gpGen != self->_gpClickGeneration || gpGateGen != [GPInputGate gpGeneration]) return;
                 if (!self->isDragging){
                     Log(LOG_D, @"Sending left mouse button press");
                     
-                    LiSendMouseButtonEvent(BUTTON_ACTION_PRESS, BUTTON_LEFT);
+                    [self gpMouseButton:BUTTON_LEFT pressed:YES];
                     
                     // Wait 100 ms to simulate a real button press
                     usleep(100 * 1000);
                 }
                 self->isDragging = false;
-                LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_LEFT);
+                [self gpMouseButton:BUTTON_LEFT pressed:NO];
             });
         }
     }
@@ -283,7 +295,7 @@ static dispatch_queue_t gpClickQueue(void) {
         dragTimer = nil;
         if (isDragging) {
             isDragging = false;
-            LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_LEFT);
+            [self gpMouseButton:BUTTON_LEFT pressed:NO];
         }
         peakTouchCount = 0;
     } else if ([_gpActiveMouseTouches count] == 2) {
@@ -318,25 +330,27 @@ static dispatch_queue_t gpClickQueue(void) {
 
 #if TARGET_OS_TV
 - (void)remoteButtonPressed:(id)sender {
-    dispatch_async(gpClickQueue(), ^{ // Review-13 A8
+    NSUInteger gpGen = _gpClickGeneration; NSUInteger gpGateGen = [GPInputGate gpGeneration];
+    dispatch_async(gpClickQueue(), ^{ // Review-13 A8 / Review-14 A-F3
+        if (gpGen != self->_gpClickGeneration || gpGateGen != [GPInputGate gpGeneration]) return;
         Log(LOG_D, @"Sending left mouse button press");
         
         // Mark this as touchMoved to avoid a duplicate press on touch up
         self->touchMoved = true;
         
-        LiSendMouseButtonEvent(BUTTON_ACTION_PRESS, BUTTON_LEFT);
+        [self gpMouseButton:BUTTON_LEFT pressed:YES];
         
         // Wait 100 ms to simulate a real button press
         usleep(100 * 1000);
             
-        LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_LEFT);
+        [self gpMouseButton:BUTTON_LEFT pressed:NO];
     });
 }
 - (void)remoteButtonLongPressed:(id)sender {
     Log(LOG_D, @"Holding left mouse button");
     
     isDragging = true;
-    LiSendMouseButtonEvent(BUTTON_ACTION_PRESS, BUTTON_LEFT);
+    [self gpMouseButton:BUTTON_LEFT pressed:YES];
 }
 #endif
 

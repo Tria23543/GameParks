@@ -44,13 +44,15 @@ static void gpSendModifierKeys(char modifier, int action) {
     if (action == KEY_ACTION_DOWN) {
         for (int i = 0; i < 4; i++) {
             if (modifier & keys[i].bit) {
-                LiSendKeyboardEvent(keys[i].keycode, KEY_ACTION_DOWN, modifier);
+                [GPInputGate gpKey:keys[i].keycode down:YES modifier:modifier
+                    nonNormalized:NO source:@"typed-modifier"]; // Review-14 A-F1/F7
             }
         }
     } else {
         for (int i = 3; i >= 0; i--) {
             if (modifier & keys[i].bit) {
-                LiSendKeyboardEvent(keys[i].keycode, KEY_ACTION_UP, modifier);
+                [GPInputGate gpKey:keys[i].keycode down:NO modifier:modifier
+                    nonNormalized:NO source:@"typed-modifier"]; // Review-14 A-F1/F7
             }
         }
     }
@@ -107,6 +109,7 @@ static void gpSendModifierKeys(char modifier, int action) {
     // the delegate; strong here was a cycle leaking the whole
     // stream graph (and its session) every stream.
     __weak id<UserInteractionDelegate> interactionDelegate;
+    __weak ControllerSupport* _gpControllerSupport; // Review-14 A-F2 owner checks
     NSTimer* interactionTimer;
     BOOL hasUserInteracted;
     
@@ -134,6 +137,19 @@ static void gpSendModifierKeys(char modifier, int action) {
     // Review-4 A-L4: a new stream session retires any keystrokes
     // still queued from the previous one.
     atomic_fetch_add(&gpKeyGenerationStorage, 1);
+    _gpControllerSupport = controllerSupport;
+    // Review-14 A-F2: indirect buttons held across a restart swap
+    // live in the gate; seed the UIKit diff mask from them so the
+    // eventual release is seen (host mask -> UIEvent mask).
+    {
+        NSUInteger held = [GPInputGate gpMouseMaskForSource:@"indirect"];
+        lastMouseButtonMask = 0;
+        if (held & (1u << BUTTON_LEFT)) lastMouseButtonMask |= UIEventButtonMaskForButtonNumber(1);
+        if (held & (1u << BUTTON_RIGHT)) lastMouseButtonMask |= UIEventButtonMaskForButtonNumber(2);
+        if (held & (1u << BUTTON_MIDDLE)) lastMouseButtonMask |= UIEventButtonMaskForButtonNumber(3);
+        if (held & (1u << BUTTON_X1)) lastMouseButtonMask |= UIEventButtonMaskForButtonNumber(4);
+        if (held & (1u << BUTTON_X2)) lastMouseButtonMask |= UIEventButtonMaskForButtonNumber(5);
+    }
     self->interactionDelegate = interactionDelegate;
     self->streamAspectRatio = (float)streamConfig.width / (float)streamConfig.height;
     
@@ -414,6 +430,9 @@ static void gpSendModifierKeys(char modifier, int action) {
     if (!force && !(LiGetHostFeatureFlags() & LI_FF_PEN_TOUCH_EVENTS)) {
         return NO;
     }
+    if (![GPInputGate gpIsEstablished]) {
+        return YES; // Review-14 A-F1: classify as stylus, send nothing yet
+    }
     
     switch (event.phase) {
         case UITouchPhaseBegan:
@@ -486,8 +505,10 @@ static void gpSendModifierKeys(char modifier, int action) {
     }
 #endif
     
-    LiSendPenEvent(type, LI_TOOL_TYPE_PEN, 0, location.x / videoSize.width, location.y / videoSize.height,
-                   distance, 0.0f, 0.0f, rotationAngle, tiltAngle);
+    if ([GPInputGate gpIsEstablished]) { // Review-14 A-F1
+        LiSendPenEvent(type, LI_TOOL_TYPE_PEN, 0, location.x / videoSize.width, location.y / videoSize.height,
+                       distance, 0.0f, 0.0f, rotationAngle, tiltAngle);
+    }
 }
 
 #endif
@@ -752,18 +773,20 @@ static void gpSendModifierKeys(char modifier, int action) {
     else {
         // Send key press event using keyCode parameter, toggle if necessary
         if (isToggleable){
+            NSString *source = [NSString stringWithFormat:@"toolbar:%p", self];
             if (isOn){
-                LiSendKeyboardEvent(keyCode, KEY_ACTION_DOWN, 0);
+                [GPInputGate gpKey:keyCode down:YES modifier:0 nonNormalized:NO source:source];
                 [keysDown addObject:@(keyCode)];
             } else {
-                LiSendKeyboardEvent(keyCode, KEY_ACTION_UP, 0);
+                [GPInputGate gpKey:keyCode down:NO modifier:0 nonNormalized:NO source:source];
                 [keysDown removeObject:@(keyCode)];
             }
         }
         else {
-            LiSendKeyboardEvent(keyCode, KEY_ACTION_DOWN, 0);
+            NSString *source = [NSString stringWithFormat:@"toolbar:%p", self];
+            [GPInputGate gpKey:keyCode down:YES modifier:0 nonNormalized:NO source:source];
             usleep(50 * 1000);
-            LiSendKeyboardEvent(keyCode, KEY_ACTION_UP, 0);
+            [GPInputGate gpKey:keyCode down:NO modifier:0 nonNormalized:NO source:source];
         }
     }
 }
@@ -780,6 +803,7 @@ static void gpSendModifierKeys(char modifier, int action) {
                     // the indirect mask, or its stale bits made
                     // the next indirect press/release diff wrong
                     // (and replayed a phantom held button).
+                    [GPInputGate gpReleaseMouseSource:@"indirect"];
                     lastMouseButtonMask = 0;
                     return YES;
                 }
@@ -821,7 +845,7 @@ static void gpSendModifierKeys(char modifier, int action) {
                 }
                 
                 if (changedButtons & buttonFlag) {
-                    LiSendMouseButtonEvent(buttonAction, i);
+                    [GPInputGate gpMouseButton:i pressed:(buttonAction == BUTTON_ACTION_PRESS) source:@"indirect"]; // Review-14 A-F1/F2/F7
                 }
             }
             
@@ -848,6 +872,7 @@ static void gpSendModifierKeys(char modifier, int action) {
                 if (@available(iOS 14.0, *)) {
                     if ([GCMouse current] != nil) {
                         // We'll handle this with GCMouse.
+                        [GPInputGate gpReleaseMouseSource:@"indirect"]; // Review-14 A-F7
                         lastMouseButtonMask = 0; // Review-13 A4
                         continue;
                     }
@@ -1011,7 +1036,7 @@ static void gpSendModifierKeys(char modifier, int action) {
     // mouse motion when using a Citrix X1 mouse.
     if (normalizedLocation.x != lastMouseX || normalizedLocation.y != lastMouseY || !isMouse) {
         if (lastMouseX != 0 || lastMouseY != 0 || !isMouse) {
-            LiSendMousePositionEvent(normalizedLocation.x, normalizedLocation.y, videoSize.width, videoSize.height);
+            if ([GPInputGate gpIsEstablished]) LiSendMousePositionEvent(normalizedLocation.x, normalizedLocation.y, videoSize.width, videoSize.height); // Review-14 A-F1
         }
         
         if (isMouse) {
@@ -1027,6 +1052,7 @@ static void gpSendModifierKeys(char modifier, int action) {
     if (@available(iOS 14.0, *)) {
         if ([GCMouse current] != nil) {
             // We'll handle this with GCMouse. Do nothing here.
+            [GPInputGate gpReleaseMouseSource:@"indirect"]; // Review-14 A-F7
             lastMouseButtonMask = 0; // Review-13 A4
             return nil;
         }
@@ -1082,7 +1108,7 @@ static void gpSendModifierKeys(char modifier, int action) {
     {
         short translationDeltaY = ((currentScrollTranslation.y - lastScrollTranslation.y) / self.bounds.size.height) * translationMultiplier;
         if (translationDeltaY != 0) {
-            LiSendHighResScrollEvent(translationDeltaY);
+            if ([GPInputGate gpIsEstablished]) LiSendHighResScrollEvent(translationDeltaY); // Review-14 A-F1
             lastScrollTranslation.y = currentScrollTranslation.y;
         }
     }
@@ -1091,7 +1117,7 @@ static void gpSendModifierKeys(char modifier, int action) {
         short translationDeltaX = ((currentScrollTranslation.x - lastScrollTranslation.x) / self.bounds.size.width) * translationMultiplier;
         if (translationDeltaX != 0) {
             // Direction is reversed from vertical scrolling
-            LiSendHighResHScrollEvent(-translationDeltaX);
+            if ([GPInputGate gpIsEstablished]) LiSendHighResHScrollEvent(-translationDeltaX); // Review-14 A-F1
             lastScrollTranslation.x = currentScrollTranslation.x;
         }
     }
@@ -1117,7 +1143,7 @@ static void gpSendModifierKeys(char modifier, int action) {
     {
         short translationDeltaY = currentScrollTranslation.y - lastScrollTranslation.y;
         if (translationDeltaY != 0) {
-            LiSendScrollEvent(translationDeltaY > 0 ? 1 : -1);
+            if ([GPInputGate gpIsEstablished]) LiSendScrollEvent(translationDeltaY > 0 ? 1 : -1); // Review-14 A-F1
         }
     }
 
@@ -1125,7 +1151,7 @@ static void gpSendModifierKeys(char modifier, int action) {
         short translationDeltaX = currentScrollTranslation.x - lastScrollTranslation.x;
         if (translationDeltaX != 0) {
             // Direction is reversed from vertical scrolling
-            LiSendHScrollEvent(translationDeltaX < 0 ? 1 : -1);
+            if ([GPInputGate gpIsEstablished]) LiSendHScrollEvent(translationDeltaX < 0 ? 1 : -1); // Review-14 A-F1
         }
     }
     
@@ -1146,9 +1172,10 @@ static void gpSendModifierKeys(char modifier, int action) {
 
 - (BOOL)textFieldShouldReturn:(UITextField *)textField {
     // This method is called when the "Return" key is pressed.
-    LiSendKeyboardEvent(0x0d, KEY_ACTION_DOWN, 0);
+    NSString *source = [NSString stringWithFormat:@"textfield:%p", self];
+    [GPInputGate gpKey:0x0d down:YES modifier:0 nonNormalized:NO source:source];
     usleep(50 * 1000);
-    LiSendKeyboardEvent(0x0d, KEY_ACTION_UP, 0);
+    [GPInputGate gpKey:0x0d down:NO modifier:0 nonNormalized:NO source:source];
     return NO;
 }
 
@@ -1157,9 +1184,8 @@ static void gpSendModifierKeys(char modifier, int action) {
     // the toolbar Done path (focus loss, dismissal) — the flag
     // must not stay set or the next keyboard open is swallowed.
     isInputingText = false;
-    for (NSNumber* keyCode in keysDown) {
-        LiSendKeyboardEvent([keyCode shortValue], KEY_ACTION_UP, 0);
-    }
+    [GPInputGate gpReleaseKeySource:
+        [NSString stringWithFormat:@"toolbar:%p", self]]; // Review-14 A-F7
     [keysDown removeAllObjects];
 }
 
@@ -1176,10 +1202,11 @@ static void gpSendModifierKeys(char modifier, int action) {
     // When we want to send a modified key (like uppercase letters) we need to send the
     // modifier ("shift") seperately from the key itself.
     gpSendModifierKeys(event.modifier, KEY_ACTION_DOWN);
-    // Let the host know these are not (necessarily) normalized to US English scancodes
-    LiSendKeyboardEvent2(event.keycode, KEY_ACTION_DOWN, event.modifier, SS_KBE_FLAG_NON_NORMALIZED);
+    [GPInputGate gpKey:(short)event.keycode down:YES modifier:event.modifier
+        nonNormalized:YES source:@"typed"]; // Review-14 A-F1/F7
     usleep(50 * 1000);
-    LiSendKeyboardEvent2(event.keycode, KEY_ACTION_UP, event.modifier, SS_KBE_FLAG_NON_NORMALIZED);
+    [GPInputGate gpKey:(short)event.keycode down:NO modifier:event.modifier
+        nonNormalized:YES source:@"typed"];
     gpSendModifierKeys(event.modifier, KEY_ACTION_UP);
 }
 
@@ -1189,14 +1216,15 @@ static void gpSendModifierKeys(char modifier, int action) {
     // queue's comment at the top of the file).
     NSUInteger gpGeneration = [StreamView gpCurrentKeyGeneration];
     dispatch_async([StreamView gpKeyQueue], ^{
-        if (gpGeneration != [StreamView gpCurrentKeyGeneration]) {
-            return;
+        if (gpGeneration != [StreamView gpCurrentKeyGeneration]
+            || ![GPInputGate gpIsEstablished]) {
+            return; // Review-14 A-F1: typed text never lands pre-connect
         }
         // If the text became empty, we know the user pressed the backspace key.
         if ([inputText isEqual:@""]) {
-            LiSendKeyboardEvent(0x08, KEY_ACTION_DOWN, 0);
+            [GPInputGate gpKey:0x08 down:YES modifier:0 nonNormalized:NO source:@"typed"];
             usleep(50 * 1000);
-            LiSendKeyboardEvent(0x08, KEY_ACTION_UP, 0);
+            [GPInputGate gpKey:0x08 down:NO modifier:0 nonNormalized:NO source:@"typed"];
         } else {
             // Character 0 will be our known sentinel value
             
@@ -1205,10 +1233,15 @@ static void gpSendModifierKeys(char modifier, int action) {
                 struct KeyEvent event = [KeyboardSupport translateKeyEvent:[inputText characterAtIndex:i] withModifierFlags:0];
                 if (event.keycode == 0) {
                     // We found an unknown key, so send the entire string as UTF-8
-                    const char* utf8String = [inputText UTF8String];
-                    
-                    // Skip the first character which is our sentinel
-                    LiSendUtf8TextEvent(utf8String + 1, (int)strlen(utf8String) - 1);
+                    // Review-14 A-F8: embedded NULs truncated the
+                    // C-string send (and everything after them);
+                    // strip them and send by byte length.
+                    NSString *clean = [[inputText substringFromIndex:1]
+                        stringByReplacingOccurrencesOfString:@"\0" withString:@""];
+                    NSData *utf8 = [clean dataUsingEncoding:NSUTF8StringEncoding];
+                    if (utf8.length > 0) {
+                        LiSendUtf8TextEvent([utf8 bytes], (int)utf8.length);
+                    }
                     return;
                 }
             }
@@ -1253,8 +1286,9 @@ static void gpSendModifierKeys(char modifier, int action) {
     if (text.length == 0) {
         return;
     }
-    NSString *normalized = [[text stringByReplacingOccurrencesOfString:@"\r\n" withString:@"\n"]
-                            stringByReplacingOccurrencesOfString:@"\r" withString:@"\n"];
+    NSString *normalized = [[[text stringByReplacingOccurrencesOfString:@"\r\n" withString:@"\n"]
+                            stringByReplacingOccurrencesOfString:@"\r" withString:@"\n"]
+                            stringByReplacingOccurrencesOfString:@"\0" withString:@""]; // Review-14 A-F8
     if (normalized.length > 4096) {
         // Review-3 B7: truncate on a composed-character boundary —
         // a raw cut can split a surrogate pair / grapheme.
@@ -1264,8 +1298,9 @@ static void gpSendModifierKeys(char modifier, int action) {
     }
     NSUInteger gpGeneration = [StreamView gpCurrentKeyGeneration];
     dispatch_async([StreamView gpKeyQueue], ^{
-        if (gpGeneration != [StreamView gpCurrentKeyGeneration]) {
-            return;
+        if (gpGeneration != [StreamView gpCurrentKeyGeneration]
+            || ![GPInputGate gpIsEstablished]) {
+            return; // Review-14 A-F1
         }
         BOOL sendAsKeys = normalized.length <= 64;
         if (sendAsKeys) {
@@ -1281,11 +1316,11 @@ static void gpSendModifierKeys(char modifier, int action) {
             }
         }
         if (!sendAsKeys) {
-            const char *utf8String = [normalized UTF8String];
-            if (utf8String == NULL) {
+            NSData *utf8 = [normalized dataUsingEncoding:NSUTF8StringEncoding];
+            if (utf8.length == 0) {
                 return;
             }
-            LiSendUtf8TextEvent(utf8String, (int)strlen(utf8String));
+            LiSendUtf8TextEvent([utf8 bytes], (int)utf8.length); // Review-14 A-F8
             return;
         }
         for (NSUInteger i = 0; i < normalized.length; i++) {
@@ -1305,9 +1340,11 @@ static void gpSendModifierKeys(char modifier, int action) {
                 event = [KeyboardSupport translateKeyEvent:c withModifierFlags:0];
             }
             gpSendModifierKeys(event.modifier, KEY_ACTION_DOWN);
-            LiSendKeyboardEvent2(event.keycode, KEY_ACTION_DOWN, event.modifier, SS_KBE_FLAG_NON_NORMALIZED);
+            [GPInputGate gpKey:(short)event.keycode down:YES modifier:event.modifier
+                nonNormalized:YES source:@"typed"];
             usleep(50 * 1000);
-            LiSendKeyboardEvent2(event.keycode, KEY_ACTION_UP, event.modifier, SS_KBE_FLAG_NON_NORMALIZED);
+            [GPInputGate gpKey:(short)event.keycode down:NO modifier:event.modifier
+                nonNormalized:YES source:@"typed"];
             gpSendModifierKeys(event.modifier, KEY_ACTION_UP);
         }
     });
@@ -1404,64 +1441,21 @@ static void gpSendModifierKeys(char modifier, int action) {
 // Review-13 A4: the indirect-pointer (UIKit mouse) mask too —
 // a button held across (re)connect was never re-sent.
 - (void)gpResendHeldMouseButtons {
-    for (NSNumber* maskNumber in [_gpX1PressedMasks allValues]) {
-        NSUInteger mask = [maskNumber unsignedIntegerValue];
-        for (int button = BUTTON_LEFT; button <= BUTTON_X2; button++) {
-            if (mask & (1u << button)) {
-                LiSendMouseButtonEvent(BUTTON_ACTION_PRESS, button);
-            }
-        }
-    }
-#if !TARGET_OS_TV
-    if (@available(iOS 14.0, *)) {
-        if ([GCMouse current] != nil) {
-            lastMouseButtonMask = 0; // Review-13 A4: GCMouse owns it
-            return;
-        }
-    }
-    if (lastMouseButtonMask != 0) {
-        for (int i = BUTTON_LEFT; i <= BUTTON_X2; i++) {
-            UIEventButtonMask buttonFlag;
-            switch (i) {
-                case BUTTON_RIGHT:
-                    buttonFlag = UIEventButtonMaskForButtonNumber(2);
-                    break;
-                case BUTTON_MIDDLE:
-                    buttonFlag = UIEventButtonMaskForButtonNumber(3);
-                    break;
-                default:
-                    buttonFlag = UIEventButtonMaskForButtonNumber(i);
-                    break;
-            }
-            if (lastMouseButtonMask & buttonFlag) {
-                LiSendMouseButtonEvent(BUTTON_ACTION_PRESS, i);
-            }
-        }
-    }
-#endif
+    // Review-14 A-F1/F2: the gate replays every held source.
+    [GPInputGate gpReplayHeldInput];
 }
 
 - (void)gpReleaseX1ButtonsForIdentifier:(NSUUID*)identifier {
-    NSUInteger mask = [_gpX1PressedMasks[identifier] unsignedIntegerValue];
-    for (int button = BUTTON_LEFT; button <= BUTTON_X2; button++) {
-        if (mask & (1u << button)) {
-            LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, button);
-        }
-    }
+    [GPInputGate gpReleaseMouseSource:
+        [NSString stringWithFormat:@"x1:%@", identifier.UUIDString]];
     [_gpX1PressedMasks removeObjectForKey:identifier];
 }
 
 - (void)gpReleaseX1Buttons {
-    for (NSUUID* identifier in [_gpX1PressedMasks allKeys]) {
-        [self gpReleaseX1ButtonsForIdentifier:identifier];
-    }
+    [GPInputGate gpReleaseMouseSourcesWithPrefix:@"x1:"];
+    [_gpX1PressedMasks removeAllObjects];
 }
 
-// Review-13 A6: teardown invalidates every timer that retains
-// this view or its handlers and releases held input. The
-// interaction timer, the touch handlers' drag/long-press
-// timers and the OSC pulse timers otherwise fired after the
-// stream ended — pressing buttons into the next session.
 - (void)gpTeardown {
     [interactionTimer invalidate];
     interactionTimer = nil;
@@ -1470,36 +1464,24 @@ static void gpSendModifierKeys(char modifier, int action) {
     }
 #if !TARGET_OS_TV
     [onScreenControls gpInvalidatePulseTimers];
-    // Indirect mouse buttons held at teardown.
-    if (lastMouseButtonMask != 0) {
-        for (int i = BUTTON_LEFT; i <= BUTTON_X2; i++) {
-            UIEventButtonMask buttonFlag;
-            switch (i) {
-                case BUTTON_RIGHT:
-                    buttonFlag = UIEventButtonMaskForButtonNumber(2);
-                    break;
-                case BUTTON_MIDDLE:
-                    buttonFlag = UIEventButtonMaskForButtonNumber(3);
-                    break;
-                default:
-                    buttonFlag = UIEventButtonMaskForButtonNumber(i);
-                    break;
-            }
-            if (lastMouseButtonMask & buttonFlag) {
-                LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, i);
-            }
-        }
-        lastMouseButtonMask = 0;
-    }
 #endif
-    [self gpReleaseX1Buttons];
+    // Review-14 A-F2: device-stable sources (indirect/X1) belong
+    // to the newest stream. A superseded view's teardown must not
+    // release buttons the new stream is about to replay; it only
+    // detaches its own X1 delegate (stop then releases to nil).
+    BOOL gpIsCurrentOwner = [GPInputGate gpIsOwner:_gpControllerSupport];
+    if (gpIsCurrentOwner) {
+        [GPInputGate gpReleaseMouseSource:@"indirect"];
+        lastMouseButtonMask = 0;
+        [self gpReleaseX1Buttons];
+    } else {
+        x1mouse.delegate = nil;
+    }
     if ([x1mouse respondsToSelector:@selector(stop)]) {
         [x1mouse stop];
     }
-    // Toolbar modifier toggles held at teardown.
-    for (NSNumber* keyCode in keysDown) {
-        LiSendKeyboardEvent([keyCode shortValue], KEY_ACTION_UP, 0);
-    }
+    [GPInputGate gpReleaseKeySource:
+        [NSString stringWithFormat:@"toolbar:%p", self]];
     [keysDown removeAllObjects];
     [_gpActiveTouches removeAllObjects];
     [_gpStylusTouches removeAllObjects];
@@ -1508,10 +1490,13 @@ static void gpSendModifierKeys(char modifier, int action) {
 
 - (void)dealloc {
     [interactionTimer invalidate]; // Review-13 A6
-    [self gpReleaseX1Buttons]; // Review-9 A-L3
+    if ([GPInputGate gpIsOwner:_gpControllerSupport]) {
+        [self gpReleaseX1Buttons]; // Review-14 A-F2
+    }
 }
 
 - (void)mouseDidMoveWithIdentifier:(NSUUID * _Nonnull)identifier deltaX:(int16_t)deltaX deltaY:(int16_t)deltaY {
+    if (![GPInputGate gpIsEstablished]) return; // Review-14 A-F1
     accumulatedMouseDeltaX += deltaX / X1_MOUSE_SPEED_DIVISOR;
     accumulatedMouseDeltaY += deltaY / X1_MOUSE_SPEED_DIVISOR;
     
@@ -1546,12 +1531,8 @@ static void gpSendModifierKeys(char modifier, int action) {
     if (hostButton < 0) {
         return; // Review-13 A5: never send button -1
     }
-    if (_gpX1PressedMasks == nil) {
-        _gpX1PressedMasks = [NSMutableDictionary dictionary];
-    }
-    NSUInteger mask = [_gpX1PressedMasks[identifier] unsignedIntegerValue];
-    _gpX1PressedMasks[identifier] = @(mask | (1u << hostButton));
-    LiSendMouseButtonEvent(BUTTON_ACTION_PRESS, hostButton);
+    [GPInputGate gpMouseButton:hostButton pressed:YES
+        source:[NSString stringWithFormat:@"x1:%@", identifier.UUIDString]]; // Review-14 A-F1/F2/F7
 }
 
 - (void)mouseUpWithIdentifier:(NSUUID * _Nonnull)identifier button:(enum X1MouseButton)button {
@@ -1559,13 +1540,12 @@ static void gpSendModifierKeys(char modifier, int action) {
     if (hostButton < 0) {
         return; // Review-13 A5
     }
-    NSUInteger mask = [_gpX1PressedMasks[identifier] unsignedIntegerValue];
-    _gpX1PressedMasks[identifier] = @(mask & ~(1u << hostButton));
-    LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, hostButton);
+    [GPInputGate gpMouseButton:hostButton pressed:NO
+        source:[NSString stringWithFormat:@"x1:%@", identifier.UUIDString]];
 }
 
 - (void)wheelDidScrollWithIdentifier:(NSUUID * _Nonnull)identifier deltaZ:(int8_t)deltaZ {
-    LiSendScrollEvent(deltaZ);
+    if ([GPInputGate gpIsEstablished]) LiSendScrollEvent(deltaZ); // Review-14 A-F1
 }
 
 #if !TARGET_OS_TV

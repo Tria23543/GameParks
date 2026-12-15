@@ -13,6 +13,7 @@
 #import <netinet/in.h>
 #import <arpa/inet.h>
 #import <netdb.h>
+#import <net/if.h> // Review-14 B-F14 zone scope
 
 @implementation WakeOnLanManager
 
@@ -82,10 +83,15 @@ static const int dynamicPorts[numDynamicPorts] = {
     // Connecting's wake step are on the UI thread, and a
     // hostname lookup for a sleeping PC could hang the
     // interface for seconds (and would not resolve anyway).
+    // Review-14 B-F14: Wake-on-LAN is a LAN mechanism. The
+    // external/WAN address (and any public address) cannot wake
+    // a sleeping PC, yet a packet sent there counted as success.
+    // Candidates are local-scope only, deduped below.
     NSArray<NSString*> *candidates = @[
-        host.localAddress ?: @"", host.externalAddress ?: @"",
-        host.address ?: @"", host.ipv6Address ?: @"",
-        host.activeAddress ?: @"", @"255.255.255.255"];
+        host.localAddress ?: @"", host.address ?: @"",
+        host.ipv6Address ?: @"", host.activeAddress ?: @"",
+        @"255.255.255.255"];
+    NSMutableSet<NSString*> *seenCandidates = [NSMutableSet set];
     for (NSString* address in candidates) {
         if (address.length == 0) {
             continue;
@@ -94,20 +100,51 @@ static const int dynamicPorts[numDynamicPorts] = {
         unsigned short basePort = [Utils addressPortStringToPort:address];
         NSString *literal = [rawAddress stringByTrimmingCharactersInSet:
             [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        // Review-14 B-F14: keep the IPv6 zone — stripping it
+        // made link-local sends fail or leave on the wrong
+        // interface. Resolve name/numeric scope to sin6_scope_id.
+        unsigned int scopeId = 0;
         NSRange zone = [literal rangeOfString:@"%"];
         if (zone.location != NSNotFound) {
+            NSString *zoneName = [literal substringFromIndex:zone.location + 1];
             literal = [literal substringToIndex:zone.location];
+            scopeId = (unsigned int)[zoneName intValue];
+            if (scopeId == 0 && zoneName.length > 0) {
+                scopeId = if_nametoindex([zoneName UTF8String]);
+            }
         }
+        NSString *dedupeKey = [NSString stringWithFormat:@"%@|%u|%u",
+            literal, basePort, scopeId];
+        if ([seenCandidates containsObject:dedupeKey]) {
+            continue;
+        }
+        [seenCandidates addObject:dedupeKey];
         struct sockaddr_storage addr;
         memset(&addr, 0, sizeof(addr));
         socklen_t addrLen = 0;
         struct sockaddr_in *v4 = (struct sockaddr_in *)&addr;
         struct sockaddr_in6 *v6 = (struct sockaddr_in6 *)&addr;
         if (inet_pton(AF_INET, [literal UTF8String], &v4->sin_addr) == 1) {
+            uint32_t h = ntohl(v4->sin_addr.s_addr);
+            uint32_t a = h >> 24, b = (h >> 16) & 0xFF;
+            BOOL localScope = h == 0xFFFFFFFFu                  // broadcast
+                || a == 10 || (a == 172 && b >= 16 && b <= 31)
+                || (a == 192 && b == 168)                       // private
+                || (a == 169 && b == 254)                       // link-local
+                || (a == 100 && b >= 64 && b <= 127);           // CGNAT LAN
+            if (!localScope) {
+                continue; // public/loopback/multicast/reserved
+            }
             v4->sin_family = AF_INET;
             addrLen = sizeof(struct sockaddr_in);
         } else if (inet_pton(AF_INET6, [literal UTF8String], &v6->sin6_addr) == 1) {
+            BOOL linkLocal = IN6_IS_ADDR_LINKLOCAL(&v6->sin6_addr);
+            BOOL uniqueLocal = (v6->sin6_addr.s6_addr[0] & 0xFE) == 0xFC;
+            if (!linkLocal && !uniqueLocal) {
+                continue; // global/loopback/multicast/unspecified
+            }
             v6->sin6_family = AF_INET6;
+            v6->sin6_scope_id = scopeId;
             addrLen = sizeof(struct sockaddr_in6);
         } else {
             continue; // hostname or junk: skip, never resolve

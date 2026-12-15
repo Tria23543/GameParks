@@ -7,6 +7,7 @@
 //
 
 #import "KeyboardSupport.h"
+#import "ControllerSupport.h" // Review-14 A-F1/F7 gate
 #include <Limelight.h>
 
 @implementation KeyboardSupport
@@ -46,20 +47,10 @@ static __weak id gpHeldKeysOwner;
 }
 
 + (void) gpResendHeldKeys {
-    NSArray<NSNumber*>* order;
-    NSDictionary<NSNumber*, NSNumber*>* held;
-    @synchronized ([KeyboardSupport class]) {
-        order = [gpHeldKeyOrder copy];
-        held = [gpHeldKeys copy];
-    }
-    for (NSNumber* keyCode in order) {
-        if (held[keyCode] == nil) {
-            continue;
-        }
-        LiSendKeyboardEvent(0x8000 | [keyCode shortValue],
-                            KEY_ACTION_DOWN,
-                            [held[keyCode] charValue]);
-    }
+    // Review-14 A-F1/F7: held keys live in the gate (source
+    // "physical"); replay is the gate's, refcounted against
+    // toolbar/typed sources holding the same key.
+    [GPInputGate gpReplayHeldInput];
 }
 
 // Review-13 A2: send every held key's release (reverse press
@@ -75,11 +66,8 @@ static __weak id gpHeldKeysOwner;
         [gpHeldKeys removeAllObjects];
         [gpHeldKeyOrder removeAllObjects];
     }
-    for (NSNumber* keyCode in [order reverseObjectEnumerator]) {
-        LiSendKeyboardEvent(0x8000 | [keyCode shortValue],
-                            KEY_ACTION_UP,
-                            [held[keyCode] charValue]);
-    }
+    (void)order; (void)held;
+    [GPInputGate gpReleaseKeySource:@"physical"]; // Review-14 A-F7
 }
 
 + (void) gpReleaseHeldKeysIfOwnedBy:(id)owner {
@@ -118,9 +106,8 @@ static __weak id gpHeldKeysOwner;
         }
         
         [KeyboardSupport gpTrackKey:keyCode down:down modifiers:0];
-        LiSendKeyboardEvent(0x8000 | keyCode,
-                            down ? KEY_ACTION_DOWN : KEY_ACTION_UP,
-                            0);
+        [GPInputGate gpKey:(short)(0x8000 | keyCode) down:down modifier:0
+            nonNormalized:NO source:@"physical"]; // Review-14 A-F1/F7
         
         return YES;
     }
@@ -342,9 +329,8 @@ static __weak id gpHeldKeysOwner;
     }
     
     [KeyboardSupport gpTrackKey:keyCode down:down modifiers:modifierFlags];
-    LiSendKeyboardEvent(0x8000 | keyCode,
-                        down ? KEY_ACTION_DOWN : KEY_ACTION_UP,
-                        modifierFlags);
+    [GPInputGate gpKey:(short)(0x8000 | keyCode) down:down modifier:modifierFlags
+        nonNormalized:NO source:@"physical"]; // Review-14 A-F1/F7
     return true;
 }
 

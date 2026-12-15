@@ -35,6 +35,224 @@ static const void *GPMousePressedMaskKey = &GPMousePressedMaskKey;
 
 static const double MOUSE_SPEED_DIVISOR = 1.25;
 
+// Review-14 A-F1/F2/F7: see GPInputGate in the header.
+@implementation GPInputGate
+static __weak id gpGateOwner;
+static BOOL gpGateEstablished;
+static NSUInteger gpGateGeneration;
+static NSMutableDictionary<NSString *, NSNumber *> *gpMouseMasksBySource;
+static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *> *gpKeysBySource;
+static NSMutableDictionary<NSNumber *, NSDictionary *> *gpKeySpecs;
+
++ (void)gpEnsureStorage {
+    if (gpMouseMasksBySource == nil) {
+        gpMouseMasksBySource = [NSMutableDictionary dictionary];
+        gpKeysBySource = [NSMutableDictionary dictionary];
+        gpKeySpecs = [NSMutableDictionary dictionary];
+    }
+}
++ (void)gpClaimOwner:(id)owner {
+    @synchronized ([GPInputGate class]) {
+        [self gpEnsureStorage];
+        gpGateOwner = owner;
+        gpGateEstablished = NO;
+        gpGateGeneration += 1;
+    }
+}
++ (BOOL)gpIsOwner:(id)owner {
+    @synchronized ([GPInputGate class]) {
+        return owner != nil && gpGateOwner == owner;
+    }
+}
++ (BOOL)gpIsEstablished {
+    @synchronized ([GPInputGate class]) {
+        return gpGateEstablished;
+    }
+}
++ (NSUInteger)gpGeneration {
+    @synchronized ([GPInputGate class]) {
+        return gpGateGeneration;
+    }
+}
++ (void)gpSetEstablished:(BOOL)established owner:(id)owner {
+    @synchronized ([GPInputGate class]) {
+        if (owner == nil || gpGateOwner != owner) {
+            return;
+        }
+        if (gpGateEstablished != established) {
+            gpGateEstablished = established;
+            gpGateGeneration += 1;
+        }
+        if (established) {
+            [self gpReplayHeldInputLocked];
+        }
+    }
+}
++ (NSUInteger)gpMouseCountLocked:(int)button {
+    NSUInteger count = 0;
+    for (NSNumber *mask in [gpMouseMasksBySource allValues]) {
+        if ([mask unsignedIntegerValue] & (1u << button)) {
+            count += 1;
+        }
+    }
+    return count;
+}
++ (void)gpMouseButton:(int)button pressed:(BOOL)pressed source:(NSString *)source {
+    if (source.length == 0 || button < BUTTON_LEFT || button > BUTTON_X2) {
+        return;
+    }
+    @synchronized ([GPInputGate class]) {
+        [self gpEnsureStorage];
+        NSUInteger before = [self gpMouseCountLocked:button];
+        NSUInteger mask = [gpMouseMasksBySource[source] unsignedIntegerValue];
+        mask = pressed ? (mask | (1u << button)) : (mask & ~(1u << button));
+        if (mask == 0) {
+            [gpMouseMasksBySource removeObjectForKey:source];
+        } else {
+            gpMouseMasksBySource[source] = @(mask);
+        }
+        NSUInteger after = [self gpMouseCountLocked:button];
+        if (!gpGateEstablished) {
+            return; // replayed on establishment if still held
+        }
+        if (before == 0 && after > 0) {
+            LiSendMouseButtonEvent(BUTTON_ACTION_PRESS, button);
+        } else if (before > 0 && after == 0) {
+            LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, button);
+        }
+    }
+}
++ (NSUInteger)gpMouseMaskForSource:(NSString *)source {
+    @synchronized ([GPInputGate class]) {
+        [self gpEnsureStorage];
+        return [gpMouseMasksBySource[source ?: @""] unsignedIntegerValue];
+    }
+}
++ (void)gpReleaseMouseSource:(NSString *)source {
+    NSUInteger mask = [self gpMouseMaskForSource:source];
+    for (int button = BUTTON_LEFT; button <= BUTTON_X2; button++) {
+        if (mask & (1u << button)) {
+            [self gpMouseButton:button pressed:NO source:source];
+        }
+    }
+}
++ (void)gpReleaseMouseSourcesWithPrefix:(NSString *)prefix {
+    NSArray<NSString *> *sources;
+    @synchronized ([GPInputGate class]) {
+        [self gpEnsureStorage];
+        sources = [[gpMouseMasksBySource allKeys]
+            filteredArrayUsingPredicate:
+                [NSPredicate predicateWithFormat:@"SELF BEGINSWITH %@", prefix ?: @""]];
+    }
+    for (NSString *source in sources) {
+        [self gpReleaseMouseSource:source];
+    }
+}
++ (NSNumber *)gpKeyIdentity:(short)keycode {
+    return @((int)(keycode & 0x7FFF));
+}
++ (NSUInteger)gpKeyCountLocked:(NSNumber *)identity {
+    NSUInteger count = 0;
+    for (NSMutableSet<NSNumber *> *keys in [gpKeysBySource allValues]) {
+        if ([keys containsObject:identity]) {
+            count += 1;
+        }
+    }
+    return count;
+}
++ (void)gpSendKeyLocked:(NSDictionary *)spec down:(BOOL)down {
+    short keycode = (short)[spec[@"keycode"] intValue];
+    char modifier = (char)[spec[@"modifier"] intValue];
+    if ([spec[@"nonNormalized"] boolValue]) {
+        LiSendKeyboardEvent2(keycode, down ? KEY_ACTION_DOWN : KEY_ACTION_UP,
+                             modifier, SS_KBE_FLAG_NON_NORMALIZED);
+    } else {
+        LiSendKeyboardEvent(keycode, down ? KEY_ACTION_DOWN : KEY_ACTION_UP, modifier);
+    }
+}
++ (void)gpKey:(short)keycode down:(BOOL)down modifier:(char)modifier
+    nonNormalized:(BOOL)nonNormalized source:(NSString *)source {
+    if (source.length == 0 || (keycode & 0x7FFF) == 0) {
+        return;
+    }
+    @synchronized ([GPInputGate class]) {
+        [self gpEnsureStorage];
+        NSNumber *identity = [self gpKeyIdentity:keycode];
+        NSUInteger before = [self gpKeyCountLocked:identity];
+        NSMutableSet<NSNumber *> *keys = gpKeysBySource[source];
+        if (keys == nil) {
+            keys = [NSMutableSet set];
+            gpKeysBySource[source] = keys;
+        }
+        if (down) {
+            if (before == 0) {
+                gpKeySpecs[identity] = @{@"keycode": @(keycode),
+                                          @"modifier": @((int)modifier),
+                                          @"nonNormalized": @(nonNormalized)};
+            }
+            [keys addObject:identity];
+        } else {
+            [keys removeObject:identity];
+            if (keys.count == 0) {
+                [gpKeysBySource removeObjectForKey:source];
+            }
+        }
+        NSUInteger after = [self gpKeyCountLocked:identity];
+        if (!gpGateEstablished) {
+            if (after == 0) {
+                [gpKeySpecs removeObjectForKey:identity];
+            }
+            return;
+        }
+        if (before == 0 && after > 0) {
+            [self gpSendKeyLocked:gpKeySpecs[identity] down:YES];
+        } else if (before > 0 && after == 0) {
+            NSDictionary *spec = gpKeySpecs[identity]
+                ?: @{@"keycode": @(keycode), @"modifier": @((int)modifier),
+                     @"nonNormalized": @(nonNormalized)};
+            [self gpSendKeyLocked:spec down:NO];
+            [gpKeySpecs removeObjectForKey:identity];
+        }
+    }
+}
++ (void)gpReleaseKeySource:(NSString *)source {
+    NSArray<NSNumber *> *keys;
+    @synchronized ([GPInputGate class]) {
+        [self gpEnsureStorage];
+        keys = [gpKeysBySource[source ?: @""] allObjects];
+    }
+    for (NSNumber *identity in keys) {
+        [self gpKey:(short)[identity intValue] down:NO modifier:0
+            nonNormalized:NO source:source];
+    }
+}
++ (void)gpReplayHeldInputLocked {
+    if (!gpGateEstablished) {
+        return;
+    }
+    for (int button = BUTTON_LEFT; button <= BUTTON_X2; button++) {
+        if ([self gpMouseCountLocked:button] > 0) {
+            LiSendMouseButtonEvent(BUTTON_ACTION_PRESS, button);
+        }
+    }
+    // Deterministic order: modifiers (low VKs) before main keys
+    // is not guaranteed by value alone, so replay in identity
+    // order and rely on the host seeing the full held set.
+    for (NSNumber *identity in [[gpKeySpecs allKeys]
+             sortedArrayUsingSelector:@selector(compare:)]) {
+        if ([self gpKeyCountLocked:identity] > 0) {
+            [self gpSendKeyLocked:gpKeySpecs[identity] down:YES];
+        }
+    }
+}
++ (void)gpReplayHeldInput {
+    @synchronized ([GPInputGate class]) {
+        [self gpEnsureStorage];
+        [self gpReplayHeldInputLocked];
+    }
+}
+@end
+
 @implementation ControllerSupport {
     id _controllerConnectObserver;
     id _controllerDisconnectObserver;
@@ -78,6 +296,7 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
     char _controllerNumbers;
     bool _multiController;
     bool _swapABXYButtons;
+    NSUInteger _gpPausedGeneration; // Review-14 A-F4
 }
 
 // UPDATE_BUTTON_FLAG(controller, flag, pressed)
@@ -173,6 +392,7 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
                             }
                             controller.lastAccelSample = accelSample;
                             
+                            if (![GPInputGate gpIsEstablished]) return; // Review-14 A-F1
                             // Convert g to m/s^2
                             LiSendControllerMotionEvent((uint8_t)controllerNumber,
                                                         LI_MOTION_TYPE_ACCEL,
@@ -203,6 +423,7 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
                             }
                             controller.lastGyroSample = gyroSample;
                             
+                            if (![GPInputGate gpIsEstablished]) return; // Review-14 A-F1
                             // Convert rad/s to deg/s
                             LiSendControllerMotionEvent((uint8_t)controllerNumber,
                                                         LI_MOTION_TYPE_GYRO,
@@ -524,7 +745,9 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
                     // unknown; (uint8_t)(-100) sent 156%.
                     float gpLevel = controller.gamepad.battery.batteryLevel;
                     gpLevel = gpLevel < 0 ? 0 : (gpLevel > 1 ? 1 : gpLevel);
-                    LiSendControllerBatteryEvent(controller.playerIndex, batteryState, (uint8_t)(gpLevel * 100));
+                    if ([GPInputGate gpIsEstablished]) { // Review-14 A-F1
+                        LiSendControllerBatteryEvent(controller.playerIndex, batteryState, (uint8_t)(gpLevel * 100));
+                    }
                     
                     controller.lastBatteryState = controller.gamepad.battery.batteryState;
                     controller.lastBatteryLevel = controller.gamepad.battery.batteryLevel;
@@ -771,7 +994,10 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
 {
     controller_touch_context_t contexts[2] = { controller.primaryTouch, controller.secondaryTouch };
     for (int index = 0; index < 2; index++) {
-        if (controller.reportedArrival && (contexts[index].lastX || contexts[index].lastY)) {
+        // Review-14 A-F6: old cleanup must not UP a touch the
+        // new stream re-announced; owner + established gate.
+        if ([GPInputGate gpIsOwner:self] && [GPInputGate gpIsEstablished]
+            && controller.reportedArrival && (contexts[index].lastX || contexts[index].lastY)) {
             float normalizedX = (1.0f + contexts[index].lastX) * 0.5f;
             float normalizedY = 1.0f - (1.0f + contexts[index].lastY) * 0.5f;
             LiSendControllerTouchEvent(controller.playerIndex, LI_TOUCH_EVENT_UP, index, normalizedX, normalizedY, 1.0f);
@@ -789,7 +1015,7 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
     // playerIndex 0) corrupts player 0. Returning before the
     // context update means a touch still held when arrival
     // lands generates its DOWN then.
-    if (controller == nil || touch == nil || !controller.reportedArrival) {
+    if (controller == nil || touch == nil || !controller.reportedArrival || ![GPInputGate gpIsEstablished]) { // Review-14 A-F1
         return;
     }
     controller_touch_context_t context = index == 0 ? controller.primaryTouch : controller.secondaryTouch;
@@ -951,15 +1177,25 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
                 if (limeController == nil) {
                     return; // Review-9 A-M1: unassigned pad
                 }
-
-                // Get off the main thread
+                // Review-14 A-F4: generation-stamp the synthetic
+                // press. A second pause press during the 100 ms
+                // hold, a disconnect, or cleanup/restart must not
+                // let this block's release clear the newer press
+                // (or fire into the next stream).
+                NSUInteger generation = ++self->_gpPausedGeneration;
+                id owner = self;
                 dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
+                    if (generation != self->_gpPausedGeneration
+                        || ![GPInputGate gpIsOwner:owner]) {
+                        return;
+                    }
                     [self setButtonFlag:limeController flags:PLAY_FLAG];
                     [self updateFinished:limeController];
-                    
-                    // Pause for 100 ms
                     usleep(100 * 1000);
-                    
+                    if (generation != self->_gpPausedGeneration
+                        || ![GPInputGate gpIsOwner:owner]) {
+                        return;
+                    }
                     [self clearButtonFlag:limeController flags:PLAY_FLAG];
                     [self updateFinished:limeController];
                 });
@@ -1087,27 +1323,18 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
 // Review-9 A-L3: send a mouse button event and remember what
 // this mouse currently holds down.
 -(void) gpSendMouseButton:(int)button pressed:(BOOL)pressed forMouse:(GCMouse*)mouse API_AVAILABLE(ios(14.0)) {
-    if (mouse == nil) {
-        LiSendMouseButtonEvent(pressed ? BUTTON_ACTION_PRESS : BUTTON_ACTION_RELEASE, button);
-        return;
+    // Review-14 A-F1/F7: gate + refcount across every mouse
+    // source; the associated mask stays as this mouse's record
+    // for unregister, the gate source is device-stable.
+    NSString *source = mouse != nil
+        ? [NSString stringWithFormat:@"gcmouse:%p", mouse] : @"gcmouse:nil";
+    if (mouse != nil) {
+        NSUInteger mask = [objc_getAssociatedObject(mouse, GPMousePressedMaskKey) unsignedIntegerValue];
+        mask = pressed ? (mask | (1u << button)) : (mask & ~(1u << button));
+        objc_setAssociatedObject(mouse, GPMousePressedMaskKey, @(mask),
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
-    NSUInteger mask = [objc_getAssociatedObject(mouse, GPMousePressedMaskKey) unsignedIntegerValue];
-    if (pressed) {
-        mask |= (1u << button);
-    } else {
-        mask &= ~(1u << button);
-    }
-    objc_setAssociatedObject(mouse, GPMousePressedMaskKey, @(mask),
-                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    // Review-13 A1: before this stream's connection exists the
-    // event would land on the previous stream's host (restart
-    // swap) or into the void; the mask is replayed at
-    // connectionEstablished, and a release before then simply
-    // clears the mask so nothing replays.
-    if (!_gpConnectionEstablished) {
-        return;
-    }
-    LiSendMouseButtonEvent(pressed ? BUTTON_ACTION_PRESS : BUTTON_ACTION_RELEASE, button);
+    [GPInputGate gpMouseButton:button pressed:pressed source:source];
 }
 
 -(void) unregisterMouseCallbacks:(GCMouse*)mouse API_AVAILABLE(ios(14.0)) {
@@ -1121,12 +1348,8 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
     // button held never sends the release; send it now. Only
     // when this instance still owns the handlers — in a restart
     // swap the new stream's handler will see the real release.
-    NSUInteger pressedMask = [objc_getAssociatedObject(mouse, GPMousePressedMaskKey) unsignedIntegerValue];
-    for (int button = BUTTON_LEFT; button <= BUTTON_X2; button++) {
-        if (pressedMask & (1u << button)) {
-            LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, button);
-        }
-    }
+    [GPInputGate gpReleaseMouseSource:
+        [NSString stringWithFormat:@"gcmouse:%p", mouse]]; // Review-14 A-F7
     objc_setAssociatedObject(mouse, GPMousePressedMaskKey, nil,
                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(mouse, GPControllerSupportOwnerKey, nil,
@@ -1158,6 +1381,7 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
     // retain the mouse that (transitively) retains them.
     __weak GCMouse* weakMouse = mouse;
     mouse.mouseInput.mouseMovedHandler = ^(GCMouseInput * _Nonnull mouse, float deltaX, float deltaY) {
+        if (![GPInputGate gpIsEstablished]) return; // Review-14 A-F1
         self->accumulatedDeltaX += deltaX / MOUSE_SPEED_DIVISOR;
         self->accumulatedDeltaY += -deltaY / MOUSE_SPEED_DIVISOR;
         
@@ -1223,6 +1447,7 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
     // GCMouse for mice, so we will have to just use it and hope for the best.
 #if TARGET_OS_TV
     mouse.mouseInput.scroll.xAxis.valueChangedHandler = ^(GCControllerAxisInput * _Nonnull axis, float value) {
+        if (![GPInputGate gpIsEstablished]) return; // Review-14 A-F1
         self->accumulatedScrollX += value;
         
         short truncatedScrollX = (short)self->accumulatedScrollX;
@@ -1235,6 +1460,7 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
         }
     };
     mouse.mouseInput.scroll.yAxis.valueChangedHandler = ^(GCControllerAxisInput * _Nonnull axis, float value) {
+        if (![GPInputGate gpIsEstablished]) return; // Review-14 A-F1
         self->accumulatedScrollY += value;
         
         short truncatedScrollY = (short)self->accumulatedScrollY;
@@ -1315,7 +1541,9 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
         // controls' cleared-state event (A3) cannot resurrect it.
         // Review-10 A-L4: clear player 0's state but keep the
         // real active mask — mask 0 also wiped player 1+.
-        LiSendMultiControllerEvent(0, [self getActiveGamepadMask], 0, 0, 0, 0, 0, 0, 0);
+        if ([GPInputGate gpIsEstablished]) { // Review-14 A-F1
+            LiSendMultiControllerEvent(0, [self getActiveGamepadMask], 0, 0, 0, 0, 0, 0, 0);
+        }
     }
 }
 
@@ -1467,6 +1695,7 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
     // here; a previous stream's late cleanup must not release
     // keys this stream is about to replay (restart swap).
     [KeyboardSupport gpClaimHeldKeys:self];
+    [GPInputGate gpClaimOwner:self]; // Review-14 A-F1/F2
 
     DataManager* dataMan = [[DataManager alloc] init];
     TemporarySettings* gpSettings = [dataMan getSettings];
@@ -1558,6 +1787,7 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
             }
         }
         if (limeController) {
+            self->_gpPausedGeneration += 1; // Review-14 A-F4
             // Stop haptics on this controller
             [self cleanupControllerHaptics:limeController];
             
@@ -1675,7 +1905,7 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
             // before the connection existed) go out now if
             // the connection is already up.
             if (self->_gpConnectionEstablished) {
-                [KeyboardSupport gpResendHeldKeys];
+                [GPInputGate gpReplayHeldInput]; // Review-14 A-F1
             }
             // Re-evaluate the on-screen control mode
             [self updateAutoOnScreenControlMode];
@@ -1698,6 +1928,7 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
 -(void) connectionEstablished
 {
     _gpConnectionEstablished = YES;
+    [GPInputGate gpSetEstablished:YES owner:self]; // Review-14 A-F1: replays held mouse/keys
     // Review-9 A-M2: this connection is a new host session
     // (restart swap / reconnect), so every arrival must be
     // reported to it afresh — a reportedArrival latched
@@ -1741,24 +1972,8 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
         }
     }
 
-    // Review-12 A-L3: mouse buttons / keys pressed before the
-    // connection existed were sent into the void and never
-    // re-sent, so a held button did nothing until re-pressed.
-    // Replay the tracked masks now that the host is listening.
-    if (@available(iOS 14.0, tvOS 14.0, *)) {
-        for (GCMouse* mouse in [_registeredMice copy]) {
-            if (objc_getAssociatedObject(mouse, GPControllerSupportOwnerKey) != self) {
-                continue;
-            }
-            NSUInteger pressedMask = [objc_getAssociatedObject(mouse, GPMousePressedMaskKey) unsignedIntegerValue];
-            for (int button = BUTTON_LEFT; button <= BUTTON_X2; button++) {
-                if (pressedMask & (1u << button)) {
-                    LiSendMouseButtonEvent(BUTTON_ACTION_PRESS, button);
-                }
-            }
-        }
-    }
-    [KeyboardSupport gpResendHeldKeys];
+    // Review-14 A-F1/F2: held mouse buttons/keys (every source)
+    // were replayed by the gate when it was set established.
 }
 
 // Review-3 A10: keep _oscEnabled in step with the level actually
@@ -1794,11 +2009,13 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
 
 -(void) cleanup
 {
+    _gpPausedGeneration += 1; // Review-14 A-F4: retire paused presses
     // Review-13 A2: release + clear held keys this stream
     // owns (ownership-guarded: a restart swap's new stream
     // has already claimed the set, and its keys must not be
     // released by this late cleanup).
     [KeyboardSupport gpReleaseHeldKeysIfOwnedBy:self];
+    [GPInputGate gpSetEstablished:NO owner:self]; // Review-14 A-F1 (owner-guarded)
     _gpConnectionEstablished = NO;
     [[NSNotificationCenter defaultCenter] removeObserver:_controllerConnectObserver];
     [[NSNotificationCenter defaultCenter] removeObserver:_controllerDisconnectObserver];

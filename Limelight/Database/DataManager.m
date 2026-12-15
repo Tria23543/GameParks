@@ -56,7 +56,7 @@
     return uid;
 }
 
-- (void) saveSettingsWithBitrate:(NSInteger)bitrate
+- (BOOL) saveSettingsWithBitrate:(NSInteger)bitrate
                        framerate:(NSInteger)framerate
                           height:(NSInteger)height
                            width:(NSInteger)width
@@ -72,7 +72,7 @@
                   btMouseSupport:(BOOL)btMouseSupport
                absoluteTouchMode:(BOOL)absoluteTouchMode
                     statsOverlay:(BOOL)statsOverlay {
-    
+    __block BOOL gpSaved = NO; // Review-14 B-F7
     [_managedObjectContext performBlockAndWait:^{
         Settings* settingsToSave = [self retrieveSettings];
         if (settingsToSave == nil) {
@@ -102,9 +102,10 @@
         settingsToSave.btMouseSupport = btMouseSupport;
         settingsToSave.absoluteTouchMode = absoluteTouchMode;
         settingsToSave.statsOverlay = statsOverlay;
-        
-        [self saveData];
+
+        gpSaved = [self saveData];
     }];
+    return gpSaved;
 }
 
 - (void) updateHost:(TemporaryHost *)host {
@@ -279,13 +280,17 @@
     }];
 }
 
-- (void) saveData {
-    NSError* error;
+- (BOOL) saveData { // Review-14 B-F7: success is reportable
+    NSError* error = nil;
+    BOOL ok = YES;
     if ([_managedObjectContext hasChanges] && ![_managedObjectContext save:&error]) {
         Log(LOG_E, @"Unable to save hosts to database: %@", error);
+        ok = NO;
     }
-
-    [_appDelegate saveContext];
+    if (![_appDelegate saveContext]) {
+        ok = NO;
+    }
+    return ok;
 }
 
 - (NSArray*) getHosts {
@@ -371,7 +376,15 @@
         Log(LOG_E, @"DataManager: fetch of %@ failed: %@", entityName, error);
         return nil;
     }
-    return fetchedRecords;
+    // Review-14 B-F12: deterministic order (objectID URI) so
+    // duplicate Host/App/Settings keeper selection is the same
+    // record every launch — unsorted fetch order flip-flopped
+    // which duplicate's cert/address/settings won.
+    return [fetchedRecords sortedArrayUsingComparator:
+        ^NSComparisonResult(NSManagedObject *a, NSManagedObject *b) {
+            return [[[a objectID] URIRepresentation] absoluteString]
+                compare:[[[b objectID] URIRepresentation] absoluteString]];
+        }];
 }
 
 @end

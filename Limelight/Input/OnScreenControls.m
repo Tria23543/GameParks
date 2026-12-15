@@ -91,6 +91,13 @@
     BOOL _rsTapDragged;
     NSUInteger _gpPulseGenerationL;
     NSUInteger _gpPulseGenerationR;
+    // Review-14 A-F5/F7: per-touch button/trigger ownership.
+    // Two fingers on one button: lifting either used to clear
+    // it while the other still held. Flags are recomputed from
+    // every live touch (+ L3/R3 latch + pulse) on each change.
+    NSMutableDictionary<NSValue *, NSNumber *> *_gpTouchFlags;
+    NSMutableDictionary<NSValue *, NSNumber *> *_gpTouchTriggers;
+    int _gpPulseFlags;
 }
 
 static const float EDGE_WIDTH = .05;
@@ -140,6 +147,8 @@ static float L3_Y;
     _controllerSupport = controllerSupport;
     _controller = [controllerSupport getOscController];
     _deadTouches = [[NSMutableArray alloc] init];
+    _gpTouchFlags = [NSMutableDictionary dictionary];
+    _gpTouchTriggers = [NSMutableDictionary dictionary];
     _swapABXY = streamConfig.swapABXYButtons;
     
     _iPad = ([UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPad);
@@ -223,6 +232,9 @@ static float L3_Y;
     // cleared-state event that could resurrect the gamepad.
     if (level == OnScreenControlsLevelOff) {
         [self gpInvalidatePulseTimers];
+        [_gpTouchFlags removeAllObjects];
+        [_gpTouchTriggers removeAllObjects];
+        _gpPulseFlags = 0;
         if (!_visible) {
             [_controllerSupport clearButtonFlag:_controller
                                           flags:A_FLAG | B_FLAG | X_FLAG | Y_FLAG
@@ -247,6 +259,10 @@ static float L3_Y;
 - (void) gpInvalidatePulseTimers {
     _gpPulseGenerationL++;
     _gpPulseGenerationR++;
+    if (_gpPulseFlags != 0) {
+        _gpPulseFlags = 0;
+        [self gpRecomputeButtonFlags];
+    }
 }
 
 - (OnScreenControlsLevel) getLevel {
@@ -324,6 +340,9 @@ static float L3_Y;
 - (void) updateControls {
     _gpPulseGenerationL++;
     _gpPulseGenerationR++;
+    [_gpTouchFlags removeAllObjects]; // Review-14 A-F7
+    [_gpTouchTriggers removeAllObjects];
+    _gpPulseFlags = 0;
     // Review-3 A3: a layout/level change resets ALL input state, so a
     // button/stick/trigger held across it cannot stick on the host.
     // The cleared state is sent once below — but only when something
@@ -957,10 +976,54 @@ static float L3_Y;
 
 // v2.28: stick-centre quick tap = momentary LS/RS press with a
 // visual sink (green ring, LS/RS label) while it pulses.
+- (void)gpRecomputeButtonFlags {
+    int aggregate = _gpPulseFlags;
+    for (NSNumber *flag in [_gpTouchFlags allValues]) {
+        aggregate |= [flag intValue];
+    }
+    if (l3Set) aggregate |= LS_CLK_FLAG;
+    if (r3Set) aggregate |= RS_CLK_FLAG;
+    [_controllerSupport clearButtonFlag:_controller
+        flags:A_FLAG | B_FLAG | X_FLAG | Y_FLAG | UP_FLAG | DOWN_FLAG
+            | LEFT_FLAG | RIGHT_FLAG | LB_FLAG | RB_FLAG | PLAY_FLAG
+            | BACK_FLAG | LS_CLK_FLAG | RS_CLK_FLAG];
+    if (aggregate != 0) {
+        [_controllerSupport setButtonFlag:_controller flags:aggregate];
+    }
+    BOOL leftTrigger = NO, rightTrigger = NO;
+    for (NSNumber *side in [_gpTouchTriggers allValues]) {
+        if ([side intValue] == 0) leftTrigger = YES; else rightTrigger = YES;
+    }
+    [_controllerSupport updateTriggers:_controller
+                                  left:leftTrigger ? 0xFF : 0
+                                 right:rightTrigger ? 0xFF : 0];
+}
+- (void)gpTouchFlag:(UITouch *)touch flag:(int)flag {
+    NSValue *key = [NSValue valueWithPointer:(__bridge const void *)touch];
+    if (flag != 0) {
+        _gpTouchFlags[key] = @(flag);
+    } else {
+        [_gpTouchFlags removeObjectForKey:key];
+    }
+    [self gpRecomputeButtonFlags];
+}
+- (void)gpClearTouch:(UITouch *)touch {
+    NSValue *key = [NSValue valueWithPointer:(__bridge const void *)touch];
+    [_gpTouchFlags removeObjectForKey:key];
+    [_gpTouchTriggers removeObjectForKey:key];
+    [self gpRecomputeButtonFlags];
+}
+- (void)gpTouchTrigger:(UITouch *)touch side:(int)side {
+    NSValue *key = [NSValue valueWithPointer:(__bridge const void *)touch];
+    _gpTouchTriggers[key] = @(side);
+    [self gpRecomputeButtonFlags];
+}
+
 - (void) gpPulseStickClick:(BOOL)left {
     CALayer* stick = left ? _leftStick : _rightStick;
     int flag = left ? LS_CLK_FLAG : RS_CLK_FLAG;
-    [_controllerSupport setButtonFlag:_controller flags:flag];
+    _gpPulseFlags |= flag;
+    [self gpRecomputeButtonFlags];
     [_controllerSupport updateFinished:_controller];
     stick.contents = (id) [UIImage imageNamed:(left ? @"GpFrostStickLS" : @"GpFrostStickRS")].CGImage;
     stick.borderColor = [UIColor colorWithRed:60.f/255 green:220.f/255 blue:90.f/255 alpha:1.f].CGColor;
@@ -978,7 +1041,8 @@ static float L3_Y;
         if (generation != (left ? _gpPulseGenerationL : _gpPulseGenerationR)) {
             return;
         }
-        [support clearButtonFlag:controller flags:flag];
+        self->_gpPulseFlags &= ~flag;
+        [self gpRecomputeButtonFlags];
         [support updateFinished:controller];
         stick.contents = (id) [UIImage imageNamed:(left ? @"GpFrostStickL" : @"GpFrostStickR")].CGImage;
         stick.borderWidth = 0.0f;
@@ -1015,6 +1079,16 @@ static float L3_Y;
     *slot = touch;
 }
 
+// Review-14 A-F5: d-pad takeover clears the previous finger's
+// direction — UP from finger one plus DOWN from finger two was
+// sent as both until a move/up happened to clear them.
+- (void)gpClaimDpadSlot:(UITouch *)touch {
+    if (_dpadTouch != nil && _dpadTouch != touch) {
+        [self gpTouchFlag:_dpadTouch flag:0];
+    }
+    [self gpClaimDpadSlot:touch];
+}
+
 - (BOOL) gpHandleFrostedClusterTouch:(UITouch*)touch location:(CGPoint)loc {
     if (!_visible) {
         return NO;
@@ -1024,7 +1098,7 @@ static float L3_Y;
         CALayer* layer = [self gpNearestLayer:@[_aButton, _bButton, _xButton, _yButton] point:loc];
         int flag = (layer == _aButton) ? A_FLAG : (layer == _bButton) ? B_FLAG :
                    (layer == _xButton) ? X_FLAG : Y_FLAG;
-        [_controllerSupport setButtonFlag:_controller flags:flag];
+        [self gpTouchFlag:touch flag:flag];
         [self gpSetPressed:layer pressed:YES];
         if (layer == _aButton) [self gpClaimSlot:&_aTouch touch:touch];
         else if (layer == _bButton) [self gpClaimSlot:&_bTouch touch:touch];
@@ -1037,9 +1111,9 @@ static float L3_Y;
         CALayer* layer = [self gpNearestLayer:@[_upButton, _downButton, _leftButton, _rightButton] point:loc];
         int flag = (layer == _upButton) ? UP_FLAG : (layer == _downButton) ? DOWN_FLAG :
                    (layer == _leftButton) ? LEFT_FLAG : RIGHT_FLAG;
-        [_controllerSupport setButtonFlag:_controller flags:flag];
+        [self gpClaimDpadSlot:touch];
+        [self gpTouchFlag:touch flag:flag];
         [self gpSetPressed:layer pressed:YES];
-        [self gpClaimSlot:&_dpadTouch touch:touch];
         return YES;
     }
     return NO;
@@ -1102,8 +1176,7 @@ static float L3_Y;
             
             updated = true;
         } else if (touch == _dpadTouch) {
-            [_controllerSupport clearButtonFlag:_controller
-                                          flags:UP_FLAG | DOWN_FLAG | LEFT_FLAG | RIGHT_FLAG];
+            [self gpTouchFlag:touch flag:0]; // Review-14 A-F5/F7
             updated = true;
             
             // Allow the user to slide their finger to another d-pad button
@@ -1120,19 +1193,19 @@ static float L3_Y;
             }
             if (dpadLayer == _upButton || (![self gpFrosted] && [_upButton.presentationLayer hitTest:touchLocation])) {
                 [self gpSetPressed:_upButton pressed:YES];
-                [_controllerSupport setButtonFlag:_controller flags:UP_FLAG];
+                [self gpTouchFlag:touch flag:UP_FLAG];
                 updated = true;
             } else if (dpadLayer == _downButton || (![self gpFrosted] && [_downButton.presentationLayer hitTest:touchLocation])) {
                 [self gpSetPressed:_downButton pressed:YES];
-                [_controllerSupport setButtonFlag:_controller flags:DOWN_FLAG];
+                [self gpTouchFlag:touch flag:DOWN_FLAG];
                 updated = true;
             } else if (dpadLayer == _leftButton || (![self gpFrosted] && [_leftButton.presentationLayer hitTest:touchLocation])) {
                 [self gpSetPressed:_leftButton pressed:YES];
-                [_controllerSupport setButtonFlag:_controller flags:LEFT_FLAG];
+                [self gpTouchFlag:touch flag:LEFT_FLAG];
                 updated = true;
             } else if (dpadLayer == _rightButton || (![self gpFrosted] && [_rightButton.presentationLayer hitTest:touchLocation])) {
                 [self gpSetPressed:_rightButton pressed:YES];
-                [_controllerSupport setButtonFlag:_controller flags:RIGHT_FLAG];
+                [self gpTouchFlag:touch flag:RIGHT_FLAG];
                 updated = true;
             }
             
@@ -1186,95 +1259,85 @@ static float L3_Y;
         if ([self gpFrosted] && [self gpHandleFrostedClusterTouch:touch location:touchLocation]) {
             touchUpdated = true;
         } else if (_aButton.superlayer != nil && [_aButton.presentationLayer hitTest:touchLocation]) {
-            [_controllerSupport setButtonFlag:_controller flags:A_FLAG];
+            [self gpTouchFlag:touch flag:A_FLAG];
             [self gpSetPressed:_aButton pressed:YES];
             [self gpClaimSlot:&_aTouch touch:touch];
             touchUpdated = true;
         } else if (_bButton.superlayer != nil && [_bButton.presentationLayer hitTest:touchLocation]) {
-            [_controllerSupport setButtonFlag:_controller flags:B_FLAG];
+            [self gpTouchFlag:touch flag:B_FLAG];
             [self gpSetPressed:_bButton pressed:YES];
             [self gpClaimSlot:&_bTouch touch:touch];
             touchUpdated = true;
         } else if (_xButton.superlayer != nil && [_xButton.presentationLayer hitTest:touchLocation]) {
-            [_controllerSupport setButtonFlag:_controller flags:X_FLAG];
+            [self gpTouchFlag:touch flag:X_FLAG];
             [self gpSetPressed:_xButton pressed:YES];
             [self gpClaimSlot:&_xTouch touch:touch];
             touchUpdated = true;
         } else if (_yButton.superlayer != nil && [_yButton.presentationLayer hitTest:touchLocation]) {
-            [_controllerSupport setButtonFlag:_controller flags:Y_FLAG];
+            [self gpTouchFlag:touch flag:Y_FLAG];
             [self gpSetPressed:_yButton pressed:YES];
             [self gpClaimSlot:&_yTouch touch:touch];
             touchUpdated = true;
         } else if (_upButton.superlayer != nil && [_upButton.presentationLayer hitTest:touchLocation]) {
-            [_controllerSupport setButtonFlag:_controller flags:UP_FLAG];
+            [self gpTouchFlag:touch flag:UP_FLAG];
             [self gpSetPressed:_upButton pressed:YES];
-            [self gpClaimSlot:&_dpadTouch touch:touch];
+            [self gpClaimDpadSlot:touch];
             touchUpdated = true;
         } else if (_downButton.superlayer != nil && [_downButton.presentationLayer hitTest:touchLocation]) {
-            [_controllerSupport setButtonFlag:_controller flags:DOWN_FLAG];
+            [self gpTouchFlag:touch flag:DOWN_FLAG];
             [self gpSetPressed:_downButton pressed:YES];
-            [self gpClaimSlot:&_dpadTouch touch:touch];
+            [self gpClaimDpadSlot:touch];
             touchUpdated = true;
         } else if (_leftButton.superlayer != nil && [_leftButton.presentationLayer hitTest:touchLocation]) {
-            [_controllerSupport setButtonFlag:_controller flags:LEFT_FLAG];
+            [self gpTouchFlag:touch flag:LEFT_FLAG];
             [self gpSetPressed:_leftButton pressed:YES];
-            [self gpClaimSlot:&_dpadTouch touch:touch];
+            [self gpClaimDpadSlot:touch];
             touchUpdated = true;
         } else if (_rightButton.superlayer != nil && [_rightButton.presentationLayer hitTest:touchLocation]) {
-            [_controllerSupport setButtonFlag:_controller flags:RIGHT_FLAG];
+            [self gpTouchFlag:touch flag:RIGHT_FLAG];
             [self gpSetPressed:_rightButton pressed:YES];
-            [self gpClaimSlot:&_dpadTouch touch:touch];
+            [self gpClaimDpadSlot:touch];
             touchUpdated = true;
         } else if (_startButton.superlayer != nil && [_startButton.presentationLayer hitTest:touchLocation]) {
-            [_controllerSupport setButtonFlag:_controller flags:PLAY_FLAG];
+            [self gpTouchFlag:touch flag:PLAY_FLAG];
             [self gpSetPressed:_startButton pressed:YES];
             [self gpClaimSlot:&_startTouch touch:touch];
             touchUpdated = true;
         } else if (_selectButton.superlayer != nil && [_selectButton.presentationLayer hitTest:touchLocation]) {
-            [_controllerSupport setButtonFlag:_controller flags:BACK_FLAG];
+            [self gpTouchFlag:touch flag:BACK_FLAG];
             [self gpSetPressed:_selectButton pressed:YES];
             [self gpClaimSlot:&_selectTouch touch:touch];
             touchUpdated = true;
         } else if (_l1Button.superlayer != nil && [_l1Button.presentationLayer hitTest:touchLocation]) {
-            [_controllerSupport setButtonFlag:_controller flags:LB_FLAG];
+            [self gpTouchFlag:touch flag:LB_FLAG];
             [self gpSetPressed:_l1Button pressed:YES];
             [self gpClaimSlot:&_l1Touch touch:touch];
             touchUpdated = true;
         } else if (_r1Button.superlayer != nil && [_r1Button.presentationLayer hitTest:touchLocation]) {
-            [_controllerSupport setButtonFlag:_controller flags:RB_FLAG];
+            [self gpTouchFlag:touch flag:RB_FLAG];
             [self gpSetPressed:_r1Button pressed:YES];
             [self gpClaimSlot:&_r1Touch touch:touch];
             touchUpdated = true;
         } else if (_l2Button.superlayer != nil && [_l2Button.presentationLayer hitTest:touchLocation]) {
-            [_controllerSupport updateLeftTrigger:_controller left:0xFF];
+            [self gpTouchTrigger:touch side:0];
             [self gpSetPressed:_l2Button pressed:YES];
             [self gpClaimSlot:&_l2Touch touch:touch];
             touchUpdated = true;
         } else if (_r2Button.superlayer != nil && [_r2Button.presentationLayer hitTest:touchLocation]) {
-            [_controllerSupport updateRightTrigger:_controller right:0xFF];
+            [self gpTouchTrigger:touch side:1];
             [self gpSetPressed:_r2Button pressed:YES];
             [self gpClaimSlot:&_r2Touch touch:touch];
             touchUpdated = true;
         } else if (_l3Button.superlayer != nil && [_l3Button.presentationLayer hitTest:touchLocation]) {
-            if (l3Set) {
-                [_controllerSupport clearButtonFlag:_controller flags:LS_CLK_FLAG];
-                _l3Button.borderWidth = 0.0f;
-            } else {
-                [_controllerSupport setButtonFlag:_controller flags:LS_CLK_FLAG];
-                _l3Button.borderWidth = 2.0f;
-            }
             l3Set = !l3Set;
+            _l3Button.borderWidth = l3Set ? 2.0f : 0.0f;
+            [self gpRecomputeButtonFlags]; // Review-14 A-F7 latch is a source
             [self gpClaimSlot:&_l3Touch touch:touch];
             touchUpdated = true;
         } else if (_r3Button.superlayer != nil && [_r3Button.presentationLayer hitTest:touchLocation]) {
-            if (r3Set) {
-                [_controllerSupport clearButtonFlag:_controller flags:RS_CLK_FLAG];
-                _r3Button.borderWidth = 0.0f;
-            } else {
-                [_controllerSupport setButtonFlag:_controller flags:RS_CLK_FLAG];
-                _r3Button.borderWidth = 2.0f;
-            }
             r3Set = !r3Set;
+            _r3Button.borderWidth = r3Set ? 2.0f : 0.0f;
+            [self gpRecomputeButtonFlags];
             [self gpClaimSlot:&_r3Touch touch:touch];
             touchUpdated = true;
         } else if (_leftStick.superlayer != nil && ([_leftStick.presentationLayer hitTest:touchLocation] ||
@@ -1287,7 +1350,7 @@ static float L3_Y;
                 // Use (-) modifier to conversion since receiver is earlier than now
                 double l3TouchTime = [l3TouchStart timeIntervalSinceNow] * -1000.0;
                 if (l3TouchTime < STICK_CLICK_RATE) {
-                    [_controllerSupport setButtonFlag:_controller flags:LS_CLK_FLAG];
+                    [self gpTouchFlag:touch flag:LS_CLK_FLAG];
                     touchUpdated = true;
                 }
             }
@@ -1307,7 +1370,7 @@ static float L3_Y;
                 // Use (-) modifier to conversion since receiver is earlier than now
                 double r3TouchTime = [r3TouchStart timeIntervalSinceNow] * -1000.0;
                 if (r3TouchTime < STICK_CLICK_RATE) {
-                    [_controllerSupport setButtonFlag:_controller flags:RS_CLK_FLAG];
+                    [self gpTouchFlag:touch flag:RS_CLK_FLAG];
                     touchUpdated = true;
                 }
             }
@@ -1338,22 +1401,22 @@ static float L3_Y;
     for (UITouch* touch in touches) {
         if (touch == _aTouch) {
             [self gpSetPressed:_aButton pressed:NO];
-            [_controllerSupport clearButtonFlag:_controller flags:A_FLAG];
+            [self gpClearTouch:touch];
             _aTouch = nil;
             updated = true;
         } else if (touch == _bTouch) {
             [self gpSetPressed:_bButton pressed:NO];
-            [_controllerSupport clearButtonFlag:_controller flags:B_FLAG];
+            [self gpClearTouch:touch];
             _bTouch = nil;
             updated = true;
         } else if (touch == _xTouch) {
             [self gpSetPressed:_xButton pressed:NO];
-            [_controllerSupport clearButtonFlag:_controller flags:X_FLAG];
+            [self gpClearTouch:touch];
             _xTouch = nil;
             updated = true;
         } else if (touch == _yTouch) {
             [self gpSetPressed:_yButton pressed:NO];
-            [_controllerSupport clearButtonFlag:_controller flags:Y_FLAG];
+            [self gpClearTouch:touch];
             _yTouch = nil;
             updated = true;
         } else if (touch == _dpadTouch) {
@@ -1361,47 +1424,44 @@ static float L3_Y;
             [self gpSetPressed:_downButton pressed:NO];
             [self gpSetPressed:_leftButton pressed:NO];
             [self gpSetPressed:_rightButton pressed:NO];
-            [_controllerSupport clearButtonFlag:_controller
-                                          flags:UP_FLAG | DOWN_FLAG | LEFT_FLAG | RIGHT_FLAG];
+            [self gpClearTouch:touch];
             _dpadTouch = nil;
             updated = true;
         } else if (touch == _startTouch) {
             [self gpSetPressed:_startButton pressed:NO];
-            [_controllerSupport clearButtonFlag:_controller flags:PLAY_FLAG];
+            [self gpClearTouch:touch];
             _startTouch = nil;
             updated = true;
         } else if (touch == _selectTouch) {
             [self gpSetPressed:_selectButton pressed:NO];
-            [_controllerSupport clearButtonFlag:_controller flags:BACK_FLAG];
+            [self gpClearTouch:touch];
             _selectTouch = nil;
             updated = true;
         } else if (touch == _l1Touch) {
             [self gpSetPressed:_l1Button pressed:NO];
-            [_controllerSupport clearButtonFlag:_controller flags:LB_FLAG];
+            [self gpClearTouch:touch];
             _l1Touch = nil;
             updated = true;
         } else if (touch == _r1Touch) {
             [self gpSetPressed:_r1Button pressed:NO];
-            [_controllerSupport clearButtonFlag:_controller flags:RB_FLAG];
+            [self gpClearTouch:touch];
             _r1Touch = nil;
             updated = true;
         } else if (touch == _l2Touch) {
             [self gpSetPressed:_l2Button pressed:NO];
-            [_controllerSupport updateLeftTrigger:_controller left:0];
+            [self gpClearTouch:touch];
             _l2Touch = nil;
             updated = true;
         } else if (touch == _r2Touch) {
             [self gpSetPressed:_r2Button pressed:NO];
-            [_controllerSupport updateRightTrigger:_controller right:0];
+            [self gpClearTouch:touch];
             _r2Touch = nil;
             updated = true;
         } else if (touch == _lsTouch) {
             _leftStick.frame = CGRectMake(LS_CENTER_X - STICK_INNER_SIZE / 2, LS_CENTER_Y - STICK_INNER_SIZE / 2, STICK_INNER_SIZE, STICK_INNER_SIZE);
             [_controllerSupport updateLeftStick:_controller x:0 y:0];
             // Review-3 A6: a latched LS (l3Set) survives stick-up.
-            if (!l3Set) {
-                [_controllerSupport clearButtonFlag:_controller flags:LS_CLK_FLAG];
-            }
+            [self gpClearTouch:touch]; // Review-14 A-F7 (latch survives via recompute)
             // Review-3 A7: a cancelled touch neither arms the
             // double-tap window nor pulses.
             l3TouchStart = cancelled ? nil : [NSDate date];
@@ -1418,9 +1478,7 @@ static float L3_Y;
         } else if (touch == _rsTouch) {
             _rightStick.frame = CGRectMake(RS_CENTER_X - STICK_INNER_SIZE / 2, RS_CENTER_Y - STICK_INNER_SIZE / 2, STICK_INNER_SIZE, STICK_INNER_SIZE);
             [_controllerSupport updateRightStick:_controller x:0 y:0];
-            if (!r3Set) {
-                [_controllerSupport clearButtonFlag:_controller flags:RS_CLK_FLAG];
-            }
+            [self gpClearTouch:touch];
             r3TouchStart = cancelled ? nil : [NSDate date];
             if (!cancelled && [self gpFrosted] && !_rsTapDragged && _rsTapStartDate != nil &&
                 [_rsTapStartDate timeIntervalSinceNow] * -1000.0 < 250 &&
@@ -1441,6 +1499,7 @@ static float L3_Y;
         }
         if ([_deadTouches containsObject:touch]) {
             [_deadTouches removeObject:touch];
+            [self gpClearTouch:touch]; // Review-14 A-F7 parked finger
             updated = true;
         }
     }

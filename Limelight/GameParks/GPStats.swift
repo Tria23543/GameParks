@@ -33,6 +33,27 @@ struct GPSessionRecord {
 }
 
 final class GPStats {
+    // Review-14 B-F15: corrupt-persistence clamps. NaN/infinite/
+    // negative/huge durations, bitrates, timestamps and
+    // aggregates reached formatting (Int overflow) and totals.
+    static func clampDuration(_ value: Double) -> TimeInterval {
+        guard value.isFinite else { return 0 }
+        return min(max(value, 0), 7 * 24 * 3600)
+    }
+    static func clampBitrate(_ value: Int) -> Int {
+        min(max(value, 1000), 200000)
+    }
+    static func clampTimestamp(_ value: Double) -> Double? {
+        guard value.isFinite else { return nil }
+        let now = Date().timeIntervalSince1970
+        guard value >= 1_577_836_800, value <= now + 86_400 else { return nil }
+        return value
+    }
+    static func clampAggregateSeconds(_ value: Double) -> TimeInterval {
+        guard value.isFinite else { return 0 }
+        return min(max(value, 0), 100 * 365.25 * 24 * 3600)
+    }
+
     static let shared = GPStats()
 
     private let storageKey = "GPSessionsV2"
@@ -89,7 +110,7 @@ final class GPStats {
         activeKey = appKey
         activeName = appName
         activeStart = Date()
-        activeBitrateKbps = max(bitrateKbps, 1)
+        activeBitrateKbps = Self.clampBitrate(bitrateKbps)
         activeSessionRecorded = false
         activeAccumulated = 0
         activeStretchStartUptime = ProcessInfo.processInfo.systemUptime
@@ -106,7 +127,7 @@ final class GPStats {
     /// elapsed stretch as a segment at the old bitrate (not a
     /// new session) and continue at the new one.
     func updateActiveBitrate(_ bitrateKbps: Int) {
-        let newBitrate = max(bitrateKbps, 1)
+        let newBitrate = Self.clampBitrate(bitrateKbps)
         guard let key = activeKey, let name = activeName, let start = activeStart,
               newBitrate != activeBitrateKbps else {
             return
@@ -165,8 +186,21 @@ final class GPStats {
         return total
     }
 
-    private func appendRecord(_ record: GPSessionRecord,
+    private func appendRecord(_ rawRecord: GPSessionRecord,
                               clearingActiveSession: Bool = false) {
+        let record = GPSessionRecord(
+            appKey: String(rawRecord.appKey.prefix(256)),
+            appName: String(rawRecord.appName.prefix(256)),
+            start: rawRecord.start,
+            duration: Self.clampDuration(rawRecord.duration),
+            bitrateKbps: Self.clampBitrate(rawRecord.bitrateKbps),
+            countsAsSession: rawRecord.countsAsSession)
+        guard record.duration > 0, !record.appKey.isEmpty else {
+            if clearingActiveSession {
+                UserDefaults.standard.removeObject(forKey: activeSessionKey)
+            }
+            return
+        }
         records.append(record)
         lifetimeSeconds += record.duration
         if record.countsAsSession {
@@ -185,6 +219,16 @@ final class GPStats {
             gameEntry.lastPlayed = sessionEnd
         }
         lifetimePerGame[record.appKey] = gameEntry
+        if lifetimePerGame.count > 500 { // Review-14 B-F15 cap
+            let keep = lifetimePerGame.sorted { $0.value.seconds > $1.value.seconds }
+                .prefix(500)
+            lifetimePerGame = Dictionary(uniqueKeysWithValues: keep.map { ($0.key, $0.value) })
+        }
+        lifetimeSeconds = Self.clampAggregateSeconds(lifetimeSeconds)
+        lifetimeSessions = min(max(lifetimeSessions, 0), 1_000_000)
+        if !lifetimeStreamedBits.isFinite || lifetimeStreamedBits < 0 {
+            lifetimeStreamedBits = 0
+        }
         saveAggregates(synchronize: false)
         // Keep the store bounded and reasonably recent. Pruning
         // touches only the record list, never the aggregates above.
@@ -252,10 +296,12 @@ final class GPStats {
     /// process died mid-stream: credit it up to its last heartbeat.
     private func reconcilePersistedActiveSession() {
         guard let dict = UserDefaults.standard.dictionary(forKey: activeSessionKey) else { return }
-        guard let key = dict["key"] as? String,
+        guard let key = dict["key"] as? String, !key.isEmpty,
               let name = dict["name"] as? String,
-              let startTs = dict["start"] as? Double,
+              let rawStartTs = dict["start"] as? Double,
+              let startTs = Self.clampTimestamp(rawStartTs),
               let heartbeatTs = dict["heartbeat"] as? Double,
+              heartbeatTs.isFinite,
               let bitrate = dict["bitrate"] as? Int else {
             UserDefaults.standard.removeObject(forKey: activeSessionKey)
             return
@@ -265,9 +311,9 @@ final class GPStats {
         // fallback for pre-B-10 records that never stored it.
         let duration: TimeInterval
         if let accumulated = dict["accumulated"] as? Double {
-            duration = max(accumulated, 0)
+            duration = Self.clampDuration(accumulated)
         } else {
-            duration = max(heartbeatTs - startTs, 0)
+            duration = Self.clampDuration(heartbeatTs - startTs)
         }
         guard duration > 0 else {
             UserDefaults.standard.removeObject(forKey: activeSessionKey)
@@ -327,7 +373,7 @@ final class GPStats {
         return lifetimePerGame
             .map { (key: $0.key, name: $0.value.name, seconds: $0.value.seconds) }
             .sorted { $0.seconds > $1.seconds }
-            .prefix(limit)
+            .prefix(max(limit, 0)) // Review-14 B-F15
             .map { $0 }
     }
 
@@ -358,15 +404,16 @@ final class GPStats {
         if let dict = UserDefaults.standard.dictionary(forKey: aggregatesKey),
            let seconds = dict["totalSeconds"] as? Double,
            let sessions = dict["totalSessions"] as? Int {
-            lifetimeSeconds = seconds
-            lifetimeSessions = sessions
+            lifetimeSeconds = Self.clampAggregateSeconds(seconds)
+            lifetimeSessions = min(max(sessions, 0), 1_000_000)
             // A-46: streamed-bits / per-game aggregates added later;
             // when an older aggregates record lacks them, seed them
             // from the records still on disk (best available —
             // already-pruned history cannot be recovered).
             if let bits = dict["totalStreamedBits"] as? Double,
                let perGame = dict["perGame"] as? [[String: Any]] {
-                lifetimeStreamedBits = bits
+                lifetimeStreamedBits = (bits.isFinite && bits >= 0)
+                    ? min(bits, 1e18) : 0
                 lifetimePerGame = [:]
                 // C-21: an aggregates record written before the
                 // last-played date existed has no "lastPlayed" in
@@ -375,7 +422,7 @@ final class GPStats {
                 // dictionary, like the other seeds: no double-count
                 // on repeated init) and persist them.
                 var seededLastPlayed = false
-                for entry in perGame {
+                for entry in perGame.prefix(500) { // Review-14 B-F15
                     if let key = entry["key"] as? String,
                        let name = entry["name"] as? String,
                        let gameSeconds = entry["seconds"] as? Double {
@@ -389,7 +436,14 @@ final class GPStats {
                             lastPlayed = latestEnd
                             seededLastPlayed = true
                         }
-                        lifetimePerGame[key] = (name: name, seconds: gameSeconds, lastPlayed: lastPlayed)
+                        if let ts = lastPlayed?.timeIntervalSince1970,
+                           Self.clampTimestamp(ts) == nil {
+                            lastPlayed = nil
+                        }
+                        lifetimePerGame[String(key.prefix(256))] =
+                            (name: String(name.prefix(256)),
+                             seconds: Self.clampAggregateSeconds(gameSeconds),
+                             lastPlayed: lastPlayed)
                     }
                 }
                 if seededLastPlayed {
@@ -451,7 +505,7 @@ final class GPStats {
         guard let raw = UserDefaults.standard.array(forKey: "GPSessionsV2") as? [[String: Any]] else {
             return []
         }
-        return raw.compactMap { dict in
+        return Array(raw.prefix(500)).compactMap { dict in // Review-14 B-F15
             guard let key = dict["key"] as? String,
                   let name = dict["name"] as? String,
                   let start = dict["start"] as? Double,
@@ -459,9 +513,14 @@ final class GPStats {
                   let bitrate = dict["bitrate"] as? Int else {
                 return nil
             }
-            return GPSessionRecord(appKey: key, appName: name,
-                                   start: Date(timeIntervalSince1970: start),
-                                   duration: duration, bitrateKbps: bitrate,
+            guard let validStart = clampTimestamp(start), !key.isEmpty else { return nil }
+            let validDuration = clampDuration(duration)
+            guard validDuration > 0 else { return nil }
+            return GPSessionRecord(appKey: String(key.prefix(256)),
+                                   appName: String(name.prefix(256)),
+                                   start: Date(timeIntervalSince1970: validStart),
+                                   duration: validDuration,
+                                   bitrateKbps: clampBitrate(bitrate),
                                    // Legacy records predate the marker: each is a session.
                                    countsAsSession: dict["session"] as? Bool ?? true)
         }
@@ -486,7 +545,8 @@ final class GPStats {
 /// "12.4 h" / "45 min" / "45 s" / "—" only for zero. (A-75: sub-minute
 /// sessions are real playtime and must not render as "no data"; minutes
 /// are rounded, not truncated.)
-func gpFormatPlaytime(_ seconds: TimeInterval) -> String {
+func gpFormatPlaytime(_ rawSeconds: TimeInterval) -> String {
+    let seconds = GPStats.clampAggregateSeconds(rawSeconds) // Review-14 B-F15
     if seconds <= 0 {
         return "—"
     }

@@ -15,6 +15,15 @@
 #include <openssl/evp.h>
 #include <openssl/pkcs12.h>
 
+// Review-14 B-F10: one guarded mem-BIO constructor — empty or
+// >INT_MAX data and allocation failure return NULL, and every
+// PEM read below checks before use (BIO_new_mem_buf(NULL,0)
+// results fed straight into PEM_read_bio_* crashed).
+static BIO *GPMemBIO(NSData *data) {
+    if (data.length == 0 || data.length > INT_MAX) return NULL;
+    return GPMemBIO(data);
+}
+
 @implementation CryptoManager
 static const int SHA1_HASH_LENGTH = 20;
 static const int SHA256_HASH_LENGTH = 32;
@@ -93,11 +102,11 @@ static NSData* p12 = nil;
     if (pemCertBytes.length == 0 || pemCertBytes.length > INT_MAX) {
         return nil; // Review-13 B-L7
     }
-    BIO* bio = BIO_new_mem_buf([pemCertBytes bytes], (int)[pemCertBytes length]);
+    BIO* bio = GPMemBIO(pemCertBytes);
     if (bio == NULL) {
         return nil;
     }
-    x509 = PEM_read_bio_X509(bio, NULL, NULL, NULL);
+    x509 = bio != NULL ? PEM_read_bio_X509(bio, NULL, NULL, NULL) : NULL;
     BIO_free(bio);
 
     // Review-8: plaincert is server-controlled; a malformed cert
@@ -130,8 +139,8 @@ static NSData* p12 = nil;
 
 - (bool) verifySignature:(NSData *)data withSignature:(NSData*)signature andCert:(NSData*)cert {
     X509* x509;
-    BIO* bio = BIO_new_mem_buf([cert bytes], (int)[cert length]);
-    x509 = PEM_read_bio_X509(bio, NULL, NULL, NULL);
+    BIO* bio = GPMemBIO(cert);
+    x509 = bio != NULL ? PEM_read_bio_X509(bio, NULL, NULL, NULL) : NULL;
     
     BIO_free(bio);
     
@@ -159,10 +168,10 @@ static NSData* p12 = nil;
 }
 
 - (NSData *)signData:(NSData *)data withKey:(NSData *)key {
-    BIO* bio = BIO_new_mem_buf([key bytes], (int)[key length]);
+    BIO* bio = GPMemBIO(key);
     
     EVP_PKEY* pkey;
-    pkey = PEM_read_bio_PrivateKey(bio, NULL, NULL, NULL);
+    pkey = bio != NULL ? PEM_read_bio_PrivateKey(bio, NULL, NULL, NULL) : NULL;
     
     BIO_free(bio);
     
@@ -270,11 +279,11 @@ static NSData* p12 = nil;
     // that the p12 opens with its password; anything else
     // regenerates the whole set.
     BOOL valid = NO;
-    BIO* certBio = BIO_new_mem_buf([certData bytes], (int)[certData length]);
-    X509* x509 = PEM_read_bio_X509(certBio, NULL, NULL, NULL);
+    BIO* certBio = GPMemBIO(certData);
+    X509* x509 = certBio != NULL ? PEM_read_bio_X509(certBio, NULL, NULL, NULL) : NULL;
     BIO_free(certBio);
-    BIO* keyBio = BIO_new_mem_buf([keyData bytes], (int)[keyData length]);
-    EVP_PKEY* pkey = PEM_read_bio_PrivateKey(keyBio, NULL, NULL, NULL);
+    BIO* keyBio = GPMemBIO(keyData);
+    EVP_PKEY* pkey = keyBio != NULL ? PEM_read_bio_PrivateKey(keyBio, NULL, NULL, NULL) : NULL;
     BIO_free(keyBio);
     // Review-12 B-L15: an expired (or not-yet-valid) identity
     // cert wedged pairing/TLS the same way a corrupt one did —
@@ -313,8 +322,8 @@ static NSData* p12 = nil;
 }
 
 + (NSData *)getSignatureFromCert:(NSData *)cert {
-    BIO* bio = BIO_new_mem_buf([cert bytes], (int)[cert length]);
-    X509* x509 = PEM_read_bio_X509(bio, NULL, NULL, NULL);
+    BIO* bio = GPMemBIO(cert);
+    X509* x509 = bio != NULL ? PEM_read_bio_X509(bio, NULL, NULL, NULL) : NULL;
     BIO_free(bio);
     
     if (!x509) {

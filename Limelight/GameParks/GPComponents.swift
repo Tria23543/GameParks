@@ -10,6 +10,7 @@
 //
 
 import UIKit
+import Darwin // Review-14 B-F8 inet_pton
 
 // MARK: - Scroll view
 
@@ -144,12 +145,54 @@ class GPBaseViewController: UIViewController, UIScrollViewDelegate {
         return true
     }
 
+    /// Review-14 B-F5: pop only as the topmost screen with no
+    /// transition running and no modal up — a double-tap (or a
+    /// covered screen's stale button) popped twice / popped the
+    /// screen above. Dismiss only when actually presented.
+    /// Review-14: shared host-membership resolution (Home's
+    /// rule) — the selected host only counts while it is still
+    /// in the session's host list (identity or non-empty UUID);
+    /// otherwise fall back to the first host. Library/Settings/
+    /// Stats used the raw selection and kept rendering a
+    /// removed PC.
+    func gpCurrentHost() -> TemporaryHost? {
+        let session = GPSessionController.shared()
+        if let selected = session.selectedHost,
+           let member = session.hosts.first(where: {
+               $0 === selected
+                   || (!(selected.uuid?.isEmpty ?? true) && $0.uuid == selected.uuid)
+           }) {
+            return member
+        }
+        return session.hosts.first
+    }
+
     @objc func gpGoBack() {
-        if let navigation = navigationController, navigation.viewControllers.count > 1 {
+        if let navigation = navigationController,
+           navigation.viewControllers.count > 1 {
+            guard navigation.topViewController === self,
+                  navigation.transitionCoordinator == nil,
+                  presentedViewController == nil,
+                  !isBeingDismissed else { return }
             navigation.popViewController(animated: true)
-        } else {
+        } else if presentingViewController != nil, !isBeingDismissed,
+                  transitionCoordinator == nil {
             dismiss(animated: true)
         }
+    }
+
+    /// Review-14 B-F5: present once — not while already
+    /// presenting, covered, or mid-transition.
+    @discardableResult
+    func gpPresentOnce(_ viewController: UIViewController) -> Bool {
+        guard presentedViewController == nil,
+              !isBeingDismissed, !isBeingPresented,
+              transitionCoordinator == nil,
+              view.window != nil else { return false }
+        if let navigation = navigationController,
+           navigation.topViewController !== self { return false }
+        present(viewController, animated: true)
+        return true
     }
 
     func presentAlert(title: String, message: String, buttonTitle: String = "OK") {
@@ -169,6 +212,13 @@ class GPBaseViewController: UIViewController, UIScrollViewDelegate {
                 break
             }
         }
+        // Review-14 B-F5: never stack on an existing alert or
+        // present into a dismissal/transition (dropped or
+        // warning-spammed before).
+        guard !(presenter is UIAlertController),
+              presenter.presentedViewController == nil,
+              !presenter.isBeingDismissed,
+              presenter.transitionCoordinator == nil else { return }
         presenter.present(alert, animated: true)
     }
 
@@ -176,29 +226,53 @@ class GPBaseViewController: UIViewController, UIScrollViewDelegate {
     /// hostname/IPv4 with optional :port, bracketed or bare
     /// IPv6; no scheme, path, spaces or junk port.
     static func gpIsValidHostAddress(_ address: String) -> Bool {
+        // Review-14 B-F8: mirror Utils exactly — ASCII only,
+        // hostname label rules, digits/dots must parse as IPv4,
+        // IPv6 must parse via inet_pton (zone strictly checked).
         if address.isEmpty || address.count > 255 { return false }
+        if !address.allSatisfy({ $0.isASCII }) { return false }
         if address.contains(where: { $0.isWhitespace || "/?#@\\".contains($0) }) {
             return false
         }
         func validPort(_ s: Substring) -> Bool {
-            guard !s.isEmpty, s.count <= 5, s.allSatisfy({ $0.isNumber }),
+            guard !s.isEmpty, s.count <= 5,
+                  s.allSatisfy({ $0.isNumber && $0.isASCII }),
                   let port = Int(s) else { return false }
             return (1...65535).contains(port)
         }
         func validHost(_ s: Substring) -> Bool {
-            !s.isEmpty && s.count <= 253 && s.allSatisfy {
-                $0.isLetter || $0.isNumber || "-._".contains($0)
+            guard !s.isEmpty, s.count <= 253 else { return false }
+            let allowed = Set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._")
+            guard s.allSatisfy({ allowed.contains($0) }) else { return false }
+            if s.allSatisfy({ $0.isNumber || $0 == "." }) {
+                var addr = in_addr()
+                return inet_pton(AF_INET, String(s), &addr) == 1
             }
+            for label in s.split(separator: ".", omittingEmptySubsequences: false) {
+                if label.isEmpty || label.count > 63
+                    || label.hasPrefix("-") || label.hasSuffix("-")
+                    || label.hasPrefix("_") || label.hasSuffix("_") {
+                    return false
+                }
+            }
+            return true
         }
         func validIPv6(_ s: Substring) -> Bool {
-            s.contains(":") && s.allSatisfy {
-                $0.isHexDigit || ":.%".contains($0)
+            var literal = String(s)
+            if let zone = literal.firstIndex(of: "%") {
+                let zoneName = literal[literal.index(after: zone)...]
+                let zoneAllowed = Set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+                guard !zoneName.isEmpty, zoneName.count <= 16,
+                      zoneName.allSatisfy({ zoneAllowed.contains($0) }) else { return false }
+                literal = String(literal[..<zone])
             }
+            var addr = in6_addr()
+            return inet_pton(AF_INET6, literal, &addr) == 1
         }
         if address.hasPrefix("[") {
             guard let closing = address.firstIndex(of: "]") else { return false }
             let inside = address[address.index(after: address.startIndex)..<closing]
-            guard validIPv6(inside) else { return false }
+            guard inside.contains(":"), validIPv6(inside) else { return false }
             let rest = address[address.index(after: closing)...]
             if rest.isEmpty { return true }
             guard rest.hasPrefix(":") else { return false }
@@ -251,7 +325,7 @@ class GPBaseViewController: UIViewController, UIScrollViewDelegate {
                 }
             }
         })
-        present(alert, animated: true)
+        gpPresentOnce(alert) // Review-14 B-F5
     }
 
     // MARK: - Scroll-aware content rebuilds

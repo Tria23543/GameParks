@@ -223,6 +223,7 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
         [loaded addObject:host];
     }
     _hosts = [self sortedHosts:loaded];
+    [self gpPublishHostShortcuts]; // Review-14 B-F4
 
     _discMan = [[DiscoveryManager alloc] initWithHosts:_hosts andCallback:self];
     [_discMan startDiscovery];
@@ -899,6 +900,17 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
         dispatch_sync(dispatch_get_main_queue(), claim);
     }
     if (!claimed) {
+        return;
+    }
+
+    // Review-14 B-F9: refresh the client identity before
+    // pairing — the startup cache went stale/nil when initial
+    // generation failed or the identity was regenerated since.
+    [CryptoManager generateKeyPairUsingSSL];
+    _clientCert = [CryptoManager readCertFromFile];
+    if (_clientCert.length == 0) {
+        [self pairFailed:@"Couldn't create this phone's pairing identity. Restart the app and try again."
+              generation:generation];
         return;
     }
 
@@ -2032,10 +2044,38 @@ launchGeneration:(NSNumber *)launchGeneration
     // Review-4 B-M1: every post refreshes the poll's baseline,
     // so the poll only fires for mutations nobody posted about.
     _gpLastHostsSignature = [self hostsSignature:_hosts];
+    [self gpPublishHostShortcuts]; // Review-14 B-F4
     [[NSNotificationCenter defaultCenter] postNotificationName:GPHostsChangedNotification object:self];
 }
 
+// Review-14 B-F4: publish home-screen shortcuts from the
+// GameParks session (only the legacy UI did, so the shortcut
+// consumer added in round 13 had nothing to consume). Legacy
+// eligibility: cached app list; paired hosts qualify too.
+// Deterministic host order, capped at iOS's 4 dynamic items,
+// cleared when no host qualifies.
+- (void)gpPublishHostShortcuts {
+#if !TARGET_OS_TV
+    NSMutableArray<UIApplicationShortcutItem *> *items = [NSMutableArray array];
+    for (TemporaryHost *host in _hosts) {
+        if (items.count >= 4) break;
+        if (host.uuid.length == 0 || host.name.length == 0) continue;
+        if (host.appList.count == 0 && host.pairState != PairStatePaired) continue;
+        [items addObject:[[UIApplicationShortcutItem alloc]
+            initWithType:@"PC"
+            localizedTitle:host.name
+            localizedSubtitle:nil
+            icon:[UIApplicationShortcutIcon iconWithType:UIApplicationShortcutIconTypePlay]
+            userInfo:@{@"UUID": host.uuid}]];
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [UIApplication sharedApplication].shortcutItems = items;
+    });
+#endif
+}
+
 - (void)postAppListChanged:(TemporaryHost *)host {
+    [self gpPublishHostShortcuts]; // Review-14 B-F4 eligibility may change
     [[NSNotificationCenter defaultCenter] postNotificationName:GPAppListChangedNotification object:host];
 }
 
