@@ -1275,7 +1275,15 @@ static float L3_Y;
             
             if (fabsf(xStickVal) < STICK_DEAD_ZONE) xStickVal = 0;
             if (fabsf(yStickVal) < STICK_DEAD_ZONE) yStickVal = 0;
-            
+            // Review-27: unit clamp — the box clamp above
+            // lets a corner reach magnitude sqrt(2), past a
+            // real stick's gate; scale the vector to 1.
+            float lsMagnitude = hypotf(xStickVal, yStickVal);
+            if (lsMagnitude > 1.0f) {
+                xStickVal /= lsMagnitude;
+                yStickVal /= lsMagnitude;
+            }
+
             [_controllerSupport updateLeftStick:_controller x:0x7FFE * xStickVal y:0x7FFE * -yStickVal];
             
             updated = true;
@@ -1295,7 +1303,12 @@ static float L3_Y;
             
             if (fabsf(xStickVal) < STICK_DEAD_ZONE) xStickVal = 0;
             if (fabsf(yStickVal) < STICK_DEAD_ZONE) yStickVal = 0;
-            
+            float rsMagnitude = hypotf(xStickVal, yStickVal); // Review-27: see left stick
+            if (rsMagnitude > 1.0f) {
+                xStickVal /= rsMagnitude;
+                yStickVal /= rsMagnitude;
+            }
+
             [_controllerSupport updateRightStick:_controller x:0x7FFE * xStickVal y:0x7FFE * -yStickVal];
             
             updated = true;

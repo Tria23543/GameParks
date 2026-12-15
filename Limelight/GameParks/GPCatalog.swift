@@ -316,8 +316,9 @@ enum GPCatalog {
     /// main-thread confined like boxArtRequested. Their sum
     /// is the aggregate the cap is enforced against; an
     /// entry NSCache evicted on its own stays tracked until
-    /// pruneBoxArtFileDates or an eviction pass drops it,
-    /// which only makes the tracked total conservative.
+    /// a prune drops it — insertBoxArt prunes such dead
+    /// entries before evicting anything live, so a stale
+    /// tracked total never costs a live cover its place.
     private static var boxArtCosts: [NSString: Int] = [:]
     private static var boxArtOrder: [NSString] = []
     private static var boxArtTotalCost = 0
@@ -363,6 +364,18 @@ enum GPCatalog {
     private static func pruneBoxArtFileDates() {
         guard boxArtFileDates.count > 128
                 || boxArtCosts.count > 128 else { return }
+        pruneDeadBoxArtEntries()
+    }
+
+    /// Drops every piece of bookkeeping (date, cost, LRU
+    /// order) for entries NSCache no longer holds, and
+    /// recomputes the tracked total from the survivors.
+    /// Unconditional — the >128 gate lives in
+    /// pruneBoxArtFileDates; insertBoxArt calls this
+    /// directly whenever an insert takes the tracked
+    /// total/count over budget, before evicting live
+    /// entries (see there).
+    private static func pruneDeadBoxArtEntries() {
         boxArtFileDates = boxArtFileDates.filter {
             boxArtCache.object(forKey: $0.key) != nil
         }
@@ -397,8 +410,15 @@ enum GPCatalog {
     }
 
     /// Inserts a decoded image and enforces the aggregate
-    /// cap: least-recently-used entries are evicted until
-    /// the tracked total cost and count are within budget.
+    /// cap: dead entries (already evicted by NSCache on
+    /// its own, still tracked here) are pruned first, and
+    /// only if the tracked total is still over budget are
+    /// least-recently-used live entries evicted until the
+    /// tracked total cost and count are within budget.
+    /// Without the prune, a dead entry newer than the
+    /// oldest live ones inflated the tracked total and
+    /// the eviction loop threw live covers out — forcing
+    /// re-decodes — while the dead bookkeeping stayed.
     /// The just-inserted entry is never the victim (it is
     /// newest, and its own cost is decode-capped below the
     /// budget), so a cover cannot evict itself and loop
@@ -414,6 +434,16 @@ enum GPCatalog {
         boxArtCosts[key] = cost
         boxArtOrder.append(key)
         boxArtTotalCost += cost
+        if boxArtTotalCost > boxArtCacheCostLimit
+            || boxArtOrder.count > boxArtCacheCountLimit {
+            // Prune dead before evicting live: NSCache may
+            // already have dropped entries (memory
+            // pressure, its own limits — possibly including
+            // ones this very insert displaced, or the new
+            // entry itself) whose tracked cost/count still
+            // counts against the budget above.
+            pruneDeadBoxArtEntries()
+        }
         while (boxArtTotalCost > boxArtCacheCostLimit
                 || boxArtOrder.count > boxArtCacheCountLimit),
               boxArtOrder.count > 1,
@@ -645,7 +675,6 @@ enum GPCatalog {
                     }
                     return
                 }
-                insertBoxArt(decoded, forKey: key, cost: cost)
                 // GP v2.7 (C-11): record ONLY the date captured
                 // before the decode. The v2.6 re-stat fallback bound
                 // a newer file's date to these older pixels when
@@ -662,6 +691,12 @@ enum GPCatalog {
                 } else {
                     boxArtFileDates.removeValue(forKey: key)
                 }
+                // Insert after recording the date: if the
+                // insert's dead-prune finds NSCache did not
+                // retain this image, it drops the date with
+                // the rest of the entry's bookkeeping instead
+                // of leaving a date bound to no image.
+                insertBoxArt(decoded, forKey: key, cost: cost)
                 pruneBoxArtFileDates()
                 NotificationCenter.default.post(name: .GPAppListChanged, object: host)
             }

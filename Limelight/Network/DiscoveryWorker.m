@@ -70,9 +70,15 @@ static const float POLL_RATE = 2.0f; // Poll every 2 seconds
 // record the save just wrote — the removal's own delete
 // may already have run before the save landed. A mere
 // discovery stop does not move the generation, so the
-// record stays. If the host was re-added during the
-// rollback delete (generation moved again and it is back
-// in the queue), save the snapshot once more; bounded.
+// record stays. The generation is monotonic and is not
+// cleared on re-add, so a moved generation alone does
+// not prove the host is gone: it may have been removed
+// and deliberately re-added during the save, in which
+// case the record must stay. Only a moved generation
+// with the host absent from the queue rolls back, and
+// the queued check is bracketed by generation reads so
+// a removal landing during the check is not missed.
+// Bounded against remove/re-add churn.
 - (void) gpRollbackSaveIfRemoved:(TemporaryHost*)snapshot
              removalGeneration:(NSUInteger)removalGeneration {
     if (self.gpRemovalGenerationForUUID == nil
@@ -80,26 +86,46 @@ static const float POLL_RATE = 2.0f; // Poll every 2 seconds
         return;
     }
     NSUInteger generation = removalGeneration;
-    for (int attempt = 0; attempt < 3; attempt++) {
+    BOOL recordDeleted = NO;
+    for (int attempt = 0; attempt < 5; attempt++) {
         NSUInteger current = self.gpRemovalGenerationForUUID(snapshot.uuid);
         if (current == generation) {
             return; // not removed during the save
         }
+        if (self.gpHostIsQueued != nil
+            && self.gpHostIsQueued(snapshot.uuid)) {
+            if (self.gpRemovalGenerationForUUID(snapshot.uuid) != current) {
+                continue; // removed again during the check
+            }
+            if (!recordDeleted) {
+                return; // removed and re-added; record stays
+            }
+            // Re-added after our rollback delete removed
+            // the record: restore it, then loop to recheck
+            // that no removal landed during the re-save.
+            generation = current;
+            recordDeleted = NO;
+            [[[DataManager alloc] init] updateHost:snapshot];
+            continue;
+        }
         DataManager *dataManager = [[DataManager alloc] init];
         [dataManager removeHost:snapshot];
+        recordDeleted = YES;
         NSUInteger afterDelete =
             self.gpRemovalGenerationForUUID(snapshot.uuid);
-        if (afterDelete == current) {
-            return; // removal stands, record deleted
+        if (afterDelete != current) {
+            continue; // removed again during the delete
         }
         if (self.gpHostIsQueued == nil
             || !self.gpHostIsQueued(snapshot.uuid)) {
-            return; // changed again, but not re-added
+            return; // removal stands, record deleted
         }
-        // Re-added while the rollback ran: its record must
-        // exist. Re-save and recheck against the new
-        // generation.
+        // Re-added while the rollback delete ran, with no
+        // removal since: its record must exist. Re-save,
+        // then loop to recheck that no removal landed
+        // during the re-save.
         generation = afterDelete;
+        recordDeleted = NO;
         [dataManager updateHost:snapshot];
     }
 }
@@ -257,17 +283,34 @@ static const float POLL_RATE = 2.0f; // Poll every 2 seconds
     // (non-fastFail) timeout. Both requests are fastFail
     // here: this is a 2 s-cadence poll, not a user action.
     unsigned short knownHttpsPort = _host.httpsPort;
+    // Without a pinned cert, newServerInfoRequest: already
+    // IS the plain-HTTP request, so an HTTP fallback (and
+    // the port-lookup retry below, which would relearn a
+    // port nothing dials) only repeats the identical HTTP
+    // request — up to three copies per address per poll,
+    // each burning its fast-fail timeout on an offline
+    // host. The fallback/retry exist for the HTTPS path:
+    // 401/cert failure falls back to HTTP, and a refused
+    // known HTTPS port relearns the moved port over HTTP.
+    BOOL httpsPath = cert.length > 0;
     HttpManager* hMan = [[HttpManager alloc] initWithAddress:address httpsPort:knownHttpsPort serverCert:cert];
     ServerInfoResponse* response = [[ServerInfoResponse alloc] init];
-    [hMan executeRequestSynchronously:[HttpRequest requestForResponse:response
-                                                       withUrlRequest:[hMan newServerInfoRequest:true]
-                                       fallbackError:401 fallbackRequest:[hMan newHttpServerInfoRequest:true]]];
+    if (httpsPath) {
+        [hMan executeRequestSynchronously:[HttpRequest requestForResponse:response
+                                                           withUrlRequest:[hMan newServerInfoRequest:true]
+                                           fallbackError:401 fallbackRequest:[hMan newHttpServerInfoRequest:true]]];
+    } else {
+        [hMan executeRequestSynchronously:[HttpRequest requestForResponse:response
+                                                           withUrlRequest:[hMan newHttpServerInfoRequest:true]]];
+    }
     // A known port that now refuses / fails TLS may simply
     // have moved (Sunshine reconfigured): one retry with
     // the port lookup (httpsPort 0) relearns it instead of
     // polling the dead port forever. Timeouts do not
     // retry — an offline host must not double every poll.
-    if (![response isStatusOk] && knownHttpsPort != 0
+    // Neither does a certless poll (see above): its first
+    // attempt already was the HTTP lookup.
+    if (![response isStatusOk] && httpsPath && knownHttpsPort != 0
         && (response.statusCode == NSURLErrorCannotConnectToHost
             || response.statusCode == NSURLErrorSecureConnectionFailed)) {
         HttpManager* lookupMan = [[HttpManager alloc] initWithAddress:address httpsPort:0 serverCert:cert];

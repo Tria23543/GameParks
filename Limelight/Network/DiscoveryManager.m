@@ -48,10 +48,17 @@
     // removal can tell and not re-add the removed host.
     NSUInteger _removalGeneration;
     // Review-16 H1: per-UUID removal generation, bumped
-    // when that host is removed and cleared when it is
-    // (re-)added. A discovery worker compares it across
-    // its out-of-lock Core Data save to tell removal apart
-    // from a plain discovery stop.
+    // when that host is removed. A discovery worker
+    // compares it across its out-of-lock Core Data save
+    // to tell removal apart from a plain discovery stop.
+    // The generation is MONOTONIC for the life of the
+    // process: it is never cleared or reset on (re-)add.
+    // Clearing it made remove -> re-add -> remove return
+    // to the value an in-flight probe/save had snapshotted
+    // (ABA), so the second removal read as "never removed"
+    // and the removed host was resurrected. Entries are
+    // retained per removed UUID — bounded by the number
+    // of distinct PCs ever removed in one run.
     NSMutableDictionary* _removalGenerationsByUUID;
 }
 
@@ -373,13 +380,21 @@
         // generation check and the add are atomic under
         // the host-queue lock (recursive; removal bumps
         // the generation under the same lock), so a
-        // removal cannot slip between them.
+        // removal cannot slip between them. The generation
+        // is monotonic and never cleared on re-add, so a
+        // moved generation with the host queued again
+        // means removed AND deliberately re-added during
+        // the probe: merging into the queued host is then
+        // correct, and only a moved generation with the
+        // host absent blocks the add.
         BOOL removedDuringProbe;
         BOOL addedToDiscovery = NO;
         @synchronized (_hostQueue) {
-            removedDuringProbe =
+            BOOL generationMoved =
                 [_removalGenerationsByUUID[host.uuid] unsignedIntegerValue]
                 != [removalGenerationsAtStart[host.uuid] unsignedIntegerValue];
+            removedDuringProbe = generationMoved
+                && [self getHostInDiscovery:host.uuid] == nil;
             if (!removedDuringProbe) {
                 addedToDiscovery = [self addHostToDiscovery:host];
             }
@@ -616,10 +631,12 @@
         return NO;
     }
     
-    // Review-16 H1: (re-)adding clears the removal
-    // generation — an in-flight save for a host that is
-    // back in the queue must not roll its record back.
-    [_removalGenerationsByUUID removeObjectForKey:host.uuid];
+    // The removal generation is deliberately NOT cleared
+    // here: it is monotonic (see the ivar note), or a
+    // remove -> re-add -> remove cycle aliases the value
+    // an in-flight probe/save snapshotted. Consumers that
+    // see the generation move recheck whether the host is
+    // queued again before treating it as removed.
     TemporaryHost *existingHost = [self getHostInDiscovery:host.uuid];
     if (existingHost != nil) {
         // NB: Our logic here depends on the fact that we never propagate
@@ -907,14 +924,24 @@
     // what the pause exists to prevent. Match the sighting
     // to a queued host by its local addresses (canonical
     // identity; the shared STUN external address is not
-    // identity and is excluded), seed the known codec
-    // support so the poll's save cannot wipe it when the
-    // response carries no codec tag, and merge-only when
-    // that host is paused or already being polled. An
-    // unmatched sighting, or a matched host neither paused
-    // nor polled, still polls below: the poll validates
-    // identity, so a different PC now at a known address
-    // is added as itself, not merged into the known host.
+    // identity and is excluded), and merge-only when that
+    // host is paused or already being polled — but only
+    // after the sighting's UUID is validated against the
+    // known host (below). An address match alone is not
+    // identity: a different PC can now hold a known host's
+    // address (DHCP reuse), and merging its sighting
+    // unvalidated overwrote the known host's addresses,
+    // candidates and codec support with the stranger's.
+    // An unmatched sighting, or a matched host neither
+    // paused nor polled, still polls below: the poll
+    // validates identity, so a different PC now at a known
+    // address is added as itself, not merged into the
+    // known host. (No codec seeding from the known host:
+    // the merge copies codec support only when the
+    // sighting reported it, and seeding an unvalidated
+    // sighting could carry the known host's codec support
+    // onto a different PC.)
+    NSString *knownUUIDToValidate = nil;
     @synchronized (_hostQueue) {
         TemporaryHost *known = host.uuid.length > 0
             ? [self getHostInDiscovery:host.uuid] : nil;
@@ -982,10 +1009,6 @@
             }
         }
         if (known != nil) {
-            if (host.serverCodecModeSupport == 0) {
-                host.serverCodecModeSupport =
-                    known.serverCodecModeSupport;
-            }
             BOOL workerRunning = NO;
             for (DiscoveryWorker* worker in [_opQueue operations]) {
                 if (![worker isCancelled] && [self worker:worker matchesHost:known]) {
@@ -994,16 +1017,77 @@
                 }
             }
             if (workerRunning || [self isHostPaused:known]) {
-                if (host.uuid.length == 0) {
-                    // Merge under the known identity; the
-                    // sighting's addresses are the ones
-                    // that matched it.
-                    host.uuid = known.uuid;
+                if (host.uuid.length > 0) {
+                    // Matched by UUID above, so the sighting
+                    // already carries the known identity.
+                    [self addHostToDiscovery:host]; // merge only
+                    return;
                 }
-                [self addHostToDiscovery:host]; // merge only
-                return;
+                if (known.uuid.length == 0) {
+                    return; // no identity to validate against
+                }
+                // Address-matched only: validate the UUID
+                // before merging (outside the lock, below).
+                knownUUIDToValidate = [known.uuid copy];
             }
         }
+    }
+    if (knownUUIDToValidate != nil) {
+        // Read-only identity probe of the sighting's own
+        // address. It populates and saves nothing — the
+        // pause still blocks the worker's populate/save of
+        // the known host — it only answers "is the PC at
+        // this address still the known host?" Fast-fail
+        // HTTP, no fallback: the primary already is HTTP.
+        NSString *probeAddress = host.activeAddress.length > 0
+            ? host.activeAddress
+            : (host.localAddress.length > 0
+               ? host.localAddress
+               : (host.gpLocalAddressCandidates.firstObject
+                  ?: host.ipv6Address));
+        if (probeAddress.length == 0) {
+            return; // unvalidated: never merge
+        }
+        HttpManager *probeMan = [[HttpManager alloc]
+            initWithAddress:probeAddress httpsPort:0 serverCert:nil];
+        ServerInfoResponse *probeResp =
+            [[ServerInfoResponse alloc] init];
+        [probeMan executeRequestSynchronously:
+            [HttpRequest requestForResponse:probeResp
+                             withUrlRequest:[probeMan newHttpServerInfoRequest:true]]];
+        if ([probeResp isStatusOk]
+            && [probeResp gpIsForHostUUID:knownUUIDToValidate]) {
+            // Validated: merge under the known identity,
+            // rechecking discovery/removal and that the
+            // known host is still queued, atomically with
+            // the merge.
+            @synchronized (_hostQueue) {
+                if (!shouldDiscover
+                    || removalGeneration != _removalGeneration
+                    || [self getHostInDiscovery:knownUUIDToValidate] == nil) {
+                    return;
+                }
+                host.uuid = knownUUIDToValidate;
+                [self addHostToDiscovery:host]; // merge only
+            }
+            return;
+        }
+        if (![probeResp isStatusOk]
+            || ![probeResp gpIsForHostUUID:nil]) {
+            // No answer, or an answer with no UUID: the
+            // sighting is unvalidated, so it must not merge
+            // into the known host. The known host's worker
+            // (or its resume) still polls the matched
+            // address and validates identity there.
+            Log(LOG_I, @"mDNS sighting at %@ not validated as %@; not merging",
+                probeAddress, knownUUIDToValidate);
+            return;
+        }
+        // Identified as a DIFFERENT PC now at a known
+        // address: fall through to the poll below, which
+        // adds it as itself. The known host is untouched.
+        Log(LOG_I, @"mDNS sighting at %@ is a different host than %@",
+            probeAddress, knownUUIDToValidate);
     }
     // Discover the hosts before adding to eliminate duplicates
     Log(LOG_D, @"Found host through MDNS: %@:", host.name);

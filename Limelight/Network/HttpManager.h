@@ -15,6 +15,11 @@
 
 - (id) initWithHost:(TemporaryHost*) host;
 - (id) initWithAddress:(NSString*) hostAddressPortString httpsPort:(unsigned short) httpsPort serverCert:(NSData*) serverCert;
+// The UUID of the host this manager was built for
+// (initWithHost:), copied at call time; nil for an
+// address-only manager. Lets PairManager snapshot the
+// expected identity before it starts.
+- (NSString*) gpHostUUID;
 - (void) setServerCert:(NSData*) serverCert;
 - (NSURLRequest*) newPairRequest:(NSData*)salt clientCert:(NSData*)clientCert;
 - (NSURLRequest*) newUnpairRequest;

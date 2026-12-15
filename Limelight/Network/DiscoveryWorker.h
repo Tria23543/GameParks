@@ -27,11 +27,13 @@
 // so a host removed mid-save is not resurrected.
 @property (nonatomic, strong) id gpRemovalLock;
 // Review-16 H1: the manager's per-UUID removal generation
-// (0 = never removed / re-added since), and whether a UUID
-// is currently in the discovery queue. Used to tell "this
-// host was removed while its save was in flight" (roll the
-// save back) apart from "discovery merely stopped" (the
-// record must stay).
+// (0 = never removed; monotonic, never cleared or reset
+// on re-add), and whether a UUID is currently in the
+// discovery queue. Used to tell "this host was removed
+// while its save was in flight" (roll the save back)
+// apart from "discovery merely stopped" and from
+// "removed and deliberately re-added" (the record must
+// stay in both of those cases).
 @property (nonatomic, copy) NSUInteger (^gpRemovalGenerationForUUID)(NSString *uuid);
 @property (nonatomic, copy) BOOL (^gpHostIsQueued)(NSString *uuid);
 

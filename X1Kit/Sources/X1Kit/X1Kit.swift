@@ -55,6 +55,17 @@ class X1Mouse: NSObject {
 
     @objc func start() {
         stopped = false
+        // Review-27: a fresh central manager owns none of the
+        // old manager's peripherals/discovery — reset that
+        // state so rediscovery starts clean instead of
+        // didDiscover's contains-guard swallowing the mouse.
+        // Button diff state is kept: it is keyed by
+        // identifier and still reconciles on read-back.
+        cancelReconnects()
+        resetAllDiscoveryState()
+        readbackPending.removeAll()
+        discoveryRetries.removeAll()
+        x1Array.removeAll()
         centralManager = CBCentralManager(delegate: self, queue: nil)
     }
 
@@ -222,13 +233,22 @@ class X1Mouse: NSObject {
     }
 
     func scheduleReconnect(_ peripheral: CBPeripheral) {
-        guard !stopped else { return }
+        // Review-27: never schedule (or fire) a reconnect
+        // while Bluetooth is not powered on. didDisconnect /
+        // didFailToConnect can arrive after the poweredOff
+        // branch already released everything and cancelled
+        // reconnects; scheduling then resurrected a connect
+        // against a powered-off manager. poweredOn
+        // rediscovery (below) picks the mouse up instead.
+        guard !stopped, centralManager?.state == .poweredOn else { return }
         let attempt = (reconnectAttempts[peripheral.identifier] ?? 0) + 1
         reconnectAttempts[peripheral.identifier] = attempt
         let delay = min(pow(2.0, Double(attempt - 1)), 30.0) // 1,2,4,...30s
         reconnectWorkItems[peripheral.identifier]?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            guard let self = self, !self.stopped else { return }
+            guard let self = self, !self.stopped,
+                  self.centralManager?.state == .poweredOn // Review-27
+            else { return }
             self.reconnectWorkItems[peripheral.identifier] = nil
             self.centralManager?.connect(peripheral)
         }
@@ -303,6 +323,19 @@ extension X1Mouse: CBCentralManagerDelegate {
             cancelReconnects()
 
         case .poweredOn:
+            // Review-27: rediscovery reset. Peripherals still
+            // in x1Array from before the power cycle are
+            // disconnected and not in retrieveConnected, and
+            // the scan's didDiscover contains-guard ignored
+            // them — a known mouse never reconnected. Reset
+            // their discovery state and reconnect directly.
+            for peripheral in x1Array
+            where peripheral.state == .disconnected {
+                resetDiscoveryState(for: peripheral.identifier)
+                readbackPending.removeValue(forKey: peripheral.identifier)
+                peripheral.delegate = self
+                centralManager?.connect(peripheral)
+            }
             guard let peripherals = centralManager?.retrieveConnectedPeripherals(withServices: [X1Mouse.X1Service]) else { return }
 
             for peripheral in peripherals {
@@ -323,7 +356,19 @@ extension X1Mouse: CBCentralManagerDelegate {
     }
 
     func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral, advertisementData: [String: Any], rssi RSSI: NSNumber) {
-        guard !x1Array.contains(peripheral) else { return }
+        // Review-27: a known-but-disconnected peripheral
+        // advertising again is a rediscovery, not a
+        // duplicate — reset and reconnect instead of
+        // ignoring it forever.
+        if x1Array.contains(peripheral) {
+            if peripheral.state == .disconnected, !stopped {
+                resetDiscoveryState(for: peripheral.identifier)
+                readbackPending.removeValue(forKey: peripheral.identifier)
+                peripheral.delegate = self
+                centralManager?.connect(peripheral)
+            }
+            return
+        }
 
         x1Array.append(peripheral)
 

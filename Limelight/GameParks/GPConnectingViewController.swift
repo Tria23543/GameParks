@@ -110,6 +110,12 @@ final class GPConnectingViewController: GPBaseViewController {
     private let footerStack = UIStackView()
     private var cancelled = false
     private var launched = false
+    /// Terminal failure for the current run: once
+    /// showFailure has fired, nothing in the run may
+    /// advance, re-arm, or overwrite the failure — only
+    /// Try again (retryTapped -> runSequence) or leaving
+    /// the screen ends it. Reset by runSequence.
+    private var failed = false
     /// Review-15 B3: the stream screen built and waiting for
     /// its delayed launch. Backgrounding inside that delay
     /// used to drop the launch entirely (phase .finished, so
@@ -199,7 +205,10 @@ final class GPConnectingViewController: GPBaseViewController {
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        if !launched {
+        // A shown failure is terminal: reappearing (a modal
+        // over this screen dismissed, say) must not restart
+        // the sequence behind the failure footer.
+        if !launched, !failed {
             runSequence()
         }
     }
@@ -229,7 +238,7 @@ final class GPConnectingViewController: GPBaseViewController {
         // screen — foregrounding under a modal/covered screen
         // restarted steps and duplicated activation, and the
         // willEnterForeground timing ran before active.
-        guard !launched, !cancelled,
+        guard !launched, !cancelled, !failed,
               UIApplication.shared.applicationState == .active,
               view.window != nil,
               navigationController?.topViewController === self,
@@ -260,6 +269,10 @@ final class GPConnectingViewController: GPBaseViewController {
     }
 
     @objc private func hostsChanged() {
+        // Terminal failure: later host changes (the PC
+        // re-added, another removal notice) neither revive
+        // the run nor overwrite the failure already shown.
+        guard !failed else { return }
         // Review-26: a removal lands here first — fail now,
         // whatever step/wait is current, instead of at the
         // online deadline (or never, past the wait).
@@ -360,8 +373,23 @@ final class GPConnectingViewController: GPBaseViewController {
         }
     }
 
+    /// Shows the failure footer — terminally and
+    /// idempotently. The first call wins: it retires the
+    /// run (wait cleared, pending launch dropped, run
+    /// generation bumped so scheduled polls/launches from
+    /// this run can never fire) and every later call in
+    /// the same run is a no-op, so a second failure path
+    /// (a removal notice after a timeout, repeated host
+    /// notifications) cannot rebuild the footer or replace
+    /// the message under the user's finger. A failure
+    /// also never lands after a launch or a cancel.
     private func showFailure(message: String) {
+        guard !failed, !launched, !cancelled else { return }
+        failed = true
         phase = .finished
+        clearWait()
+        pendingLaunchVC = nil
+        runGeneration += 1
         footerStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
         let note = GPMessageView()
         note.configure(title: "Couldn't connect", message: message, actionTitle: "Try again")
@@ -373,6 +401,10 @@ final class GPConnectingViewController: GPBaseViewController {
     }
 
     @objc private func retryTapped() {
+        // One retry per failure: a second tap delivered
+        // after the footer (and this button) was torn down
+        // must not start a second run over the first.
+        guard failed else { return }
         footerStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
         // A-105: restore the original step titles as well as states.
         for index in stepRows.indices {
@@ -400,6 +432,7 @@ final class GPConnectingViewController: GPBaseViewController {
     private func waitForOnline(timeout: TimeInterval,
                                onOnline: @escaping () -> Void,
                                onTimeout: @escaping () -> Void) {
+        guard !failed, !cancelled else { return }
         let generation = runGeneration
         waitToken += 1
         let token = waitToken
@@ -427,7 +460,7 @@ final class GPConnectingViewController: GPBaseViewController {
     }
 
     private func checkWait() {
-        guard !cancelled, let onOnline = waitOnOnline, let onTimeout = waitOnTimeout,
+        guard !cancelled, !failed, let onOnline = waitOnOnline, let onTimeout = waitOnTimeout,
               let deadline = waitDeadline else { return }
         // Review-14 B-F16: no activation/launch progress while
         // backgrounded or covered; the foreground handler
@@ -461,13 +494,14 @@ final class GPConnectingViewController: GPBaseViewController {
     private func runSequence() {
         runGeneration += 1
         cancelled = false
+        failed = false // a fresh run ends the last run's terminal failure
         pendingLaunchVC = nil // Review-15 B3: retry starts clean
         clearWait()
         stepWake()
     }
 
     private func stepWake() {
-        guard !cancelled else { return }
+        guard !cancelled, !failed else { return }
         phase = .waking
         refreshHost()
         if failIfHostRemoved(step: 0) { return } // Review-26
@@ -497,7 +531,7 @@ final class GPConnectingViewController: GPBaseViewController {
     }
 
     private func stepStart() {
-        guard !cancelled else { return }
+        guard !cancelled, !failed else { return }
         phase = .starting
         setStep(1, state: .active)
         // One fresh server-info round trip so the running-game
@@ -518,7 +552,7 @@ final class GPConnectingViewController: GPBaseViewController {
     }
 
     private func stepNegotiate() {
-        guard !cancelled else { return }
+        guard !cancelled, !failed else { return }
         phase = .finished
         setStep(2, state: .active)
         // A-12: build the stream config from the host as the
@@ -566,7 +600,7 @@ final class GPConnectingViewController: GPBaseViewController {
     }
 
     private func stepController(streamVC: UIViewController) {
-        guard !cancelled else { return }
+        guard !cancelled, !failed else { return }
         if GCController.controllers().isEmpty {
             setStep(3, state: .warning, text: "No controller — touch controls will be used")
         } else {
@@ -584,7 +618,7 @@ final class GPConnectingViewController: GPBaseViewController {
     private func scheduleLaunch(streamVC: UIViewController) {
         let generation = runGeneration
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-            guard let self = self, !self.cancelled, !self.launched,
+            guard let self = self, !self.cancelled, !self.launched, !self.failed,
                   generation == self.runGeneration,
                   self.pendingLaunchVC === streamVC else { return }
             guard UIApplication.shared.applicationState == .active,
@@ -603,7 +637,8 @@ final class GPConnectingViewController: GPBaseViewController {
 
     private func launch(streamVC: UIViewController) {
         // Review-12 B-M2: never push a second stream screen.
-        guard !launched else { return }
+        // Nor push one at all once the run has failed.
+        guard !launched, !failed, !cancelled else { return }
         // Review-13 B-L4: push FIRST, side effects after. The
         // stats session and noteStreamStarted (discovery stop,
         // stream-active latch) used to run before gpPushOnce —
@@ -666,6 +701,12 @@ final class GPConnectingViewController: GPBaseViewController {
     /// stale host object.
     @discardableResult
     private func failIfHostRemoved(step: Int) -> Bool {
+        // Already failed: still "stop" for every caller,
+        // but do not re-fire the failure (showFailure is
+        // idempotent; the step/footer work here would not
+        // be). Returning false would let a caller proceed
+        // on the stale host behind the failure footer.
+        if failed { return true }
         guard hostRemoved, !launched else { return false }
         clearWait()
         pendingLaunchVC = nil

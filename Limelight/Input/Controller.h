@@ -16,6 +16,11 @@
 typedef struct {
     float lastX;
     float lastY;
+    // Review-27: presence is explicit — a touch at the exact
+    // centre is (0, 0), indistinguishable from no touch in
+    // the axes alone, so (lastX || lastY) could neither
+    // report its DOWN nor release it at teardown.
+    BOOL active;
 } controller_touch_context_t;
 
 @property (nullable, nonatomic, retain) GCController* gamepad;

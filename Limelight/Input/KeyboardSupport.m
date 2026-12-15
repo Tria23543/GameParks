@@ -224,7 +224,7 @@ static __weak id gpHeldKeysOwner;
                 keyCode = 0x14;
                 break;
             case UIKeyboardHIDUsageKeyboardPrintScreen:
-                keyCode = 0x2A;
+                keyCode = 0x2C; // Review-27: VK_SNAPSHOT (0x2A is VK_EXECUTE)
                 break;
             case UIKeyboardHIDUsageKeyboardScrollLock:
                 keyCode = 0x91;

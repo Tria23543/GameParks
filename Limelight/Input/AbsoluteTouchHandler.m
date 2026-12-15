@@ -38,10 +38,17 @@
     // Review-25: the long-press already fired (right button
     // down) — returning to one finger must not rearm it.
     BOOL _gpLongPressFired;
-    // Review-26: the finger already moved too far and
-    // cancelled the long-press (a drag) — returning to one
-    // finger must not rearm it either.
-    BOOL _gpLongPressMoveCancelled;
+    // Review-26/27: a finger that moved too far cancelled
+    // its long-press (a drag) — returning to one finger
+    // must not rearm it. Per finger (Review-27): the old
+    // single flag was only ever set by a lone finger
+    // (moves were ignored while two were down), so a
+    // finger that dragged while a second was down rearmed
+    // on the second's lift, and a stationary second finger
+    // was blocked by the first finger's drag. Origins are
+    // recorded for every finger, second included.
+    NSMutableDictionary<NSValue *, NSValue *> *_gpTouchOrigins;
+    NSMutableSet<NSValue *> *_gpMoveCancelledTouches;
     UITouch* lastTouchDown;
     CGPoint lastTouchDownLocation;
     UITouch* lastTouchUp;
@@ -65,7 +72,8 @@
     [longPressTimer invalidate];
     longPressTimer = nil;
     _gpLongPressFired = NO;
-    _gpLongPressMoveCancelled = NO; // Review-26
+    [_gpTouchOrigins removeAllObjects]; // Review-27
+    [_gpMoveCancelledTouches removeAllObjects];
     if ([_gpActiveTouches count] > 0) {
         [self gpMouseButton:BUTTON_LEFT pressed:NO];
         [self gpMouseButton:BUTTON_RIGHT pressed:NO];
@@ -98,11 +106,45 @@
     [self gpMouseButton:BUTTON_RIGHT pressed:YES];
 }
 
+// Review-27: per-finger origin / move-cancel bookkeeping.
+- (NSValue *)gpKeyForTouch:(UITouch *)touch {
+    return [NSValue valueWithPointer:(__bridge const void *)touch];
+}
+- (void)gpNoteTouchMoved:(UITouch *)touch {
+    NSValue *key = [self gpKeyForTouch:touch];
+    NSValue *originValue = _gpTouchOrigins[key];
+    if (originValue == nil) {
+        // No recorded origin (should not happen — began
+        // records every finger): start from here rather
+        // than cancelling on an unknown distance.
+        _gpTouchOrigins[key] =
+            [NSValue valueWithCGPoint:[touch locationInView:view]];
+        return;
+    }
+    CGPoint origin = [originValue CGPointValue];
+    CGPoint location = [touch locationInView:view];
+    if (sqrt(pow((location.x / view.bounds.size.width) - (origin.x / view.bounds.size.width), 2) +
+             pow((location.y / view.bounds.size.height) - (origin.y / view.bounds.size.height), 2)) > LONG_PRESS_ACTIVATION_DELTA) {
+        [_gpMoveCancelledTouches addObject:key];
+    }
+}
+
 - (void)touchesBegan:(NSSet *)touches withEvent:(UIEvent *)event {
     if (_gpActiveTouches == nil) {
         _gpActiveTouches = [NSMutableSet set];
+        _gpTouchOrigins = [NSMutableDictionary dictionary]; // Review-27
+        _gpMoveCancelledTouches = [NSMutableSet set];
     }
     [_gpActiveTouches unionSet:touches];
+    // Review-27: every finger's origin, the second included
+    // — its drag while the first is down is what the
+    // rearm check below needs to know about.
+    for (UITouch *newTouch in touches) {
+        NSValue *key = [self gpKeyForTouch:newTouch];
+        _gpTouchOrigins[key] =
+            [NSValue valueWithCGPoint:[newTouch locationInView:view]];
+        [_gpMoveCancelledTouches removeObject:key];
+    }
     // Ignore touch down events with more than one finger
     if ([_gpActiveTouches count] > 1) {
         // Review-5: a second finger cancels the pending
@@ -125,7 +167,6 @@
     
     // Press the left button down
     _gpLongPressFired = NO;
-    _gpLongPressMoveCancelled = NO; // Review-26: fresh touch
     [self gpMouseButton:BUTTON_LEFT pressed:YES];
 
     // Start the long press timer
@@ -136,23 +177,27 @@
 }
 
 - (void)touchesMoved:(NSSet *)touches withEvent:(UIEvent *)event {
+    // Review-27: track every finger's move-cancel even
+    // while two are down (no cursor move then) — a drag
+    // under a second finger must not rearm on its lift.
+    for (UITouch *movedTouch in touches) {
+        if ([_gpActiveTouches containsObject:movedTouch]) {
+            [self gpNoteTouchMoved:movedTouch];
+        }
+    }
     // Ignore touch move events with more than one finger
     if ([_gpActiveTouches count] > 1) {
         return;
     }
-    
+
     UITouch* touch = [touches anyObject];
-    CGPoint touchLocation = [touch locationInView:view];
-    
-    if (sqrt(pow((touchLocation.x / view.bounds.size.width) - (lastTouchDownLocation.x / view.bounds.size.width), 2) +
-             pow((touchLocation.y / view.bounds.size.height) - (lastTouchDownLocation.y / view.bounds.size.height), 2)) > LONG_PRESS_ACTIVATION_DELTA) {
+    if ([_gpMoveCancelledTouches containsObject:[self gpKeyForTouch:touch]]) {
         // Moved too far since touch down. Cancel the long press timer.
         [longPressTimer invalidate];
         longPressTimer = nil;
-        _gpLongPressMoveCancelled = YES; // Review-26
     }
-    
-    [view updateCursorLocation:[[touches anyObject] locationInView:view] isMouse:NO];
+
+    [view updateCursorLocation:[touch locationInView:view] isMouse:NO];
 }
 
 - (void)gpTouchesEnded:(NSSet *)touches
@@ -162,12 +207,22 @@
     // touches have all ended (cancelled forwards here too).
     BOOL ownedTouchEnded = [_gpActiveTouches intersectsSet:touches];
     [_gpActiveTouches minusSet:touches];
-    // Review-26: no rearm after a move-cancelled long-press
-    // (the remaining finger is mid-drag) or when the finger
+    for (UITouch *endedTouch in touches) { // Review-27
+        NSValue *key = [self gpKeyForTouch:endedTouch];
+        [_gpTouchOrigins removeObjectForKey:key];
+        [_gpMoveCancelledTouches removeObject:key];
+    }
+    // Review-26/27: no rearm if the REMAINING finger itself
+    // move-cancelled (it is mid-drag), or when the finger
     // that left was cancelled by the system rather than
-    // lifted — neither is a fresh stationary hold.
+    // lifted — neither is a fresh stationary hold. The
+    // lifted finger's own drag no longer blocks a
+    // stationary remaining finger.
+    UITouch *gpRemaining = [_gpActiveTouches anyObject];
     if (ownedTouchEnded && [_gpActiveTouches count] == 1
-        && !_gpLongPressFired && !_gpLongPressMoveCancelled
+        && !_gpLongPressFired
+        && ![_gpMoveCancelledTouches containsObject:
+                [self gpKeyForTouch:gpRemaining]]
         && !cancelled) {
         // Review-25: back to one finger — the second finger
         // cancelled the long-press timer (Review-5), and the
@@ -177,9 +232,14 @@
         // it, not the lifted finger). Left stays down, as
         // it has throughout. If the long-press already
         // fired, right is down and there is nothing to arm.
-        UITouch* remaining = [_gpActiveTouches anyObject];
+        UITouch* remaining = gpRemaining;
         lastTouchDown = remaining;
-        lastTouchDownLocation = [remaining locationInView:view];
+        // Review-27: the move-delta origin is the remaining
+        // finger's own touch-down point, not wherever it
+        // happens to be at rearm.
+        NSValue *origin = _gpTouchOrigins[[self gpKeyForTouch:remaining]];
+        lastTouchDownLocation = origin != nil
+            ? [origin CGPointValue] : [remaining locationInView:view];
         [self gpArmLongPressTimer];
     }
     if (ownedTouchEnded && [_gpActiveTouches count] == 0) {
@@ -187,7 +247,8 @@
         [longPressTimer invalidate];
         longPressTimer = nil;
         _gpLongPressFired = NO;
-        _gpLongPressMoveCancelled = NO; // Review-26
+        [_gpTouchOrigins removeAllObjects]; // Review-27
+        [_gpMoveCancelledTouches removeAllObjects];
 
         // Left button up on finger up
         [self gpMouseButton:BUTTON_LEFT pressed:NO];

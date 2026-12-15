@@ -18,6 +18,7 @@
 @implementation PairManager {
     HttpManager* _httpManager;
     NSData* _clientCert;
+    NSString* _expectedHostUUID;
     id<PairCallback> _callback;
     // Review-12 B-L8: the background task id, ended exactly
     // once — by finishPairing, by a cancelled stage, or by the
@@ -38,9 +39,23 @@
 }
 
 - (id) initWithManager:(HttpManager*)httpManager clientCert:(NSData*)clientCert callback:(id<PairCallback>)callback {
+    // Snapshot the selected host's UUID now, before the
+    // operation runs: the live host object can be
+    // repopulated (or its UUID rewritten) while pairing
+    // waits, and the check in main must be against the
+    // identity the user selected, not whatever answered
+    // most recently.
+    return [self initWithManager:httpManager
+                      clientCert:clientCert
+                expectedHostUUID:[httpManager gpHostUUID]
+                        callback:callback];
+}
+
+- (id) initWithManager:(HttpManager*)httpManager clientCert:(NSData*)clientCert expectedHostUUID:(NSString*)expectedHostUUID callback:(id<PairCallback>)callback {
     self = [super init];
     _httpManager = httpManager;
     _clientCert = clientCert;
+    _expectedHostUUID = [expectedHostUUID copy];
     _callback = callback;
     _bgTaskId = UIBackgroundTaskInvalid;
     return self;
@@ -64,6 +79,19 @@
         return; // Review-9 B-M1: superseded while in flight
     }
     if ([serverInfoResp isStatusOk]) {
+        // Identity before everything: PairStatus, the
+        // already-paired verdict and the PIN stages below
+        // all belong to whoever answered at this address.
+        // A different PC there now (DHCP/cloud IP reuse)
+        // must not be paired as the selected host — its
+        // cert would be pinned onto the selected host's
+        // record — nor reported already paired for it. An
+        // unidentified reply proves nothing either.
+        if (![serverInfoResp gpIsForHostUUID:_expectedHostUUID]) {
+            Log(LOG_W, @"Pairing aborted: serverinfo answered by a different host than expected");
+            [_callback pairFailed:@"A different PC answered at this address, so pairing was stopped to protect the PC you selected. Check the address, then try again."];
+            return;
+        }
         if (![[serverInfoResp getStringTag:@"PairStatus"] isEqual:@"1"]) {
             NSString* appversion = [serverInfoResp getStringTag:@"appversion"];
             // Review-7: an empty <appversion/> element parses as

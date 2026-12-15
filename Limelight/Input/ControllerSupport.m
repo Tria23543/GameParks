@@ -43,6 +43,20 @@ static NSUInteger gpGateGeneration;
 static NSMutableDictionary<NSString *, NSNumber *> *gpMouseMasksBySource;
 static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *> *gpKeysBySource;
 static NSMutableDictionary<NSNumber *, NSDictionary *> *gpKeySpecs;
+// Review-27: the aggregate spec above used to be the FIRST
+// holder's, kept even after that holder released while
+// another source still held the key — a later replay then
+// sent the departed holder's modifier/nonNormalized spec
+// (e.g. physical Shift+A released, toolbar A still held,
+// replay sent Shift+A). Specs are now per source, the
+// aggregate follows the earliest CURRENT holder, and the
+// spec actually sent this session is kept separately so
+// the eventual UP still pairs with the DOWN the host got.
+static NSMutableDictionary<NSString *, NSMutableDictionary<NSNumber *, NSDictionary *> *>
+    *gpKeySpecsBySource;
+static NSMutableDictionary<NSNumber *, NSMutableArray<NSString *> *>
+    *gpKeyHoldersByIdentity;
+static NSMutableDictionary<NSNumber *, NSDictionary *> *gpSentKeySpecs;
 // Review-15 A2: what the host has actually been sent down in
 // this established period. Replay used to re-press everything
 // held on every call (connectionEstablished replayed, then
@@ -74,11 +88,40 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
         gpMouseMasksBySource = [NSMutableDictionary dictionary];
         gpKeysBySource = [NSMutableDictionary dictionary];
         gpKeySpecs = [NSMutableDictionary dictionary];
+        gpKeySpecsBySource = [NSMutableDictionary dictionary]; // Review-27
+        gpKeyHoldersByIdentity = [NSMutableDictionary dictionary];
+        gpSentKeySpecs = [NSMutableDictionary dictionary];
         gpSentKeys = [NSMutableSet set];
         gpKeyOrder = [NSMutableArray array];
         gpToolbarOwnersBySource = [NSMutableDictionary dictionary];
         gpPendingKeyReleasesBySource = [NSMutableDictionary dictionary];
     }
+}
+// Review-27: aggregate spec = earliest current holder's.
+// Caller holds the gate lock.
++ (void)gpRefreshKeySpecLocked:(NSNumber *)identity {
+    NSString *first = gpKeyHoldersByIdentity[identity].firstObject;
+    NSDictionary *spec = first != nil
+        ? gpKeySpecsBySource[first][identity] : nil;
+    if (spec != nil) {
+        gpKeySpecs[identity] = spec;
+    } else {
+        [gpKeySpecs removeObjectForKey:identity];
+    }
+}
+// Review-27: forget one source's hold of one key (holder
+// order + its spec), refreshing the aggregate. Caller
+// holds the gate lock.
++ (void)gpForgetKeyHolderLocked:(NSNumber *)identity source:(NSString *)source {
+    [gpKeyHoldersByIdentity[identity] removeObject:source];
+    if (gpKeyHoldersByIdentity[identity].count == 0) {
+        [gpKeyHoldersByIdentity removeObjectForKey:identity];
+    }
+    [gpKeySpecsBySource[source] removeObjectForKey:identity];
+    if (gpKeySpecsBySource[source].count == 0) {
+        [gpKeySpecsBySource removeObjectForKey:source];
+    }
+    [self gpRefreshKeySpecLocked:identity];
 }
 // Review-24: drop one key source's held keys without
 // sending (superseded toolbar toggles at claim time, when
@@ -90,9 +133,11 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
     NSSet<NSNumber *> *held = [gpKeysBySource[source] copy];
     [gpKeysBySource removeObjectForKey:source];
     for (NSNumber *identity in held) {
+        [self gpForgetKeyHolderLocked:identity source:source]; // Review-27
         if ([self gpKeyCountLocked:identity] == 0) {
             [gpKeySpecs removeObjectForKey:identity];
             [gpSentKeys removeObject:identity];
+            [gpSentKeySpecs removeObjectForKey:identity]; // Review-27
             [gpKeyOrder removeObject:identity];
         }
     }
@@ -143,6 +188,7 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
         gpGateGeneration += 1;
         gpSentMouseMask = 0; // Review-15 A2: new owner, new session
         [gpSentKeys removeAllObjects];
+        [gpSentKeySpecs removeAllObjects]; // Review-27
     }
 }
 + (BOOL)gpIsOwner:(id)owner {
@@ -176,6 +222,7 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
             [self gpEnsureStorage];
             gpSentMouseMask = 0;
             [gpSentKeys removeAllObjects];
+            [gpSentKeySpecs removeAllObjects]; // Review-27
             if (established) {
                 // Review-25: a typed/paste pair that recorded
                 // its down between the claim and establishment
@@ -363,10 +410,24 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
             }
             if (before == 0) {
                 [gpKeyOrder addObject:identity]; // Review-22 A4
-                gpKeySpecs[identity] = @{@"keycode": @(keycode),
-                                          @"modifier": @((int)modifier),
-                                          @"nonNormalized": @(nonNormalized)};
             }
+            // Review-27: record THIS source's spec (a repeat
+            // down updates it — modifiers can change while
+            // held) and its place in holder order.
+            if (gpKeySpecsBySource[source] == nil) {
+                gpKeySpecsBySource[source] = [NSMutableDictionary dictionary];
+            }
+            gpKeySpecsBySource[source][identity] =
+                @{@"keycode": @(keycode),
+                  @"modifier": @((int)modifier),
+                  @"nonNormalized": @(nonNormalized)};
+            if (gpKeyHoldersByIdentity[identity] == nil) {
+                gpKeyHoldersByIdentity[identity] = [NSMutableArray array];
+            }
+            if (![gpKeyHoldersByIdentity[identity] containsObject:source]) {
+                [gpKeyHoldersByIdentity[identity] addObject:source];
+            }
+            [self gpRefreshKeySpecLocked:identity];
             [keys addObject:identity];
         } else {
             // Review-15 A5: release without a press from this
@@ -383,6 +444,9 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
             if (keys.count == 0) {
                 [gpKeysBySource removeObjectForKey:source];
             }
+            // Review-27: aggregate spec follows the holders
+            // that remain, not this departing one.
+            [self gpForgetKeyHolderLocked:identity source:source];
             // Review-25: a manual release retires this key's
             // parked snapshot entry too.
             NSMutableSet<NSNumber *> *parked =
@@ -397,6 +461,7 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
             if (after == 0) {
                 [gpKeySpecs removeObjectForKey:identity];
                 [gpSentKeys removeObject:identity]; // Review-15 A2
+                [gpSentKeySpecs removeObjectForKey:identity]; // Review-27
                 [gpKeyOrder removeObject:identity]; // Review-22 A4
             }
             return;
@@ -404,13 +469,22 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
         if (before == 0 && after > 0) {
             [self gpSendKeyLocked:gpKeySpecs[identity] down:YES];
             [gpSentKeys addObject:identity]; // Review-15 A2
+            // Review-27: remember what the host was sent; the
+            // aggregate may move to another holder's spec
+            // before the UP, which must pair with this DOWN.
+            if (gpKeySpecs[identity] != nil) {
+                gpSentKeySpecs[identity] = gpKeySpecs[identity];
+            }
         } else if (before > 0 && after == 0) {
             // Only release what this host session was sent.
+            NSDictionary *sentSpec = gpSentKeySpecs[identity]
+                ?: gpKeySpecs[identity]; // Review-27
             if ([gpSentKeys containsObject:identity]
-                && gpKeySpecs[identity] != nil) {
-                [self gpSendKeyLocked:gpKeySpecs[identity] down:NO];
+                && sentSpec != nil) {
+                [self gpSendKeyLocked:sentSpec down:NO];
             }
             [gpSentKeys removeObject:identity];
+            [gpSentKeySpecs removeObjectForKey:identity]; // Review-27
             [gpKeySpecs removeObjectForKey:identity];
             [gpKeyOrder removeObject:identity]; // Review-22 A4
         }
@@ -592,6 +666,7 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
             && ![gpSentKeys containsObject:identity]) {
             [self gpSendKeyLocked:gpKeySpecs[identity] down:YES];
             [gpSentKeys addObject:identity];
+            gpSentKeySpecs[identity] = gpKeySpecs[identity]; // Review-27
         }
     }
     for (int button = BUTTON_LEFT; button <= BUTTON_X2; button++) {
@@ -685,6 +760,12 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
         });
         return;
     }
+    // Review-27: owner only, as setMotionEventState: (Review-26)
+    // — a superseded stream's host callback must not drive
+    // rumble on a pad the new stream now owns.
+    if (![GPInputGate gpIsOwner:self]) {
+        return;
+    }
     Controller* controller = [_controllers objectForKey:[NSNumber numberWithInteger:controllerNumber]];
     if (controller == nil && controllerNumber == 0 && _oscEnabled) {
         // TODO: Rumble emulation for OSC
@@ -705,6 +786,9 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
             [self rumbleTriggers:controllerNumber leftTrigger:leftTrigger rightTrigger:rightTrigger];
         });
         return;
+    }
+    if (![GPInputGate gpIsOwner:self]) {
+        return; // Review-27: see rumble:
     }
     Controller* controller = [_controllers objectForKey:[NSNumber numberWithInteger:controllerNumber]];
     if (controller == nil && controllerNumber == 0 && _oscEnabled) {
@@ -767,6 +851,12 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
                                 [timer invalidate];
                                 return;
                             }
+                            // Review-27: gate before recording —
+                            // a sample consumed while not
+                            // established compared duplicate on
+                            // the first established tick and was
+                            // never sent until it changed.
+                            if (![GPInputGate gpIsEstablished]) return; // Review-14 A-F1
                             // Don't send duplicate samples
                             GCAcceleration lastAccelSample = controller.lastAccelSample;
                             GCAcceleration accelSample = controller.gamepad.motion.acceleration;
@@ -774,8 +864,6 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
                                 return;
                             }
                             controller.lastAccelSample = accelSample;
-                            
-                            if (![GPInputGate gpIsEstablished]) return; // Review-14 A-F1
                             // Convert g to m/s^2
                             LiSendControllerMotionEvent((uint8_t)controllerNumber,
                                                         LI_MOTION_TYPE_ACCEL,
@@ -803,6 +891,7 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
                                 [timer invalidate];
                                 return;
                             }
+                            if (![GPInputGate gpIsEstablished]) return; // Review-27/14: see accel
                             // Don't send duplicate samples
                             GCRotationRate lastGyroSample = controller.lastGyroSample;
                             GCRotationRate gyroSample = controller.gamepad.motion.rotationRate;
@@ -810,8 +899,6 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
                                 return;
                             }
                             controller.lastGyroSample = gyroSample;
-                            
-                            if (![GPInputGate gpIsEstablished]) return; // Review-14 A-F1
                             // Convert rad/s to deg/s
                             LiSendControllerMotionEvent((uint8_t)controllerNumber,
                                                         LI_MOTION_TYPE_GYRO,
@@ -842,6 +929,9 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
             [self setControllerLed:controllerNumber r:r g:g b:b];
         });
         return;
+    }
+    if (![GPInputGate gpIsOwner:self]) {
+        return; // Review-27: see rumble: — LED is the pad's, too
     }
     if (@available(iOS 14.0, tvOS 14.0, *)) {
         Controller* controller = [_controllers objectForKey:[NSNumber numberWithInteger:controllerNumber]];
@@ -1417,14 +1507,52 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
         // Review-14 A-F6: old cleanup must not UP a touch the
         // new stream re-announced; owner + established gate.
         if ([GPInputGate gpIsOwner:self] && [GPInputGate gpIsEstablished]
-            && controller.reportedArrival && (contexts[index].lastX || contexts[index].lastY)) {
+            && controller.reportedArrival && contexts[index].active) { // Review-27
             float normalizedX = (1.0f + contexts[index].lastX) * 0.5f;
             float normalizedY = 1.0f - (1.0f + contexts[index].lastY) * 0.5f;
             LiSendControllerTouchEvent(controller.playerIndex, LI_TOUCH_EVENT_UP, index, normalizedX, normalizedY, 1.0f);
         }
     }
-    controller.primaryTouch = (controller_touch_context_t){0, 0};
-    controller.secondaryTouch = (controller_touch_context_t){0, 0};
+    controller.primaryTouch = (controller_touch_context_t){0, 0, NO}; // Review-27
+    controller.secondaryTouch = (controller_touch_context_t){0, 0, NO}; // Review-27
+}
+
+// Review-27: is a finger on the touchpad surface at all,
+// per GCControllerTouchpad.touchState (up/down/moving)?
+// That element/property postdates the deployment target
+// and the dpad axes carry no presence, so it is read by
+// runtime lookup: nil = unknown on this OS/pad (caller
+// falls back to the axes), @YES/@NO = known. The state is
+// per surface, not per finger — see the claim rule below.
+-(NSNumber*) gpTouchpadSurfacePresent:(Controller*)controller
+{
+    if (@available(iOS 14.0, tvOS 14.0, *)) {
+        id profile = controller.gamepad.physicalInputProfile;
+        if (![profile respondsToSelector:NSSelectorFromString(@"touchpads")]) {
+            return nil;
+        }
+        id pads = [profile valueForKey:@"touchpads"];
+        if (![pads isKindOfClass:[NSDictionary class]]
+            || [pads count] == 0) {
+            return nil;
+        }
+        BOOL sawState = NO;
+        for (id pad in [pads allValues]) {
+            if (![pad respondsToSelector:NSSelectorFromString(@"touchState")]) {
+                continue;
+            }
+            NSNumber *state = [pad valueForKey:@"touchState"];
+            if (state == nil) {
+                continue;
+            }
+            sawState = YES;
+            if ([state integerValue] != 0) { // down or moving; up is 0
+                return @YES;
+            }
+        }
+        return sawState ? @NO : nil;
+    }
+    return nil;
 }
 
 -(void) handleControllerTouchpad:(Controller*)controller touch:(GCControllerDirectionPad*)touch index:(int)index
@@ -1443,38 +1571,57 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
         return;
     }
     controller_touch_context_t context = index == 0 ? controller.primaryTouch : controller.secondaryTouch;
-    
+    controller_touch_context_t other = index == 0 ? controller.secondaryTouch : controller.primaryTouch;
+
     // This magic is courtesy of SDL
     float normalizedX = (1.0f + touch.xAxis.value) * 0.5f;
     float normalizedY = 1.0f - (1.0f + touch.yAxis.value) * 0.5f;
-    
-    // If we went from a touch to no touch, generate a touch up event
-    if ((context.lastX || context.lastY) && (!touch.xAxis.value && !touch.yAxis.value)) {
+
+    // Review-27: presence. Nonzero axes are a touch; exact
+    // centre (0, 0) is one only if the surface says a finger
+    // is down. touchState is per surface, so a centre touch
+    // is claimed by this index only if it already owns a
+    // touch (moving through centre) or the other index is
+    // idle (down at centre) — otherwise the surface touch
+    // is the other finger's. Unknown surface state keeps
+    // the old axes-only behaviour.
+    BOOL present;
+    if (touch.xAxis.value || touch.yAxis.value) {
+        present = YES;
+    } else {
+        NSNumber *surface = [self gpTouchpadSurfacePresent:controller];
+        present = surface != nil && [surface boolValue]
+            && (context.active || !other.active);
+    }
+
+    if (context.active && !present) {
+        // If we went from a touch to no touch, generate a touch up event
         LiSendControllerTouchEvent(controller.playerIndex, LI_TOUCH_EVENT_UP, index, normalizedX, normalizedY, 1.0f);
     }
-    else if (touch.xAxis.value || touch.yAxis.value) {
+    else if (present && !context.active) {
         // If we went from no touch to a touch, generate a touch down event
-        if (!context.lastX && !context.lastY) {
-            LiSendControllerTouchEvent(controller.playerIndex, LI_TOUCH_EVENT_DOWN, index, normalizedX, normalizedY, 1.0f);
-        }
-        else if (context.lastX != touch.xAxis.value || context.lastY != touch.yAxis.value) {
-            // Otherwise it's just a move
-            LiSendControllerTouchEvent(controller.playerIndex, LI_TOUCH_EVENT_MOVE, index, normalizedX, normalizedY, 1.0f);
-        }
+        LiSendControllerTouchEvent(controller.playerIndex, LI_TOUCH_EVENT_DOWN, index, normalizedX, normalizedY, 1.0f);
     }
-    
+    else if (present
+             && (context.lastX != touch.xAxis.value || context.lastY != touch.yAxis.value)) {
+        // Otherwise it's just a move
+        LiSendControllerTouchEvent(controller.playerIndex, LI_TOUCH_EVENT_MOVE, index, normalizedX, normalizedY, 1.0f);
+    }
+
     // We have to assign the whole struct because this is a property rather than a standard
     // field that we could modify through a pointer.
     if (index == 0) {
         controller.primaryTouch = (controller_touch_context_t) {
             touch.xAxis.value,
-            touch.yAxis.value
+            touch.yAxis.value,
+            present // Review-27
         };
     }
     else {
         controller.secondaryTouch = (controller_touch_context_t) {
             touch.xAxis.value,
-            touch.yAxis.value
+            touch.yAxis.value,
+            present // Review-27
         };
     }
 }
@@ -2477,6 +2624,13 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
                     && GCKeyboard.coalescedKeyboard == nil) {
                     [KeyboardSupport gpReleaseHeldKeys];
                 }
+                // Review-27: re-evaluate Auto now the state has
+                // settled. The synchronous call below ran while
+                // coalescedKeyboard could still name the
+                // departing keyboard, so hasKeyboardOrMouse
+                // stayed true, the OSC stayed hidden, and
+                // nothing ever re-ran the evaluation.
+                [self updateAutoOnScreenControlMode];
             });
             // Re-evaluate the on-screen control mode
             [self updateAutoOnScreenControlMode];
@@ -2514,8 +2668,8 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
         // synced as MOVE (no DOWN ever reached the new host);
         // one released while disconnected synced as UP with
         // no preceding DOWN.
-        controller.primaryTouch = (controller_touch_context_t){0, 0};
-        controller.secondaryTouch = (controller_touch_context_t){0, 0};
+        controller.primaryTouch = (controller_touch_context_t){0, 0, NO}; // Review-27
+        controller.secondaryTouch = (controller_touch_context_t){0, 0, NO}; // Review-27
         [self gpSampleGamepadState:controller]; // Review-13 A1
         // Review-11 A-L2: state held across the (re)connect —
         // accumulated while arrival was gated — goes out now,

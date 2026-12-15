@@ -251,6 +251,10 @@ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
     return self;
 }
 
+- (NSString*) gpHostUUID {
+    return [_host.uuid copy];
+}
+
 - (id) initWithAddress:(NSString*) hostAddressPortString httpsPort:(unsigned short)httpsPort serverCert:(NSData*) serverCert {
     self = [super init];
     // Use the same UID for all Moonlight clients to allow them
