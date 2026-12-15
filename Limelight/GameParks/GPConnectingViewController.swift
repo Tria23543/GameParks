@@ -531,6 +531,8 @@ final class GPConnectingViewController: GPBaseViewController {
     }
 
     private func launch(streamVC: UIViewController) {
+        // Review-12 B-M2: never push a second stream screen.
+        guard !launched else { return }
         launched = true
         let settings = DataManager().getSettings()
         // A-43: the stats session starts at the last responsible
@@ -540,7 +542,7 @@ final class GPConnectingViewController: GPBaseViewController {
                                     appName: app.name ?? "Game",
                                     bitrateKbps: settings?.bitrate?.intValue ?? 20000)
         GPSessionController.shared().noteStreamStarted()
-        navigationController?.pushViewController(streamVC, animated: true)
+        gpPushOnce(streamVC) // Review-12 B-M2
     }
 
     private func refreshHost() {

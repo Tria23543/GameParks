@@ -37,7 +37,11 @@
 
 - (void) updateUniqueId:(NSString*)uniqueId {
     [_managedObjectContext performBlockAndWait:^{
-        [self retrieveSettings].uniqueId = uniqueId;
+        Settings *settings = [self retrieveSettings];
+        if (settings == nil) {
+            return; // Review-12 B-M1: no store, nothing to write
+        }
+        settings.uniqueId = uniqueId;
         [self saveData];
     }];
 }
@@ -71,6 +75,9 @@
     
     [_managedObjectContext performBlockAndWait:^{
         Settings* settingsToSave = [self retrieveSettings];
+        if (settingsToSave == nil) {
+            return; // Review-12 B-M1: no store, nothing to write
+        }
         settingsToSave.framerate = [NSNumber numberWithInteger:framerate];
         settingsToSave.bitrate = [NSNumber numberWithInteger:bitrate];
         settingsToSave.height = [NSNumber numberWithInteger:height];
@@ -103,8 +110,12 @@
         return;
     }
     [_managedObjectContext performBlockAndWait:^{
+        NSArray *hostRecords = [self fetchRecords:@"Host"];
+        if (hostRecords == nil) {
+            return; // Review-12 B-L12: fetch failed — no duplicate
+        }
         // Add a new persistent managed object if one doesn't exist
-        Host* parent = [self getHostForTemporaryHost:host withHostRecords:[self fetchRecords:@"Host"]];
+        Host* parent = [self getHostForTemporaryHost:host withHostRecords:hostRecords];
         if (parent == nil) {
             NSEntityDescription* entity = [NSEntityDescription entityForName:@"Host" inManagedObjectContext:self->_managedObjectContext];
             if (entity == nil) {
@@ -122,14 +133,18 @@
 
 - (void) updateAppsForExistingHost:(TemporaryHost *)host {
     [_managedObjectContext performBlockAndWait:^{
-        Host* parent = [self getHostForTemporaryHost:host withHostRecords:[self fetchRecords:@"Host"]];
+        NSArray *hostRecords = [self fetchRecords:@"Host"];
+        NSArray *appRecords = [self fetchRecords:@"App"];
+        if (hostRecords == nil || appRecords == nil) {
+            return; // Review-12 B-L12: fetch failed — no duplicates
+        }
+        Host* parent = [self getHostForTemporaryHost:host withHostRecords:hostRecords];
         if (parent == nil) {
             // The host must exist to be updated
             return;
         }
-        
+
         NSMutableSet *applist = [[NSMutableSet alloc] init];
-        NSArray *appRecords = [self fetchRecords:@"App"];
         for (TemporaryApp* app in host.appList) {
             // Add a new persistent managed object if one doesn't exist
             App* parentApp = [self getAppForTemporaryApp:app withAppRecords:appRecords];
@@ -142,10 +157,27 @@
             }
             
             [app propagateChangesToParent:parentApp withHost:parent];
-            
+
             [applist addObject:parentApp];
         }
-        
+        // Review-12 B-L6/L12: delete stored duplicate app
+        // records for this host (same id, not the kept record)
+        // so they cannot resurface on the next fetch.
+        NSMutableSet *keptIds = [NSMutableSet set];
+        for (App *kept in applist) {
+            if (kept.id.length > 0) {
+                [keptIds addObject:kept.id];
+            }
+        }
+        for (App *record in appRecords) {
+            if (record.host == parent
+                && record.id.length > 0
+                && [keptIds containsObject:record.id]
+                && ![applist containsObject:record]) {
+                [self->_managedObjectContext deleteObject:record];
+            }
+        }
+
         parent.appList = applist;
         
         [self saveData];
@@ -156,7 +188,10 @@
     __block TemporarySettings *tempSettings;
     
     [_managedObjectContext performBlockAndWait:^{
-        tempSettings = [[TemporarySettings alloc] initFromSettings:[self retrieveSettings]];
+        // Review-12 B-M1: propagate nil (see TemporarySettings).
+        Settings *settings = [self retrieveSettings];
+        tempSettings = settings != nil
+            ? [[TemporarySettings alloc] initFromSettings:settings] : nil;
     }];
     
     return tempSettings;
@@ -164,6 +199,9 @@
 
 - (Settings*) retrieveSettings {
     NSArray* fetchedRecords = [self fetchRecords:@"Settings"];
+    if (fetchedRecords == nil) {
+        return nil; // Review-12 B-L12: fetch failed, don't create a duplicate
+    }
     if (fetchedRecords.count == 0) {
         // create a new settings object with the default values
         NSEntityDescription* entity = [NSEntityDescription entityForName:@"Settings" inManagedObjectContext:_managedObjectContext];
@@ -213,8 +251,18 @@
     
     [_managedObjectContext performBlockAndWait:^{
         NSArray *hosts = [self fetchRecords:@"Host"];
-        
+        // Review-12 B-L6/L12: stored duplicate host records
+        // (same UUID) showed as two PCs; first wins. A failed
+        // fetch yields no hosts here, but update paths above
+        // refuse to create duplicates on that basis.
+        NSMutableSet *seenUUIDs = [NSMutableSet set];
         for (Host* host in hosts) {
+            if (host.uuid.length > 0) {
+                if ([seenUUIDs containsObject:host.uuid]) {
+                    continue;
+                }
+                [seenUUIDs addObject:host.uuid];
+            }
             [tempHosts addObject:[[TemporaryHost alloc] initFromHost:host]];
         }
     }];
@@ -261,14 +309,19 @@
     NSFetchRequest* fetchRequest = [[NSFetchRequest alloc] init];
     NSEntityDescription* entity = [NSEntityDescription entityForName:entityName inManagedObjectContext:_managedObjectContext];
     if (entity == nil) {
-        return @[]; // Review-11 B-M1: no store — empty, not a crash
+        // Review-12 B-L12: nil, not empty — "fetch failed" must
+        // not read as "no records", or callers create duplicate
+        // hosts/settings/apps on top of the existing ones.
+        return nil;
     }
     [fetchRequest setEntity:entity];
-    
-    NSError* error;
+
+    NSError* error = nil;
     fetchedRecords = [_managedObjectContext executeFetchRequest:fetchRequest error:&error];
-    //TODO: handle errors
-    
+    if (fetchedRecords == nil) {
+        Log(LOG_E, @"DataManager: fetch of %@ failed: %@", entityName, error);
+        return nil;
+    }
     return fetchedRecords;
 }
 

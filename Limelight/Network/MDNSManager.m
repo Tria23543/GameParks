@@ -37,34 +37,48 @@ static NSString* NV_SERVICE_TYPE = @"_nvstream._tcp";
     return self;
 }
 
-- (void) searchForHosts {
-    if (scanActive) {
-        return;
+// Review-12 B-L13: scanActive/timerPending/services are
+// touched from main, browser-delegate and timer threads.
+- (BOOL) gpScanActive {
+    @synchronized (self) {
+        return scanActive;
     }
-    
-    Log(LOG_I, @"Starting mDNS discovery");
-    scanActive = TRUE;
+}
 
-    if (!timerPending) {
-        timerPending = TRUE;
-
+- (void) searchForHosts {
+    BOOL startTimer = NO;
+    @synchronized (self) {
+        if (scanActive) {
+            return;
+        }
+        Log(LOG_I, @"Starting mDNS discovery");
+        scanActive = TRUE;
+        if (!timerPending) {
+            timerPending = TRUE;
+            startTimer = YES;
+        }
+    }
+    if (startTimer) {
         // Just invoke the timer callback to save a little code
         [self startSearchTimerCallback:nil];
     }
 }
 
 - (void) stopSearching {
-    if (!scanActive) {
-        return;
+    @synchronized (self) { // Review-12 B-L13
+        if (![self gpScanActive]) {
+            return;
+        }
+        Log(LOG_I, @"Stopping mDNS discovery");
+        scanActive = FALSE;
     }
-    
-    Log(LOG_I, @"Stopping mDNS discovery");
-    scanActive = FALSE;
     [mDNSBrowser stop];
 }
 
 - (void) forgetHosts {
-    [services removeAllObjects];
+    @synchronized (self) { // Review-12 B-L13
+        [services removeAllObjects];
+    }
 }
 
 + (NSString*)sockAddrToString:(NSData*)addrData {
@@ -181,7 +195,7 @@ static NSString* NV_SERVICE_TYPE = @"_nvstream._tcp";
     // Review-9 B-L3: a resolve finishing after discovery
     // stopped (e.g. pairing began) must not deliver a host
     // and restart polling.
-    if (!scanActive) {
+    if (![self gpScanActive]) {
         return;
     }
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
@@ -240,7 +254,7 @@ static NSString* NV_SERVICE_TYPE = @"_nvstream._tcp";
         
         host.activeAddress = host.localAddress;
         host.name = service.hostName;
-        if (!self->scanActive) {
+        if (![self gpScanActive]) {
             return; // Review-9 B-L3: stopped while resolving
         }
         [self.callback updateHost:host];
@@ -250,7 +264,7 @@ static NSString* NV_SERVICE_TYPE = @"_nvstream._tcp";
 - (void)netService:(NSNetService *)sender didNotResolve:(NSDictionary *)errorDict {
     Log(LOG_W, @"Did not resolve address for: %@\n%@", sender, [errorDict description]);
 
-    if (!scanActive) {
+    if (![self gpScanActive]) {
         return; // Review-9 B-L3: no retries while stopped
     }
     // Schedule a retry in 2 seconds
@@ -264,20 +278,26 @@ static NSString* NV_SERVICE_TYPE = @"_nvstream._tcp";
 - (void)netServiceBrowser:(NSNetServiceBrowser *)aNetServiceBrowser didFindService:(NSNetService *)aNetService moreComing:(BOOL)moreComing {
     Log(LOG_D, @"Found service: %@", aNetService);
     
-    if (!scanActive) {
+    if (![self gpScanActive]) {
         return; // Review-9 B-L3: do not resolve while stopped
     }
-    if (![services containsObject:aNetService]) {
+    BOOL isNewService = NO;
+    @synchronized (self) { // Review-12 B-L13
+        if (![services containsObject:aNetService]) {
+            [services addObject:aNetService];
+            isNewService = YES;
+        }
+    }
+    if (isNewService) {
         Log(LOG_I, @"Found new host: %@", aNetService.name);
         [aNetService setDelegate:self];
         [aNetService resolveWithTimeout:5];
-        [services addObject:aNetService];
     }
 }
 
 - (void)netServiceBrowser:(NSNetServiceBrowser *)aNetServiceBrowser didRemoveService:(NSNetService *)aNetService moreComing:(BOOL)moreComing {
     Log(LOG_I, @"Removing service: %@", aNetService);
-    [services removeObject:aNetService];
+    @synchronized (self) { [services removeObject:aNetService]; }
 }
 
 - (void)netServiceBrowser:(NSNetServiceBrowser *)aNetServiceBrowser didNotSearch:(NSDictionary *)errorDict {
@@ -288,8 +308,8 @@ static NSString* NV_SERVICE_TYPE = @"_nvstream._tcp";
 
 - (void)startSearchTimerCallback:(NSTimer *)timer {
     // Check if we've been stopped since this was queued
-    if (!scanActive) {
-        timerPending = FALSE;
+    if (![self gpScanActive]) {
+        @synchronized (self) { timerPending = FALSE; }
         return;
     }
     
@@ -310,7 +330,7 @@ static NSString* NV_SERVICE_TYPE = @"_nvstream._tcp";
 
 - (void)retryResolveTimerCallback:(NSTimer *)timer {
     // Check if we've been stopped since this was queued
-    if (!scanActive) {
+    if (![self gpScanActive]) {
         return;
     }
     

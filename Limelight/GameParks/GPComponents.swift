@@ -129,6 +129,21 @@ class GPBaseViewController: UIViewController, UIScrollViewDelegate {
         return container
     }
 
+    /// Review-12 B-M2: push only while this screen is topmost
+    /// and no push/pop transition is already running — a double
+    /// tap otherwise stacked two Connecting screens (and two
+    /// streams fighting over the global Connection).
+    @discardableResult
+    func gpPushOnce(_ viewController: UIViewController) -> Bool {
+        guard let navigation = navigationController,
+              navigation.topViewController === self,
+              navigation.transitionCoordinator == nil else {
+            return false
+        }
+        navigation.pushViewController(viewController, animated: true)
+        return true
+    }
+
     @objc func gpGoBack() {
         if let navigation = navigationController, navigation.viewControllers.count > 1 {
             navigation.popViewController(animated: true)
@@ -157,6 +172,47 @@ class GPBaseViewController: UIViewController, UIScrollViewDelegate {
         presenter.present(alert, animated: true)
     }
 
+    /// Review-12 B-L7: mirror of the engine's address parse —
+    /// hostname/IPv4 with optional :port, bracketed or bare
+    /// IPv6; no scheme, path, spaces or junk port.
+    static func gpIsValidHostAddress(_ address: String) -> Bool {
+        if address.isEmpty || address.count > 255 { return false }
+        if address.contains(where: { $0.isWhitespace || "/?#@\\".contains($0) }) {
+            return false
+        }
+        func validPort(_ s: Substring) -> Bool {
+            guard !s.isEmpty, s.count <= 5, s.allSatisfy({ $0.isNumber }),
+                  let port = Int(s) else { return false }
+            return (1...65535).contains(port)
+        }
+        func validHost(_ s: Substring) -> Bool {
+            !s.isEmpty && s.count <= 253 && s.allSatisfy {
+                $0.isLetter || $0.isNumber || "-._".contains($0)
+            }
+        }
+        func validIPv6(_ s: Substring) -> Bool {
+            s.contains(":") && s.allSatisfy {
+                $0.isHexDigit || ":.%".contains($0)
+            }
+        }
+        if address.hasPrefix("[") {
+            guard let closing = address.firstIndex(of: "]") else { return false }
+            let inside = address[address.index(after: address.startIndex)..<closing]
+            guard validIPv6(inside) else { return false }
+            let rest = address[address.index(after: closing)...]
+            if rest.isEmpty { return true }
+            guard rest.hasPrefix(":") else { return false }
+            return validPort(rest.dropFirst())
+        }
+        if address.contains("[") || address.contains("]") { return false }
+        let colons = address.filter { $0 == ":" }.count
+        if colons == 0 { return validHost(Substring(address)) }
+        if colons > 1 { return validIPv6(Substring(address)) }
+        let parts = address.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count == 2 else { return false }
+        return validHost(parts[0]) && validPort(parts[1])
+    }
+
     /// Manual host add, upstream's addHostClicked pattern with
     /// GameParks wording: an address field, then the engine's own
     /// discoverHost does the validation.
@@ -178,8 +234,13 @@ class GPBaseViewController: UIViewController, UIScrollViewDelegate {
             guard let self = self else { return }
             let address = (alert?.textFields?.first?.text ?? "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !address.isEmpty else {
-                self.presentAlert(title: "Invalid address", message: "Enter the PC's IP address, for example 192.168.1.100.")
+            // Review-12 B-L7: validate before discovery — a
+            // scheme, path, space or junk port used to be
+            // polled as a host forever. Bracketed IPv6
+            // ([2001:db8::1]:47989) and host:port are accepted.
+            guard !address.isEmpty,
+                  Self.gpIsValidHostAddress(address) else {
+                self.presentAlert(title: "Invalid address", message: "Enter the PC's IP address, for example 192.168.1.100. A custom port looks like 192.168.1.100:47989.")
                 return
             }
             GPSessionController.shared().addHost(atAddress: address) { [weak self] success, error in

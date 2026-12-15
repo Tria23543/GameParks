@@ -140,7 +140,10 @@ static const int REFERENCE_HEIGHT = 720;
 
         // If we've moved far enough to confirm this wasn't just human/machine error,
         // mark it as such.
-        if ([self isConfirmedMove:firstLocation from:originalLocation]) {
+        // Review-12 A-L1: compare the two-finger midpoint that
+        // originalLocation holds, not whichever finger the set
+        // happens to list first.
+        if ([self isConfirmedMove:avgLocation from:originalLocation]) {
             touchMoved = true;
         }
         

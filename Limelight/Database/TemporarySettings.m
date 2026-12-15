@@ -12,8 +12,15 @@
 @implementation TemporarySettings
 
 - (id) initFromSettings:(Settings*)settings {
+    // Review-12 B-M1: no settings record must stay nil. Wrapping
+    // nil produced a fake all-zero TemporarySettings that every
+    // caller's nil guard (seed/migrate/stream/settings) then
+    // treated as a real record.
+    if (settings == nil) {
+        return nil;
+    }
     self = [self init];
-    
+
     self.parent = settings;
     
 #if TARGET_OS_TV

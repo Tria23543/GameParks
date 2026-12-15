@@ -40,9 +40,19 @@ enum GPCatalog {
         } else {
             let mac = host.mac ?? ""
             let address = host.activeAddress ?? host.address ?? host.localAddress ?? ""
-            hostKey = "nouuid:" + (host.name ?? "") + "|" + (mac.isEmpty ? address : mac)
+            let identity = (host.name ?? "") + "|" + (mac.isEmpty ? address : mac)
+            // Review-12 B-L3: with no UUID, name, MAC or address
+            // there is nothing stable to key on — key per object
+            // rather than merging every such host into one.
+            hostKey = identity == "|"
+                ? "nouuid:object:\(ObjectIdentifier(host))"
+                : "nouuid:" + identity
         }
-        return hostKey + "|" + (app.id ?? app.name ?? "")
+        let appID = app.id ?? ""
+        let appName = app.name ?? ""
+        let appKey = !appID.isEmpty ? appID
+            : (!appName.isEmpty ? appName : "object:\(ObjectIdentifier(app))")
+        return hostKey + "|" + appKey
     }
 
     /// The host's visible apps, name-sorted — the one list every

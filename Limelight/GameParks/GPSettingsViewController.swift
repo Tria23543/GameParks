@@ -266,10 +266,11 @@ final class GPSettingsViewController: GPBaseViewController {
         oscRow.onToggle = { isOn in
             if isOn {
                 let stored = UserDefaults.standard.integer(forKey: "GPOscPreviousLevel")
-                GPSettingsStore.save(onscreenControls: stored != 0 ? stored : 1)
+                // Review-12 B-L14: clamp a corrupt/exotic stash.
+                GPSettingsStore.save(onscreenControls: (1...3).contains(stored) ? stored : 1)
             } else {
                 let current = GPSettingsStore.current()?.onscreenControls?.intValue ?? 0
-                if current != 0 {
+                if (1...3).contains(current) {
                     UserDefaults.standard.set(current, forKey: "GPOscPreviousLevel")
                 }
                 GPSettingsStore.save(onscreenControls: 0)
@@ -371,13 +372,23 @@ final class GPSettingsViewController: GPBaseViewController {
         // Review-11 B-L2: re-resolve by UUID only when it is
         // non-empty (nil/empty matched the wrong host); the
         // carried object is the identity otherwise.
+        // Review-12 B-L4: the row may be stale (host removed
+        // since it was built) — only a host still in the
+        // session may be selected/pushed, never the carried
+        // object as a fallback.
+        let sessionHosts = GPSessionController.shared().hosts
         let resolved: TemporaryHost?
         if let uuid = sender.hostUUID, !uuid.isEmpty {
-            resolved = GPSessionController.shared().hosts.first(where: { $0.uuid == uuid }) ?? sender.host
+            resolved = sessionHosts.first(where: { $0.uuid == uuid })
+        } else if let carried = sender.host {
+            resolved = sessionHosts.first(where: { $0 === carried })
         } else {
-            resolved = sender.host
+            resolved = nil
         }
-        guard let host = resolved else { return }
+        guard let host = resolved else {
+            performContentRebuild()
+            return
+        }
         GPSessionController.shared().selectHost(host)
         navigationController?.pushViewController(GPHostViewController(host: host), animated: true)
     }
@@ -507,14 +518,18 @@ final class GPStreamSettingsViewController: GPBaseViewController {
         stepper.minimumValue = 1
         stepper.maximumValue = 200
         stepper.stepValue = 1
-        stepper.value = Double(cur?.bitrate?.intValue ?? 20000) / 1000.0
+        // Review-12 B-L14: clamp coherently — stepper, label
+        // and any save must agree on an out-of-range stored
+        // value instead of the stepper silently clamping alone.
+        let effectiveBitrateKbps = min(max(cur?.bitrate?.intValue ?? 20000, 1000), 200000)
+        stepper.value = Double(effectiveBitrateKbps) / 1000.0
         // A-39: the label is built from the stepper's (clamped)
         // value, so the two can never disagree; an out-of-range
         // stored value is only written back clamped on first save.
         // Review-5: label the stored value exactly — a
         // non-whole-Mb/s stored bitrate (e.g. 10500) used to
         // display truncated while the stepper held 10.5.
-        let bitrateValue = gpLabel(gpFormatBitrate(cur?.bitrate?.intValue ?? 20000),
+        let bitrateValue = gpLabel(gpFormatBitrate(effectiveBitrateKbps),
                                    font: GPFont.body(15, weight: .semibold), color: GPColor.textPrimary, lines: 1)
         bitrateValue.tag = 77
         stepper.tintColor = GPColor.accent
@@ -875,15 +890,18 @@ final class GPStreamPanelViewController: UIViewController {
         stepper.minimumValue = 1
         stepper.maximumValue = 200
         stepper.stepValue = 1
-        stepper.value = Double(savedBitrateKbps) / 1000.0
+        // Review-12 B-L14: staged value clamped to the stepper
+        // range so stepper/label/staged/Apply all agree.
+        let clampedStagedKbps = min(max(savedBitrateKbps, 1000), 200000)
+        stepper.value = Double(clampedStagedKbps) / 1000.0
         stepper.tintColor = GPColor.accent
         stepper.addTarget(self, action: #selector(bitrateChanged(_:)), for: .valueChanged)
         // Review-5: the staged value starts at the saved kbps
         // exactly. Staging whole Mb/s made Apply light up on
         // open (10500 staged as 10000) and truncated the
         // bitrate if tapped. The label shows the saved value.
-        stagedBitrateKbps = savedBitrateKbps
-        let bitrateValue = gpLabel(gpFormatBitrate(savedBitrateKbps),
+        stagedBitrateKbps = clampedStagedKbps
+        let bitrateValue = gpLabel(gpFormatBitrate(clampedStagedKbps),
                                    font: GPFont.body(15, weight: .semibold), color: GPColor.textPrimary, lines: 1)
         bitrateValueLabel = bitrateValue
         let bitrateText = UIStackView(arrangedSubviews: [
@@ -940,10 +958,11 @@ final class GPStreamPanelViewController: UIViewController {
             // Auto when nothing was stashed).
             if isOn {
                 let stored = UserDefaults.standard.integer(forKey: "GPOscPreviousLevel")
-                GPSettingsStore.save(onscreenControls: stored != 0 ? stored : 1)
+                // Review-12 B-L14: clamp a corrupt/exotic stash.
+                GPSettingsStore.save(onscreenControls: (1...3).contains(stored) ? stored : 1)
             } else {
                 let current = GPSettingsStore.current()?.onscreenControls?.intValue ?? 0
-                if current != 0 {
+                if (1...3).contains(current) {
                     UserDefaults.standard.set(current, forKey: "GPOscPreviousLevel")
                 }
                 GPSettingsStore.save(onscreenControls: 0)

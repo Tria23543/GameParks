@@ -292,18 +292,37 @@
     }
 }
 
-- (void) startDiscovery {
-    if (shouldDiscover) {
-        return;
-    }
-    
-    Log(LOG_I, @"Starting discovery");
-    shouldDiscover = YES;
-    [_mdnsMan searchForHosts];
-    
+// Review-12 B-L13: shouldDiscover is read/written from main,
+// mDNS and worker threads; all transitions and reads go
+// through the host-queue lock.
+- (BOOL) gpShouldDiscover {
     @synchronized (_hostQueue) {
+        return shouldDiscover;
+    }
+}
+
+- (void) startDiscovery {
+    // Review-12 B-L13: atomic already-running check — two
+    // concurrent starts each added a worker per host.
+    @synchronized (_hostQueue) {
+        if (shouldDiscover) {
+            return;
+        }
+        Log(LOG_I, @"Starting discovery");
+        shouldDiscover = YES;
+        [_mdnsMan searchForHosts];
         for (TemporaryHost* host in _hostQueue) {
-            if (![self isHostPaused:host]) {
+            if ([self isHostPaused:host]) {
+                continue;
+            }
+            BOOL workerAlreadyRunning = NO;
+            for (DiscoveryWorker* worker in [_opQueue operations]) {
+                if (![worker isCancelled] && [self worker:worker matchesHost:host]) {
+                    workerAlreadyRunning = YES;
+                    break;
+                }
+            }
+            if (!workerAlreadyRunning) {
                 [_opQueue addOperation:[self createWorkerForHost:host]];
             }
         }
@@ -311,23 +330,26 @@
 }
 
 - (void) stopDiscovery {
-    if (!shouldDiscover) {
-        return;
+    @synchronized (_hostQueue) { // Review-12 B-L13
+        if (!shouldDiscover) {
+            return;
+        }
+        Log(LOG_I, @"Stopping discovery");
+        shouldDiscover = NO;
+        [_mdnsMan stopSearching];
+        [_opQueue cancelAllOperations];
     }
-    
-    Log(LOG_I, @"Stopping discovery");
-    shouldDiscover = NO;
-    [_mdnsMan stopSearching];
-    [_opQueue cancelAllOperations];
 }
 
 - (void) stopDiscoveryBlocking {
     Log(LOG_I, @"Stopping discovery and waiting for workers to stop");
     
-    if (shouldDiscover) {
-        shouldDiscover = NO;
-        [_mdnsMan stopSearching];
-        [_opQueue cancelAllOperations];
+    @synchronized (_hostQueue) { // Review-12 B-L13
+        if (shouldDiscover) {
+            shouldDiscover = NO;
+            [_mdnsMan stopSearching];
+            [_opQueue cancelAllOperations];
+        }
     }
     
     // Ensure we always wait, just in case discovery
@@ -473,10 +495,13 @@
 - (void)updateHost:(TemporaryHost*)host {
     // Review-9 B-L3: discovery stopped (e.g. for pairing) —
     // a late mDNS resolve must not start polling again.
-    if (!shouldDiscover) {
-        return;
+    NSUInteger removalGeneration;
+    @synchronized (_hostQueue) { // Review-12 B-L13
+        if (!shouldDiscover) {
+            return;
+        }
+        removalGeneration = _removalGeneration;
     }
-    NSUInteger removalGeneration = _removalGeneration;
     // Discover the hosts before adding to eliminate duplicates
     Log(LOG_D, @"Found host through MDNS: %@:", host.name);
     // Since this is on a background thread, we do not need to use the opQueue
@@ -485,8 +510,10 @@
     // removal cannot cancel it; give it the generation check
     // so it aborts before populating/saving a removed host.
     worker.gpShouldContinue = ^BOOL {
-        return self->shouldDiscover
-            && self->_removalGeneration == removalGeneration;
+        @synchronized (self->_hostQueue) { // Review-12 B-L13
+            return self->shouldDiscover
+                && self->_removalGeneration == removalGeneration;
+        }
     };
     [worker discoverHost];
     // Review-9 B-M2/B-L3: recheck after the blocking poll —

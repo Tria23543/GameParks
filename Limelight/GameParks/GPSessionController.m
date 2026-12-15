@@ -255,7 +255,11 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
 #pragma mark - GP v2.5 coalescing / generation helpers
 
 - (NSString *)hostKeyForHost:(TemporaryHost *)host {
-    return host.uuid ?: [NSString stringWithFormat:@"%p", host];
+    // Review-12 B-L3: an empty UUID is as unmatchable as nil —
+    // keying on @"" merged every UUID-less host's generations
+    // and in-flight state into one.
+    return host.uuid.length > 0 ? host.uuid
+        : [NSString stringWithFormat:@"%p", host];
 }
 
 - (NSUInteger)generationForHostKey:(NSString *)key {
@@ -543,7 +547,13 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
     dispatch_async(dispatch_get_main_queue(), ^{
         DataManager *dataMan = [[DataManager alloc] init];
         [dataMan updateHost:host];
-        if ([self hostWithUUID:host.uuid] == nil) {
+        // Review-12 B-L3: a UUID-less host is identified by
+        // pointer only, so re-adopting the same object does not
+        // duplicate it and a different UUID-less host is not
+        // mistaken for it.
+        BOOL alreadyKnown = [self hostWithUUID:host.uuid] != nil
+            || [self->_hosts indexOfObjectIdenticalTo:host] != NSNotFound;
+        if (!alreadyKnown) {
             NSMutableArray<TemporaryHost *> *merged = [self->_hosts mutableCopy];
             [merged addObject:host];
             self->_hosts = [self sortedHosts:merged];
@@ -573,6 +583,20 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
     _lastScanStart = [NSDate date];
     _scanGeneration += 1;
     NSUInteger scanGeneration = _scanGeneration;
+    // Review-12 B-L13: custom-port candidates from known hosts.
+    NSMutableSet<NSNumber*> *candidatePorts = [NSMutableSet set];
+    for (TemporaryHost *known in _hosts) {
+        for (NSString *address in @[known.activeAddress ?: @"", known.localAddress ?: @"",
+                                     known.address ?: @"", known.externalAddress ?: @""]) {
+            if (address.length > 0) {
+                [candidatePorts addObject:@([Utils addressPortStringToPort:address])];
+            }
+        }
+        if (known.httpsPort > 0 && known.httpsPort + 5 <= 65535) {
+            [candidatePorts addObject:@(known.httpsPort + 5)];
+        }
+    }
+    _scanner.candidatePorts = [candidatePorts allObjects];
     __weak typeof(self) weakSelf = self;
     [_scanner scanWithDiscoveryManager:_discMan onHost:^(TemporaryHost *host) {
         [weakSelf adoptScannedHost:host];
@@ -794,14 +818,14 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
             if (![self resultIsCurrentForHost:host generation:generation key:hostKey]) {
                 return;
             }
-            NSMutableArray<NSNumber *> *samples = [NSMutableArray arrayWithArray:(host.uuid != nil ? self->_pingSamplesMs[host.uuid] : nil) ?: @[]];
+            NSMutableArray<NSNumber *> *samples = [NSMutableArray arrayWithArray:(host.uuid.length > 0 ? self->_pingSamplesMs[host.uuid] : nil) ?: @[]];
             [samples addObject:@(elapsedMs)];
             while (samples.count > 10) {
                 [samples removeObjectAtIndex:0];
             }
             // GP v2.8 (D-11): a nil key raises on subscript
             // assignment — skip the write for a UUID-less host.
-            if (host.uuid != nil) {
+            if (host.uuid.length > 0) {
                 self->_pingSamplesMs[host.uuid] = samples;
             }
             [self postHostsChanged];
@@ -1192,7 +1216,7 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
                 // upstream shows an alert and drops to host selection.
                 // GP v2.8 (D-11): a nil key raises on subscript
                 // assignment — skip the write for a UUID-less host.
-                if (host.uuid != nil) {
+                if (host.uuid.length > 0) {
                     self->_appListErrors[host.uuid] =
                         appListResp.statusMessage ?: @"Could not load the game list.";
                 }
@@ -1216,7 +1240,7 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
                 return;
             }
             [self updateAppList:[appListResp getAppList] forHost:host];
-            if (host.uuid != nil) {
+            if (host.uuid.length > 0) {
                 [self->_appListErrors removeObjectForKey:host.uuid];
             }
             [self postAppListChanged:host];
@@ -1288,7 +1312,7 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
 
 - (NSString *)appListErrorForHost:(TemporaryHost *)host {
     // Review-3 B6: a nil key raises on subscript lookup.
-    return host.uuid != nil ? _appListErrors[host.uuid] : nil;
+    return host.uuid.length > 0 ? _appListErrors[host.uuid] : nil; // Review-12 B-L3
 }
 
 /// Upstream updateApplist:forHost:, verbatim apart from the name.
@@ -1300,7 +1324,11 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
         BOOL appAlreadyInList = NO;
         for (TemporaryApp *savedApp in newHostAppList) {
             if ([app.id isEqualToString:savedApp.id]) {
-                savedApp.name = app.name;
+                // Review-12 B-L6: preserve the known name when
+                // the server sent none.
+                if (app.name.length > 0) {
+                    savedApp.name = app.name;
+                }
                 // GP v2.6 (B-21): also refresh the saved app's host —
                 // a stale/duplicate host object here is what made the
                 // read side look for box art under a different host
@@ -1364,10 +1392,11 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
     if (![self canWakeHost:host]) {
         return NO;
     }
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        [WakeOnLanManager wakeHost:host];
-    });
-    return YES;
+    // Review-12 B-L5: return the actual send result, not a
+    // promise — the success alert fired even when every
+    // sendto failed. UDP sends to literal addresses (plus the
+    // broadcast fallback) do not block meaningfully.
+    return [WakeOnLanManager wakeHost:host];
 }
 
 - (void)removeHost:(TemporaryHost *)host {
@@ -1397,7 +1426,7 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
         || (host.uuid.length > 0 && [_selectedHost.uuid isEqualToString:host.uuid])) {
         _selectedHost = nil;
     }
-    if (host.uuid != nil) {
+    if (host.uuid.length > 0) {
         [_appListErrors removeObjectForKey:host.uuid];
         [_pingSamplesMs removeObjectForKey:host.uuid];
     }
@@ -1435,7 +1464,7 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
     // hosts') by handing the manager the UUIDs that remain.
     NSMutableSet<NSString *> *remainingUUIDs = [NSMutableSet set];
     for (TemporaryHost *remainingHost in _hosts) {
-        if (remainingHost.uuid != nil) {
+        if (remainingHost.uuid.length > 0) {
             [remainingUUIDs addObject:remainingHost.uuid];
         }
     }
@@ -1840,7 +1869,7 @@ launchGeneration:(NSNumber *)launchGeneration
 #pragma mark - Ping
 
 - (NSInteger)lastPingMsForHost:(TemporaryHost *)host {
-    NSArray<NSNumber *> *samples = host.uuid != nil ? _pingSamplesMs[host.uuid] : nil;
+    NSArray<NSNumber *> *samples = host.uuid.length > 0 ? _pingSamplesMs[host.uuid] : nil;
     if (samples.count == 0) {
         return -1;
     }
@@ -1858,8 +1887,8 @@ launchGeneration:(NSNumber *)launchGeneration
 }
 
 - (TemporaryHost *)hostWithUUID:(NSString *)uuid {
-    if (uuid == nil) {
-        return nil;
+    if (uuid.length == 0) {
+        return nil; // Review-12 B-L3: empty matches nothing
     }
     for (TemporaryHost *host in _hosts) {
         if ([host.uuid isEqualToString:uuid]) {

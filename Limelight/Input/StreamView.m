@@ -606,6 +606,10 @@ static void gpSendModifierKeys(char modifier, int action) {
 
     // Notify of user interaction and start expiration timer
     [self startInteractionTimer];
+    // Review-12 A-L6: a stationary held touch is still user
+    // interaction — without this the 2s timer expired under a
+    // finger that never moved and interaction "ended".
+    hasUserInteracted = YES;
 
 #if !TARGET_OS_TV
     remaining = [self gpTouchesAfterStylus:remaining];
@@ -1367,6 +1371,16 @@ static void gpSendModifierKeys(char modifier, int action) {
           identifier, isConnected ? "connected" : "disconnected");
     if (!isConnected) {
         [self gpReleaseX1Buttons]; // Review-9 A-L3
+    }
+}
+
+// Review-12 A-L3: X1 buttons held before the connection
+// existed were pressed into the void; replay the mask.
+- (void)gpResendHeldMouseButtons {
+    for (int button = BUTTON_LEFT; button <= BUTTON_X2; button++) {
+        if (_gpX1PressedMask & (1u << button)) {
+            LiSendMouseButtonEvent(BUTTON_ACTION_PRESS, button);
+        }
     }
 }
 

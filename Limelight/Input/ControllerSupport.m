@@ -10,6 +10,7 @@
 #import "Controller.h"
 
 #import "OnScreenControls.h"
+#import "KeyboardSupport.h"
 
 #import "DataManager.h"
 #import <objc/runtime.h>
@@ -491,7 +492,9 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
             // actually sends battery state to the new host.
             [controller.batteryTimer invalidate];
             controller.batteryTimer = nil;
-            controller.lastBatteryLevel = -1;
+            // Review-12 A-L5: -2 sentinel — a real unknown level
+            // is -1 and must not compare equal to "no sample".
+            controller.lastBatteryLevel = -2;
             // Poll for updated battery status every 30 seconds
             controller.batteryTimer = [NSTimer scheduledTimerWithTimeInterval:30 repeats:YES block:^(NSTimer *timer) {
                 if (controller.lastBatteryState != controller.gamepad.battery.batteryState ||
@@ -514,7 +517,11 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
                             break;
                     }
                     
-                    LiSendControllerBatteryEvent(controller.playerIndex, batteryState, (uint8_t)(controller.gamepad.battery.batteryLevel * 100));
+                    // Review-12 A-L5: batteryLevel is -1 when
+                    // unknown; (uint8_t)(-100) sent 156%.
+                    float gpLevel = controller.gamepad.battery.batteryLevel;
+                    gpLevel = gpLevel < 0 ? 0 : (gpLevel > 1 ? 1 : gpLevel);
+                    LiSendControllerBatteryEvent(controller.playerIndex, batteryState, (uint8_t)(gpLevel * 100));
                     
                     controller.lastBatteryState = controller.gamepad.battery.batteryState;
                     controller.lastBatteryLevel = controller.gamepad.battery.batteryLevel;
@@ -531,6 +538,12 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
 {
     if (@available(iOS 14.0, tvOS 14.0, *)) {
         [controller.batteryTimer invalidate];
+        controller.batteryTimer = nil;
+        // Review-12 A-L5: reset the remembered sample so a
+        // later arrival re-sends instead of comparing equal
+        // to a stale pre-disconnect reading.
+        controller.lastBatteryLevel = -2;
+        controller.lastBatteryState = GCDeviceBatteryStateUnknown;
     }
 }
 
@@ -719,10 +732,50 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
     
     // Begin polling for battery status
     [self initializeControllerBattery:limeController];
-    
+
     // Remember that we've reported arrival already
     limeController.reportedArrival = YES;
+    // Review-12 A-L2: held touchpad touches go out now.
+    [self gpSyncTouchpads:limeController];
     return YES;
+}
+
+// Review-12 A-L2: replay both touchpad indices from the pad's
+// current axes. A touch held before arrival (or held stationary
+// across a reconnect) produced no valueChanged, so the host
+// never saw its DOWN.
+-(void) gpSyncTouchpads:(Controller*)controller
+{
+    if (@available(iOS 14.0, tvOS 14.0, *)) {
+        GCController* pad = controller.gamepad;
+        if (pad == nil) {
+            return;
+        }
+        GCControllerDirectionPad* one = pad.physicalInputProfile.dpads[GCInputDualShockTouchpadOne];
+        GCControllerDirectionPad* two = pad.physicalInputProfile.dpads[GCInputDualShockTouchpadTwo];
+        if (one != nil) {
+            [self handleControllerTouchpad:controller touch:one index:0];
+        }
+        if (two != nil) {
+            [self handleControllerTouchpad:controller touch:two index:1];
+        }
+    }
+}
+
+// Review-12 A-L2: a touchpad touch still down at disconnect /
+// cleanup never generates its UP; send it and forget the context.
+-(void) gpReleaseTouchpads:(Controller*)controller
+{
+    controller_touch_context_t contexts[2] = { controller.primaryTouch, controller.secondaryTouch };
+    for (int index = 0; index < 2; index++) {
+        if (controller.reportedArrival && (contexts[index].lastX || contexts[index].lastY)) {
+            float normalizedX = (1.0f + contexts[index].lastX) * 0.5f;
+            float normalizedY = 1.0f - (1.0f + contexts[index].lastY) * 0.5f;
+            LiSendControllerTouchEvent(controller.playerIndex, LI_TOUCH_EVENT_UP, index, normalizedX, normalizedY, 1.0f);
+        }
+    }
+    controller.primaryTouch = (controller_touch_context_t){0, 0};
+    controller.secondaryTouch = (controller_touch_context_t){0, 0};
 }
 
 -(void) handleControllerTouchpad:(Controller*)controller touch:(GCControllerDirectionPad*)touch index:(int)index
@@ -1392,7 +1445,10 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
             
             // Stop battery reports on this controller
             [self cleanupControllerBattery:limeController];
-            
+
+            // Review-12 A-L2: touchpad UP before the zeroed event.
+            [self gpReleaseTouchpads:limeController];
+
             // Review-3 A4: zero the disconnected pad's state so the
             // final event cannot leave a button/stick stuck. The
             // merge is dropped AFTER that event, so a merged OSC's
@@ -1545,6 +1601,25 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
             [self updateFinished:_oscController];
         }
     }
+
+    // Review-12 A-L3: mouse buttons / keys pressed before the
+    // connection existed were sent into the void and never
+    // re-sent, so a held button did nothing until re-pressed.
+    // Replay the tracked masks now that the host is listening.
+    if (@available(iOS 14.0, tvOS 14.0, *)) {
+        for (GCMouse* mouse in [_registeredMice copy]) {
+            if (objc_getAssociatedObject(mouse, GPControllerSupportOwnerKey) != self) {
+                continue;
+            }
+            NSUInteger pressedMask = [objc_getAssociatedObject(mouse, GPMousePressedMaskKey) unsignedIntegerValue];
+            for (int button = BUTTON_LEFT; button <= BUTTON_X2; button++) {
+                if (pressedMask & (1u << button)) {
+                    LiSendMouseButtonEvent(BUTTON_ACTION_PRESS, button);
+                }
+            }
+        }
+    }
+    [KeyboardSupport gpResendHeldKeys];
 }
 
 // Review-3 A10: keep _oscEnabled in step with the level actually
@@ -1599,6 +1674,7 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
     _osc = nil;
 
     for (Controller* controller in [_controllers allValues]) {
+        [self gpReleaseTouchpads:controller]; // Review-12 A-L2
         [self cleanupControllerHaptics:controller];
         [self cleanupControllerMotion:controller];
         [self cleanupControllerBattery:controller];

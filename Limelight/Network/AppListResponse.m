@@ -32,7 +32,12 @@ static const char* TAG_APP_INSTALL_PATH = "AppInstallPath";
 }
 
 - (void) parseData {
-    xmlDocPtr docPtr = xmlParseMemory([self.data bytes], (int)[self.data length]);
+    // Review-12 B-L11: entity-safe parse (see HttpResponse).
+    xmlDocPtr docPtr = self.data.length > 0
+        ? xmlReadMemory([self.data bytes], (int)[self.data length],
+                        NULL, NULL,
+                        XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING)
+        : NULL;
     if (docPtr == NULL) {
         Log(LOG_W, @"An error occured trying to parse xml.");
         return;
@@ -47,9 +52,14 @@ static const char* TAG_APP_INSTALL_PATH = "AppInstallPath";
     
     xmlChar* statusStr = xmlGetProp(node, (const xmlChar*)[TAG_STATUS_CODE UTF8String]);
     if (statusStr != NULL) {
-        int status = (int)[[NSString stringWithUTF8String:(const char*)statusStr] longLongValue];
+        // Review-12 B-L11: strict status parse (see HttpResponse).
+        NSString *statusString = [NSString stringWithUTF8String:(const char*)statusStr];
+        NSScanner *scanner = [NSScanner scannerWithString:statusString ?: @""];
+        NSInteger status = 0;
+        if ([scanner scanInteger:&status] && [scanner isAtEnd]) {
+            self.statusCode = (int)status;
+        }
         xmlFree(statusStr);
-        self.statusCode = status;
     }
     
     xmlChar* statusMsgXml = xmlGetProp(node, (const xmlChar*)[TAG_STATUS_MESSAGE UTF8String]);
@@ -77,7 +87,9 @@ static const char* TAG_APP_INSTALL_PATH = "AppInstallPath";
                 if (!xmlStrcmp(appInfoNode->name, (xmlChar*)TAG_APP_TITLE)) {
                     xmlChar* nodeVal = xmlNodeListGetString(docPtr, appInfoNode->xmlChildrenNode, 1);
                     if (nodeVal != NULL) {
-                        appName = [[NSString alloc] initWithCString:(const char*)nodeVal encoding:NSUTF8StringEncoding];
+                        // Review-12 B-L6: invalid UTF-8 yields nil, which
+                        // then overwrote the known name.
+                        appName = [[NSString alloc] initWithCString:(const char*)nodeVal encoding:NSUTF8StringEncoding] ?: @"";
                         xmlFree(nodeVal);
                     }
                 } else if (!xmlStrcmp(appInfoNode->name, (xmlChar*)TAG_APP_ID)) {

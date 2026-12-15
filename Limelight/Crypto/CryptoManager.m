@@ -253,7 +253,14 @@ static NSData* p12 = nil;
     BIO* keyBio = BIO_new_mem_buf([keyData bytes], (int)[keyData length]);
     EVP_PKEY* pkey = PEM_read_bio_PrivateKey(keyBio, NULL, NULL, NULL);
     BIO_free(keyBio);
-    if (x509 != NULL && pkey != NULL && X509_check_private_key(x509, pkey) == 1) {
+    // Review-12 B-L15: an expired (or not-yet-valid) identity
+    // cert wedged pairing/TLS the same way a corrupt one did —
+    // validate the validity window so it regenerates.
+    BOOL inValidityWindow = x509 != NULL
+        && X509_cmp_current_time(X509_get0_notBefore(x509)) <= 0
+        && X509_cmp_current_time(X509_get0_notAfter(x509)) >= 0;
+    if (x509 != NULL && pkey != NULL && inValidityWindow
+        && X509_check_private_key(x509, pkey) == 1) {
         const unsigned char* p12Bytes = [p12Data bytes];
         PKCS12* p12 = d2i_PKCS12(NULL, &p12Bytes, (long)[p12Data length]);
         if (p12 != NULL) {
@@ -310,6 +317,9 @@ static NSData* p12 = nil;
 }
 
 + (NSData*)getKeyFromCertKeyPair:(CertKeyPair*)certKeyPair {
+    if (certKeyPair == NULL || certKeyPair->pkey == NULL) {
+        return nil; // Review-12 B-L15
+    }
     BIO* bio = BIO_new(BIO_s_mem());
     
     PEM_write_bio_PrivateKey_traditional(bio, certKeyPair->pkey, NULL, NULL, 0, NULL, NULL);
@@ -322,6 +332,9 @@ static NSData* p12 = nil;
 }
 
 + (NSData*)getP12FromCertKeyPair:(CertKeyPair*)certKeyPair {
+    if (certKeyPair == NULL || certKeyPair->p12 == NULL) {
+        return nil; // Review-12 B-L15
+    }
     BIO* bio = BIO_new(BIO_s_mem());
     
     i2d_PKCS12_bio(bio, certKeyPair->p12);
@@ -334,6 +347,9 @@ static NSData* p12 = nil;
 }
 
 + (NSData*)getCertFromCertKeyPair:(CertKeyPair*)certKeyPair {
+    if (certKeyPair == NULL || certKeyPair->x509 == NULL) {
+        return nil; // Review-12 B-L15
+    }
     BIO* bio = BIO_new(BIO_s_mem());
     
     PEM_write_bio_X509(bio, certKeyPair->x509);

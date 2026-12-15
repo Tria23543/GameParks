@@ -50,8 +50,16 @@ static const int dynamicPorts[numDynamicPorts] = {
         return NO;
     }
     // All-zero is "no MAC reported", not an address.
-    return [hex rangeOfCharacterFromSet:
-        [NSCharacterSet characterSetWithCharactersInString:@"123456789abcdefABCDEF"]].location != NSNotFound;
+    if ([hex rangeOfCharacterFromSet:
+        [NSCharacterSet characterSetWithCharactersInString:@"123456789abcdefABCDEF"]].location == NSNotFound) {
+        return NO;
+    }
+    // Review-12 B-L5: broadcast (ff:ff:…) and multicast (low
+    // bit of the first octet set) are not a PC's MAC — a wake
+    // packet addressed to them wakes nothing in particular.
+    unsigned int firstOctet = 0;
+    [[NSScanner scannerWithString:[hex substringToIndex:2]] scanHexInt:&firstOctet];
+    return (firstOctet & 0x01) == 0;
 }
 
 + (BOOL) wakeHost:(TemporaryHost*)host {
@@ -65,6 +73,8 @@ static const int dynamicPorts[numDynamicPorts] = {
     if (wolPayload.length != 102) {
         return NO;
     }
+    // Review-12 B-L5: success means a packet actually went out.
+    BOOL sentAny = NO;
 
     for (int i = 0; i < 5; i++) {
         NSString* address;
@@ -127,12 +137,21 @@ static const int dynamicPorts[numDynamicPorts] = {
                                  0,
                                  (struct sockaddr*)&addr,
                                  curr->ai_addrlen);
+                if (err == (long)[wolPayload length]) {
+                    sentAny = YES;
+                }
                 Log(LOG_I, @"Sending WOL packet to port %u returned: %ld", staticPorts[j], err);
             }
             
             for (int j = 0; j < numDynamicPorts; j++) {
-                // Offset the WoL dynamic ports by the base port
-                unsigned short port = ((int)dynamicPorts[j] - 47989) + basePort;
+                // Offset the WoL dynamic ports by the base port.
+                // Review-12 B-L5: clamp — a base port near either
+                // end wrapped the unsigned short to a wrong port.
+                int portValue = ((int)dynamicPorts[j] - 47989) + basePort;
+                if (portValue < 1 || portValue > 65535) {
+                    continue;
+                }
+                unsigned short port = (unsigned short)portValue;
                 
                 [WakeOnLanManager populateAddress:&addr withPort:port];
                 long err = sendto(wolSocket,
@@ -141,6 +160,9 @@ static const int dynamicPorts[numDynamicPorts] = {
                                  0,
                                  (struct sockaddr*)&addr,
                                  curr->ai_addrlen);
+                if (err == (long)[wolPayload length]) {
+                    sentAny = YES;
+                }
                 Log(LOG_I, @"Sending WOL packet to port %u returned: %ld", port, err);
             }
             
@@ -148,7 +170,7 @@ static const int dynamicPorts[numDynamicPorts] = {
         }
         freeaddrinfo(res);
     }
-    return YES;
+    return sentAny; // Review-12 B-L5
 }
 
 + (NSData*) createPayload:(TemporaryHost*)host {

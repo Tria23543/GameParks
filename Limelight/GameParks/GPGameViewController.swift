@@ -38,6 +38,7 @@ final class GPGameViewController: GPBaseViewController {
     /// disabled and the completion may only act while this page
     /// is still topmost.
     private var quitInFlight = false
+    private var connectingInFlight = false // Review-12 B-M2
     private weak var playButton: UIButton?
 
     init(host: TemporaryHost, app: TemporaryApp) {
@@ -77,6 +78,8 @@ final class GPGameViewController: GPBaseViewController {
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
+        // Review-12 B-M2: back on this page — Play may fire again.
+        connectingInFlight = false
         // A-31: appearance goes through the scroll-safe path.
         requestContentRebuild()
     }
@@ -243,8 +246,8 @@ final class GPGameViewController: GPBaseViewController {
         } else {
             let running = session.runningApp(for: host)
             let playButton = gpPrimaryButton(isThisApp(running) ? "Resume on \(host.name ?? "your PC")" : "Play on \(host.name ?? "your PC")")
-            playButton.isEnabled = !quitInFlight // Review-4 B-M3
-            playButton.alpha = quitInFlight ? 0.5 : 1.0
+            playButton.isEnabled = !quitInFlight && !connectingInFlight // Review-4 B-M3, Review-12 B-M2
+            playButton.alpha = (quitInFlight || connectingInFlight) ? 0.5 : 1.0
             self.playButton = playButton
             playButton.addTarget(self, action: #selector(playTapped(_:)), for: .touchUpInside)
             dynamicStack.addArrangedSubview(playButton)
@@ -379,7 +382,17 @@ final class GPGameViewController: GPBaseViewController {
     }
 
     private func pushConnecting(app target: TemporaryApp) {
-        navigationController?.pushViewController(GPConnectingViewController(host: host, app: target), animated: true)
+        // Review-12 B-M2: one Connecting screen per Play, Play
+        // disabled while it is being pushed.
+        guard !connectingInFlight else { return }
+        connectingInFlight = true
+        playButton?.isEnabled = false
+        playButton?.alpha = 0.5
+        if !gpPushOnce(GPConnectingViewController(host: host, app: target)) {
+            connectingInFlight = false
+            playButton?.isEnabled = !quitInFlight
+            playButton?.alpha = quitInFlight ? 0.5 : 1.0
+        }
     }
 
     @objc private func openHostPage() {

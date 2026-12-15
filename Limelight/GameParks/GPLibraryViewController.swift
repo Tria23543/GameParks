@@ -604,10 +604,29 @@ final class GPLibraryViewController: GPBaseViewController {
 
     // MARK: - Actions — navigation first
 
+    /// Review-12 B-L4: the rendering host may have been removed
+    /// since the rows were built; acting on it resurrects a
+    /// deleted PC. Resolve to a host still in the session
+    /// (identity, or non-empty UUID), else the current selection.
+    private func currentActionHost() -> TemporaryHost? {
+        let session = GPSessionController.shared()
+        if let rendering = renderingHost {
+            if let current = session.hosts.first(where: { $0 === rendering }) {
+                return current
+            }
+            if let uuid = rendering.uuid, !uuid.isEmpty,
+               let current = session.hosts.first(where: { $0.uuid == uuid }) {
+                return current
+            }
+            return nil
+        }
+        return session.selectedHost ?? session.hosts.first
+    }
+
     @objc private func appRowTapped(_ sender: GPAppRow) {
         // A-74: resolve against the rendering host, via the row's
         // dedicated appKey (A-27).
-        guard let host = renderingHost ?? GPSessionController.shared().selectedHost ?? GPSessionController.shared().hosts.first,
+        guard let host = currentActionHost(),
               let key = sender.appKey,
               let app = GPCatalog.sortedApps(for: host).first(where: { GPCatalog.appKey(host: host, app: $0) == key })
         else { return }
@@ -623,13 +642,13 @@ final class GPLibraryViewController: GPBaseViewController {
     @objc private func openHostPage() {
         // B-16: resolve against the rendering host (A-74), not the
         // session's possibly since-changed selection.
-        guard let host = renderingHost ?? GPSessionController.shared().selectedHost ?? GPSessionController.shared().hosts.first else { return }
+        guard let host = currentActionHost() else { return }
         navigationController?.pushViewController(GPHostViewController(host: host), animated: true)
     }
 
     @objc private func retryAppList() {
         // B-16: rendering host first, as in openHostPage.
-        guard let host = renderingHost ?? GPSessionController.shared().selectedHost ?? GPSessionController.shared().hosts.first else { return }
+        guard let host = currentActionHost() else { return }
         GPSessionController.shared().fetchAppList(for: host)
     }
 }

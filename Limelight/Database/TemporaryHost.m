@@ -52,11 +52,28 @@
     
     NSMutableSet *appList = [[NSMutableSet alloc] init];
 
+    // Review-12 B-L6: stored duplicate app records (same id)
+    // showed as two entries — the set cannot dedupe them when
+    // equality keys on a possibly-empty host UUID. First wins,
+    // preferring a named record over a nameless duplicate.
+    NSMutableDictionary<NSString*, TemporaryApp*> *byId = [NSMutableDictionary dictionary];
     for (App* app in host.appList) {
         TemporaryApp *tempApp = [[TemporaryApp alloc] initFromApp:app withTempHost:self];
+        if (tempApp.id.length > 0) {
+            TemporaryApp *existing = byId[tempApp.id];
+            if (existing != nil) {
+                if (existing.name.length == 0 && tempApp.name.length > 0) {
+                    [appList removeObject:existing];
+                    byId[tempApp.id] = tempApp;
+                    [appList addObject:tempApp];
+                }
+                continue;
+            }
+            byId[tempApp.id] = tempApp;
+        }
         [appList addObject:tempApp];
     }
-    
+
     self.appList = appList;
     
     return self;

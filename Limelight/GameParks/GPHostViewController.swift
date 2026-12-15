@@ -199,7 +199,7 @@ final class GPHostViewController: GPBaseViewController {
             } else {
                 let note = GPMessageView()
                 note.configure(title: "Wake isn't available",
-                               message: "This PC never reported its MAC address, so a wake-up packet can't be addressed to it. It will appear here by itself when it's on.",
+                               message: "This PC hasn't reported a usable MAC address, so a wake-up packet can't be addressed to it. It will appear here by itself when it's on.",
                                actionTitle: nil)
                 dynamicStack.addArrangedSubview(note)
             }
@@ -209,7 +209,11 @@ final class GPHostViewController: GPBaseViewController {
         dynamicStack.addArrangedSubview(gpSectionHeader("This PC"))
         let serverRow = GPRow(showsChevron: false)
         serverRow.titleLabel.text = "Server software"
-        serverRow.valueLabel.text = host.isNvidiaServerSoftware ? "GeForce Experience" : "Sunshine"
+        // Review-12 B-L16: unknown until the host has actually
+        // answered — not defaulting to "Sunshine".
+        serverRow.valueLabel.text = host.state == .unknown
+            ? "Not checked yet"
+            : (host.isNvidiaServerSoftware ? "GeForce Experience" : "Sunshine")
         dynamicStack.addArrangedSubview(serverRow)
 
         let connectionRow = GPRow(showsChevron: false)
@@ -223,7 +227,7 @@ final class GPHostViewController: GPBaseViewController {
         if let active = host.activeAddress, let local = host.localAddress, active == local {
             connectionRow.subtitle = "Home Wi-Fi · same network"
         } else if host.activeAddress != nil {
-            connectionRow.subtitle = "Remote connection"
+            connectionRow.subtitle = "Network connection" // Review-12 B-L16: may still be LAN
         } else if host.state == .online {
             connectionRow.subtitle = "Online · Sunshine ready"
         } else if host.state == .offline {
@@ -238,7 +242,7 @@ final class GPHostViewController: GPBaseViewController {
         let controllerRow = GPRow(showsChevron: false)
         controllerRow.titleLabel.text = "Controller"
         let controllerConnected = !GCController.controllers().isEmpty
-        controllerRow.subtitle = controllerConnected ? "Bluetooth · connected to iPhone" : "Connect a Bluetooth controller to play"
+        controllerRow.subtitle = controllerConnected ? "Connected to iPhone" : "Connect a controller to play" // Review-12 B-L16: may be wired
         controllerRow.valueLabel.text = controllerConnected ? "Ready" : "Not connected"
         dynamicStack.addArrangedSubview(controllerRow)
 

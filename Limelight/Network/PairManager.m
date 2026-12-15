@@ -19,6 +19,22 @@
     HttpManager* _httpManager;
     NSData* _clientCert;
     id<PairCallback> _callback;
+    // Review-12 B-L8: the background task id, ended exactly
+    // once — by finishPairing, by a cancelled stage, or by the
+    // expiration handler itself (which previously only logged,
+    // so iOS killed the app for not ending it).
+    UIBackgroundTaskIdentifier _bgTaskId;
+}
+
+- (void) gpEndBackgroundTask {
+    UIBackgroundTaskIdentifier bgId;
+    @synchronized (self) {
+        bgId = _bgTaskId;
+        _bgTaskId = UIBackgroundTaskInvalid;
+    }
+    if (bgId != UIBackgroundTaskInvalid) {
+        [[UIApplication sharedApplication] endBackgroundTask:bgId];
+    }
 }
 
 - (id) initWithManager:(HttpManager*)httpManager clientCert:(NSData*)clientCert callback:(id<PairCallback>)callback {
@@ -26,6 +42,7 @@
     _httpManager = httpManager;
     _clientCert = clientCert;
     _callback = callback;
+    _bgTaskId = UIBackgroundTaskInvalid;
     return self;
 }
 
@@ -55,7 +72,16 @@
                 [_callback pairFailed:@"Missing XML element"];
                 return;
             }            
-            [self initiatePairWithPin:PIN forServerMajorVersion:[[appversion substringToIndex:1] intValue] withState:[serverInfoResp getStringTag:@"state"]];
+            // Review-12 B-L8: parse the whole major number —
+            // substringToIndex:1 read version "10.x" as 1 and
+            // picked the wrong hash for pairing.
+            NSScanner *versionScanner = [NSScanner scannerWithString:appversion];
+            NSInteger majorVersion = 0;
+            if (![versionScanner scanInteger:&majorVersion] || majorVersion < 0) {
+                [_callback pairFailed:@"Missing XML element"];
+                return;
+            }
+            [self initiatePairWithPin:PIN forServerMajorVersion:(int)majorVersion withState:[serverInfoResp getStringTag:@"state"]];
         } else {
             [_callback alreadyPaired];
         }
@@ -73,16 +99,12 @@
     // and this would tear that pairing down. No failure
     // callback either: cancellation already reset the UI.
     if ([self isCancelled]) {
-        if (bgId != UIBackgroundTaskInvalid) {
-            [[UIApplication sharedApplication] endBackgroundTask:bgId];
-        }
+        [self gpEndBackgroundTask];
         return;
     }
     [_httpManager executeRequestSynchronously:[HttpRequest requestWithUrlRequest:[_httpManager newUnpairRequest]]];
     
-    if (bgId != UIBackgroundTaskInvalid) {
-        [[UIApplication sharedApplication] endBackgroundTask:bgId];
-    }
+    [self gpEndBackgroundTask];
     
     if (![resp isStatusOk]) {
         // Use the response error if the request failed
@@ -94,14 +116,10 @@
 
 - (void) finishPairing:(UIBackgroundTaskIdentifier)bgId withSuccess:(NSData*)derCertBytes {
     if ([self isCancelled]) { // Review-9 B-M1: see above
-        if (bgId != UIBackgroundTaskInvalid) {
-            [[UIApplication sharedApplication] endBackgroundTask:bgId];
-        }
+        [self gpEndBackgroundTask];
         return;
     }
-    if (bgId != UIBackgroundTaskInvalid) {
-        [[UIApplication sharedApplication] endBackgroundTask:bgId];
-    }
+    [self gpEndBackgroundTask];
     
     [_callback pairSuccessful:derCertBytes];
 }
@@ -112,14 +130,21 @@
     
     // Start a background task to help prevent the app from being killed
     // while pairing is in progress.
+    __weak PairManager *weakSelf = self;
     UIBackgroundTaskIdentifier bgId = [[UIApplication sharedApplication] beginBackgroundTaskWithName:@"Pairing PC" expirationHandler:^{
         Log(LOG_W, @"Background pairing time has expired!");
+        // Review-12 B-L8: must end the task here or iOS
+        // terminates the app.
+        [weakSelf gpEndBackgroundTask];
     }];
+    @synchronized (self) {
+        _bgTaskId = bgId;
+    }
     
     NSData* salt = [Utils randomBytes:16];
     NSData* saltedPIN = [self concatData:salt with:[PIN dataUsingEncoding:NSUTF8StringEncoding]];
 
-    Log(LOG_I, @"PIN: %@, salt %@", PIN, salt);
+    // Review-12 B-L9: never log the PIN or salt.
     
     HttpResponse* pairResp = [[HttpResponse alloc] init];
     [_httpManager executeRequestSynchronously:[HttpRequest requestForResponse:pairResp withUrlRequest:[_httpManager newPairRequest:salt clientCert:_clientCert]]];
@@ -127,9 +152,7 @@
         // Review-9 B-M1: stop between stages; finishPairing:
         // would skip the /unpair, but do not advance a
         // superseded attempt any further either.
-        if (bgId != UIBackgroundTaskInvalid) {
-            [[UIApplication sharedApplication] endBackgroundTask:bgId];
-        }
+        [self gpEndBackgroundTask];
         return;
     }
     if (![self verifyResponseStatus:pairResp]) {
@@ -186,9 +209,7 @@
         // Review-9 B-M1: stop between stages; finishPairing:
         // would skip the /unpair, but do not advance a
         // superseded attempt any further either.
-        if (bgId != UIBackgroundTaskInvalid) {
-            [[UIApplication sharedApplication] endBackgroundTask:bgId];
-        }
+        [self gpEndBackgroundTask];
         return;
     }
     if (![self verifyResponseStatus:challengeResp]) {
@@ -230,9 +251,7 @@
         // Review-9 B-M1: stop between stages; finishPairing:
         // would skip the /unpair, but do not advance a
         // superseded attempt any further either.
-        if (bgId != UIBackgroundTaskInvalid) {
-            [[UIApplication sharedApplication] endBackgroundTask:bgId];
-        }
+        [self gpEndBackgroundTask];
         return;
     }
     if (![self verifyResponseStatus:secretResp]) {
@@ -282,9 +301,7 @@
         // Review-9 B-M1: stop between stages; finishPairing:
         // would skip the /unpair, but do not advance a
         // superseded attempt any further either.
-        if (bgId != UIBackgroundTaskInvalid) {
-            [[UIApplication sharedApplication] endBackgroundTask:bgId];
-        }
+        [self gpEndBackgroundTask];
         return;
     }
     if (![self verifyResponseStatus:clientSecretResp]) {
@@ -298,9 +315,7 @@
         // Review-9 B-M1: stop between stages; finishPairing:
         // would skip the /unpair, but do not advance a
         // superseded attempt any further either.
-        if (bgId != UIBackgroundTaskInvalid) {
-            [[UIApplication sharedApplication] endBackgroundTask:bgId];
-        }
+        [self gpEndBackgroundTask];
         return;
     }
     if (![self verifyResponseStatus:clientPairChallengeResp]) {

@@ -61,10 +61,21 @@
     
     NSString* address = [Utils addressPortStringToAddress:hostAddressPortString];
     unsigned short port = [Utils addressPortStringToPort:hostAddressPortString];
-    
-    // If this is an IPv6 literal, we must properly enclose it in brackets
+
+    // Review-12 B-L7: an unparseable address leaves the base
+    // URLs nil, so every request is the handled nil-request
+    // "Host is unreachable" — never "http://(null):47989".
+    if (address.length == 0) {
+        _urlSafeHostName = nil;
+        _baseHTTPURL = nil;
+        _baseHTTPSURL = nil;
+        return self;
+    }
+    // If this is an IPv6 literal, we must properly enclose it in
+    // brackets; a zone id's % must be percent-encoded in a URL.
     if ([address containsString:@":"]) {
-        _urlSafeHostName = [NSString stringWithFormat:@"[%@]", address];
+        NSString *encoded = [address stringByReplacingOccurrencesOfString:@"%" withString:@"%25"];
+        _urlSafeHostName = [NSString stringWithFormat:@"[%@]", encoded];
     } else {
         _urlSafeHostName = address;
     }
@@ -79,6 +90,9 @@
 }
 
 - (BOOL) ensureHttpsUrlPopulated:(bool)fastFail {
+    if (_urlSafeHostName == nil) {
+        return NO; // Review-12 B-L7
+    }
     if (!_baseHTTPSURL) {
         // Use the caller's provided port if one was specified
         if (_host && _host.httpsPort != 0) {
@@ -123,7 +137,10 @@
     __block NSString* httpStatusMessage = nil;
     __block dispatch_semaphore_t requestLock = dispatch_semaphore_create(0);
     
-    Log(LOG_D, @"Making Request: %@", request);
+    // Review-12 B-L9: log only scheme/host/path — the full URL
+    // carries salt, pairing secret and rikey.
+    Log(LOG_D, @"Making Request: %@://%@%@",
+        request.request.URL.scheme, request.request.URL.host, request.request.URL.path);
     NSURLSession* urlSession = [NSURLSession sessionWithConfiguration:[NSURLSessionConfiguration ephemeralSessionConfiguration] delegate:self delegateQueue:nil];
     [[urlSession dataTaskWithRequest:request.request completionHandler:^(NSData * __nullable data, NSURLResponse * __nullable response, NSError * __nullable error) {
         
@@ -138,8 +155,16 @@
             }
             Log(LOG_D, @"Received response: %@", response);
 
-            if (data != NULL) {
-                Log(LOG_D, @"\n\nReceived data: %@\n\n", [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding]);
+            // Review-12 B-L11: cap the body. An unbounded
+            // response was copied, XML-parsed and (for box art)
+            // written to disk at whatever size the server sent.
+            if (data != NULL && data.length > 16 * 1024 * 1024) {
+                Log(LOG_W, @"Response body too large: %lu bytes", (unsigned long)data.length);
+                respError = [NSError errorWithDomain:NSURLErrorDomain
+                                                code:NSURLErrorDataLengthExceedsMaximum
+                                            userInfo:nil];
+            }
+            else if (data != NULL) {
                 if ([[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] != nil) {
                     requestResp = [HttpManager fixXmlVersion:data];
                 } else {
@@ -162,6 +187,12 @@
         // it here so the retriever can refuse non-200 bodies instead of
         // caching an error page as box art.
         if ([request.response isKindOfClass:[AppAssetResponse class]] && httpStatusCode != -1) {
+            request.response.statusCode = httpStatusCode;
+            request.response.statusMessage = httpStatusMessage;
+        }
+        else if (httpStatusCode >= 400) {
+            // Review-12 B-L11: an HTTP error is an error even
+            // when the body is XML claiming status 200.
             request.response.statusCode = httpStatusCode;
             request.response.statusMessage = httpStatusMessage;
         }
@@ -196,7 +227,22 @@
     }
 }
 
+// Review-12 B-L7: percent-encode a query value. Device name /
+// app ID / pairing secret were interpolated raw, so a value
+// containing &, =, # or a space broke (or injected) parameters.
+- (NSString*) gpEncodedQueryValue:(NSString*)value {
+    if (value == nil) {
+        return @"";
+    }
+    NSCharacterSet *allowed = [NSCharacterSet characterSetWithCharactersInString:
+        @"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"];
+    return [value stringByAddingPercentEncodingWithAllowedCharacters:allowed] ?: @"";
+}
+
 - (NSURLRequest*) createRequestFromString:(NSString*) urlString timeout:(int)timeout {
+    if (urlString == nil || [urlString containsString:@"(null)"]) {
+        return nil; // Review-12 B-L7: no base URL, no request
+    }
     NSURL* url = [[NSURL alloc] initWithString:urlString];
     // Review-7: a user-typed address with a space (or a host field
     // the server filled with one) makes the URL nil, and
@@ -204,7 +250,7 @@
     // executeRequestSynchronously: already turns a nil request
     // into a "Host is unreachable" response.
     if (url == nil) {
-        Log(LOG_W, @"Invalid request URL: %@", urlString);
+        Log(LOG_W, @"Invalid request URL"); // Review-12 B-L9: may carry secrets
         return nil;
     }
     NSMutableURLRequest* request = [NSMutableURLRequest requestWithURL:url];
@@ -214,7 +260,7 @@
 
 - (NSURLRequest*) newPairRequest:(NSData*)salt clientCert:(NSData*)clientCert {
     NSString* urlString = [NSString stringWithFormat:@"%@/pair?uniqueid=%@&devicename=%@&updateState=1&phrase=getservercert&salt=%@&clientcert=%@",
-                           _baseHTTPURL, _uniqueId, _deviceName, [self bytesToHex:salt], [self bytesToHex:clientCert]];
+                           _baseHTTPURL, _uniqueId, [self gpEncodedQueryValue:_deviceName], [self bytesToHex:salt], [self bytesToHex:clientCert]];
     // This call blocks while waiting for the user to input the PIN on the PC
     return [self createRequestFromString:urlString timeout:EXTRA_LONG_TIMEOUT_SEC];
 }
@@ -226,18 +272,18 @@
 
 - (NSURLRequest*) newChallengeRequest:(NSData*)challenge {
     NSString* urlString = [NSString stringWithFormat:@"%@/pair?uniqueid=%@&devicename=%@&updateState=1&clientchallenge=%@",
-                           _baseHTTPURL, _uniqueId, _deviceName, [self bytesToHex:challenge]];
+                           _baseHTTPURL, _uniqueId, [self gpEncodedQueryValue:_deviceName], [self bytesToHex:challenge]];
     return [self createRequestFromString:urlString timeout:NORMAL_TIMEOUT_SEC];
 }
 
 - (NSURLRequest*) newChallengeRespRequest:(NSData*)challengeResp {
     NSString* urlString = [NSString stringWithFormat:@"%@/pair?uniqueid=%@&devicename=%@&updateState=1&serverchallengeresp=%@",
-                           _baseHTTPURL, _uniqueId, _deviceName, [self bytesToHex:challengeResp]];
+                           _baseHTTPURL, _uniqueId, [self gpEncodedQueryValue:_deviceName], [self bytesToHex:challengeResp]];
     return [self createRequestFromString:urlString timeout:NORMAL_TIMEOUT_SEC];
 }
 
 - (NSURLRequest*) newClientSecretRespRequest:(NSString*)clientPairSecret {
-    NSString* urlString = [NSString stringWithFormat:@"%@/pair?uniqueid=%@&devicename=%@&updateState=1&clientpairingsecret=%@", _baseHTTPURL, _uniqueId, _deviceName, clientPairSecret];
+    NSString* urlString = [NSString stringWithFormat:@"%@/pair?uniqueid=%@&devicename=%@&updateState=1&clientpairingsecret=%@", _baseHTTPURL, _uniqueId, [self gpEncodedQueryValue:_deviceName], [self gpEncodedQueryValue:clientPairSecret]];
     return [self createRequestFromString:urlString timeout:NORMAL_TIMEOUT_SEC];
 }
 
@@ -246,7 +292,7 @@
         return nil;
     }
     
-    NSString* urlString = [NSString stringWithFormat:@"%@/pair?uniqueid=%@&devicename=%@&updateState=1&phrase=pairchallenge", _baseHTTPSURL, _uniqueId, _deviceName];
+    NSString* urlString = [NSString stringWithFormat:@"%@/pair?uniqueid=%@&devicename=%@&updateState=1&phrase=pairchallenge", _baseHTTPSURL, _uniqueId, [self gpEncodedQueryValue:_deviceName]];
     return [self createRequestFromString:urlString timeout:NORMAL_TIMEOUT_SEC];
 }
 
@@ -296,7 +342,7 @@
     
     NSString* urlString = [NSString stringWithFormat:@"%@/%@?uniqueid=%@&appid=%@&mode=%dx%dx%d&additionalStates=1&sops=%d&rikey=%@&rikeyid=%d%@&localAudioPlayMode=%d&surroundAudioInfo=%d&remoteControllersBitmap=%d&gcmap=%d&gcpersist=%d%s",
                            _baseHTTPSURL, verb, _uniqueId,
-                           config.appID,
+                           [self gpEncodedQueryValue:config.appID],
                            config.width, config.height, fps,
                            config.optimizeGameSettings ? 1 : 0,
                            [Utils bytesToHex:config.riKey], config.riKeyId,
@@ -306,7 +352,8 @@
                            config.gamepadMask, config.gamepadMask,
                            !config.multiController ? 1 : 0,
                            LiGetLaunchUrlQueryParameters()];
-    Log(LOG_I, @"Requesting: %@", urlString);
+    // Review-12 B-L9: urlString contains the rikey — do not log it.
+    Log(LOG_I, @"Requesting launch/resume");
     // This blocks while the app is launching
     return [self createRequestFromString:urlString timeout:LONG_TIMEOUT_SEC];
 }
@@ -325,7 +372,7 @@
         return nil;
     }
     
-    NSString* urlString = [NSString stringWithFormat:@"%@/appasset?uniqueid=%@&appid=%@&AssetType=2&AssetIdx=0", _baseHTTPSURL, _uniqueId, appId];
+    NSString* urlString = [NSString stringWithFormat:@"%@/appasset?uniqueid=%@&appid=%@&AssetType=2&AssetIdx=0", _baseHTTPSURL, _uniqueId, [self gpEncodedQueryValue:appId]];
     return [self createRequestFromString:urlString timeout:NORMAL_TIMEOUT_SEC];
 }
 

@@ -112,7 +112,10 @@ final class GPStats {
             return
         }
         let duration = currentAccumulatedDuration()
-        if duration >= 1 {
+        // Review-12 B-L14: sub-second stretches are real
+        // playtime; discarding them lost time at every
+        // bitrate change and for short sessions.
+        if duration > 0 {
             appendRecord(GPSessionRecord(appKey: key, appName: name, start: start,
                                          duration: duration, bitrateKbps: activeBitrateKbps,
                                          countsAsSession: !activeSessionRecorded))
@@ -139,11 +142,19 @@ final class GPStats {
         activeAccumulated = 0
         activeStretchStartUptime = nil
         stopHeartbeat()
-        UserDefaults.standard.removeObject(forKey: activeSessionKey)
-        guard duration >= 1 else { return }
+        guard duration > 0 else {
+            UserDefaults.standard.removeObject(forKey: activeSessionKey)
+            return
+        }
+        // Review-12 B-L14: record + aggregates + active-session
+        // removal land in one synchronised batch — a crash
+        // between removing the active session and saving the
+        // record lost the session; the reverse duplicated it
+        // on reconcile.
         appendRecord(GPSessionRecord(appKey: key, appName: name, start: start,
                                      duration: duration, bitrateKbps: bitrate,
-                                     countsAsSession: countsAsSession))
+                                     countsAsSession: countsAsSession),
+                     clearingActiveSession: true)
     }
 
     private func currentAccumulatedDuration() -> TimeInterval {
@@ -154,7 +165,8 @@ final class GPStats {
         return total
     }
 
-    private func appendRecord(_ record: GPSessionRecord) {
+    private func appendRecord(_ record: GPSessionRecord,
+                              clearingActiveSession: Bool = false) {
         records.append(record)
         lifetimeSeconds += record.duration
         if record.countsAsSession {
@@ -173,7 +185,7 @@ final class GPStats {
             gameEntry.lastPlayed = sessionEnd
         }
         lifetimePerGame[record.appKey] = gameEntry
-        saveAggregates()
+        saveAggregates(synchronize: false)
         // Keep the store bounded and reasonably recent. Pruning
         // touches only the record list, never the aggregates above.
         let cutoff = Date().addingTimeInterval(-180 * 24 * 3600)
@@ -181,7 +193,12 @@ final class GPStats {
         if records.count > 500 {
             records = Array(records.suffix(500))
         }
-        save()
+        save(synchronize: false)
+        if clearingActiveSession {
+            UserDefaults.standard.removeObject(forKey: activeSessionKey)
+        }
+        // Review-12 B-L14: one flush for the whole batch.
+        UserDefaults.standard.synchronize()
     }
 
     // MARK: - Background pausing (A-44)
@@ -215,6 +232,7 @@ final class GPStats {
                                    "recorded": activeSessionRecorded,
                                    "bitrate": activeBitrateKbps]
         UserDefaults.standard.set(dict, forKey: activeSessionKey)
+        UserDefaults.standard.synchronize()
     }
 
     private func startHeartbeat() {
@@ -234,12 +252,12 @@ final class GPStats {
     /// process died mid-stream: credit it up to its last heartbeat.
     private func reconcilePersistedActiveSession() {
         guard let dict = UserDefaults.standard.dictionary(forKey: activeSessionKey) else { return }
-        UserDefaults.standard.removeObject(forKey: activeSessionKey)
         guard let key = dict["key"] as? String,
               let name = dict["name"] as? String,
               let startTs = dict["start"] as? Double,
               let heartbeatTs = dict["heartbeat"] as? Double,
               let bitrate = dict["bitrate"] as? Int else {
+            UserDefaults.standard.removeObject(forKey: activeSessionKey)
             return
         }
         // B-10: credit the pause-aware accumulated duration the
@@ -251,11 +269,16 @@ final class GPStats {
         } else {
             duration = max(heartbeatTs - startTs, 0)
         }
-        guard duration >= 1 else { return }
+        guard duration > 0 else {
+            UserDefaults.standard.removeObject(forKey: activeSessionKey)
+            return
+        }
+        // Review-12 B-L14: atomic batch (see endSession).
         appendRecord(GPSessionRecord(appKey: key, appName: name,
                                      start: Date(timeIntervalSince1970: startTs),
                                      duration: duration, bitrateKbps: bitrate,
-                                     countsAsSession: !(dict["recorded"] as? Bool ?? false)))
+                                     countsAsSession: !(dict["recorded"] as? Bool ?? false)),
+                     clearingActiveSession: true)
     }
 
     // MARK: - Aggregates
@@ -405,7 +428,7 @@ final class GPStats {
         }
     }
 
-    private func saveAggregates() {
+    private func saveAggregates(synchronize: Bool = true) {
         let perGame: [[String: Any]] = lifetimePerGame.map { entry in
             var dict: [String: Any] = ["key": entry.key, "name": entry.value.name, "seconds": entry.value.seconds]
             // C-21: persist the last-played date with the other
@@ -419,6 +442,9 @@ final class GPStats {
                                    "totalSessions": lifetimeSessions,
                                    "totalStreamedBits": lifetimeStreamedBits,
                                    "perGame": perGame], forKey: aggregatesKey)
+        if synchronize {
+            UserDefaults.standard.synchronize()
+        }
     }
 
     private static func load() -> [GPSessionRecord] {
@@ -441,7 +467,7 @@ final class GPStats {
         }
     }
 
-    private func save() {
+    private func save(synchronize: Bool = true) {
         let raw: [[String: Any]] = records.map {
             ["key": $0.appKey, "name": $0.appName,
              "start": $0.start.timeIntervalSince1970,
@@ -449,6 +475,9 @@ final class GPStats {
              "session": $0.countsAsSession]
         }
         UserDefaults.standard.set(raw, forKey: storageKey)
+        if synchronize {
+            UserDefaults.standard.synchronize()
+        }
     }
 }
 

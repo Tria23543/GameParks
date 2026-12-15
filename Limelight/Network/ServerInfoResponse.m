@@ -34,7 +34,12 @@
     if (mac.length > 0) {
         host.mac = mac;
     }
-    host.currentGame = [[self getStringTag:TAG_CURRENT_GAME] trim];
+    // Review-12 B-L11: preserve the known current game when
+    // the tag is missing (nil overwrote it).
+    NSString *currentGame = [[self getStringTag:TAG_CURRENT_GAME] trim];
+    if (currentGame != nil) {
+        host.currentGame = currentGame;
+    }
     
     NSInteger httpsPort;
     // Review-11 B-L8: a server-supplied port outside 1-65535
@@ -44,8 +49,10 @@
         && httpsPort >= 1 && httpsPort <= 65535) {
         host.httpsPort = (unsigned short)httpsPort;
     }
-    else {
-        // Use the default if it's not specified
+    else if (host.httpsPort == 0) {
+        // Review-12 B-L11: default only when nothing is known —
+        // a missing/junk tag must not overwrite a known
+        // custom HTTPS port with 47984.
         host.httpsPort = 47984;
     }
     
@@ -79,8 +86,12 @@
     // unsigned-short port parameter below.
     if (![self getIntTag:TAG_EXTERNAL_PORT value:&externalHttpPort]
         || externalHttpPort < 1 || externalHttpPort > 65535) {
-        // Use our active port if it's not specified
-        if (host.activeAddress) {
+        // Review-12 B-L11: preserve a known external port on a
+        // missing/junk tag before falling back.
+        if (host.externalAddress) {
+            externalHttpPort = [Utils addressPortStringToPort:host.externalAddress];
+        }
+        else if (host.activeAddress) {
             externalHttpPort = [Utils addressPortStringToPort:host.activeAddress];
         }
         else {
@@ -107,26 +118,33 @@
     }
     
     NSString *state = [[self getStringTag:TAG_STATE] trim];
-    if (![state hasSuffix:@"_SERVER_BUSY"]) {
+    if (state.length > 0 && ![state hasSuffix:@"_SERVER_BUSY"]) {
         // GFE 2.8 started keeping currentgame set to the last game played. As a result, it no longer
         // has the semantics that its name would indicate. To contain the effects of this change as much
         // as possible, we'll force the current game to zero if the server isn't in a streaming session.
         host.currentGame = @"0";
     }
     
-    // GFE uses the Mjolnir codename in their state enum values
-    host.isNvidiaServerSoftware = [state containsString:@"MJOLNIR"];
+    // GFE uses the Mjolnir codename in their state enum values.
+    // Review-12 B-L11: only overwrite when state was reported.
+    if (state.length > 0) {
+        host.isNvidiaServerSoftware = [state containsString:@"MJOLNIR"];
+    }
     
     NSInteger pairStatus;
-    if ([self getIntTag:TAG_PAIR_STATUS value:&pairStatus]) {
+    if ([self getIntTag:TAG_PAIR_STATUS value:&pairStatus]
+        && (pairStatus == 0 || pairStatus == 1)) {
         host.pairState = pairStatus ? PairStatePaired : PairStateUnpaired;
-    } else {
+    } else if (host.pairState == PairStateUnknown) {
+        // Review-12 B-L11: missing/junk PairStatus preserves a
+        // known pair state instead of resetting it to Unknown.
         host.pairState = PairStateUnknown;
     }
     
-    NSString *serverCodecModeString = [self getStringTag:@"ServerCodecModeSupport"];
-    if (serverCodecModeString != nil) {
-        host.serverCodecModeSupport = [[serverCodecModeString trim] intValue];
+    NSInteger codecMode;
+    if ([self getIntTag:@"ServerCodecModeSupport" value:&codecMode]
+        && codecMode >= 0 && codecMode <= 0xFFFF) {
+        host.serverCodecModeSupport = (int)codecMode;
     }
 }
 

@@ -880,6 +880,7 @@
         [self->_streamView showOnScreenControls];
 
         [self->_controllerSupport connectionEstablished];
+        [self->_streamView gpResendHeldMouseButtons]; // Review-12 A-L3
 
 #if !TARGET_OS_TV
         // GameParks v2.11: apply the persisted display aspect mode

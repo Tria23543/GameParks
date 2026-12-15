@@ -11,6 +11,36 @@
 
 @implementation KeyboardSupport
 
+// Review-12 A-L3: keys currently held on a physical keyboard,
+// keyCode -> modifier flags, so a press that landed before the
+// connection existed can be replayed on connectionEstablished.
+static NSMutableDictionary<NSNumber*, NSNumber*>* gpHeldKeys;
+
++ (void) gpTrackKey:(short)keyCode down:(BOOL)down modifiers:(char)modifiers {
+    @synchronized ([KeyboardSupport class]) {
+        if (gpHeldKeys == nil) {
+            gpHeldKeys = [NSMutableDictionary dictionary];
+        }
+        if (down) {
+            gpHeldKeys[@(keyCode)] = @(modifiers);
+        } else {
+            [gpHeldKeys removeObjectForKey:@(keyCode)];
+        }
+    }
+}
+
++ (void) gpResendHeldKeys {
+    NSDictionary<NSNumber*, NSNumber*>* held;
+    @synchronized ([KeyboardSupport class]) {
+        held = [gpHeldKeys copy];
+    }
+    for (NSNumber* keyCode in held) {
+        LiSendKeyboardEvent(0x8000 | [keyCode shortValue],
+                            KEY_ACTION_DOWN,
+                            [held[keyCode] charValue]);
+    }
+}
+
 + (BOOL)sendKeyEventForPress:(UIPress*)press down:(BOOL)down API_AVAILABLE(ios(13.4)) {
     if (press.key != nil) {
         return [KeyboardSupport sendKeyEvent:press.key down:down];
@@ -36,6 +66,7 @@
                 return NO;
         }
         
+        [KeyboardSupport gpTrackKey:keyCode down:down modifiers:0];
         LiSendKeyboardEvent(0x8000 | keyCode,
                             down ? KEY_ACTION_DOWN : KEY_ACTION_UP,
                             0);
@@ -259,6 +290,7 @@
         }
     }
     
+    [KeyboardSupport gpTrackKey:keyCode down:down modifiers:modifierFlags];
     LiSendKeyboardEvent(0x8000 | keyCode,
                         down ? KEY_ACTION_DOWN : KEY_ACTION_UP,
                         modifierFlags);

@@ -47,6 +47,12 @@ import Foundation
     private var generation = 0
     private let generationLock = NSLock()
 
+    /// Review-12 B-L13: extra HTTP ports to probe, from known
+    /// hosts (their address ports, and httpsPort + 5 — Sunshine's
+    /// HTTPS port sits 5 below its HTTP port). A PC on a custom
+    /// port was invisible to a 47989-only sweep.
+    @objc var candidatePorts: [NSNumber] = []
+
     /// Invalidates any sweep still running; its remaining probes are
     /// skipped and its hosts are dropped.
     @objc func cancel() {
@@ -93,18 +99,32 @@ import Foundation
                 // leave() is guaranteed whatever happens below,
                 // including a validation that has to be abandoned.
                 defer { group.leave() }
-                guard self.currentGeneration() == gen,
-                      Self.isGameStreamPortOpen(address),
-                      // Re-check after the probe: a cancel that landed
-                      // during it must not start a full validation
-                      // for a sweep already declared invalid.
-                      self.currentGeneration() == gen else {
-                    return
+                // Review-12 B-L13: probe the standard port plus
+                // any custom ports known hosts use.
+                var ports: [UInt16] = [Self.gameStreamPort]
+                for candidate in self.candidatePorts {
+                    let port = candidate.uint16Value
+                    if port != 0 && !ports.contains(port) {
+                        ports.append(port)
+                    }
                 }
-                if let host = self.validate(address: address, discoveryManager: discoveryManager,
-                                            isCurrent: { self.currentGeneration() == gen }),
-                   self.currentGeneration() == gen {
-                    onHost(host)
+                for port in ports {
+                    guard self.currentGeneration() == gen,
+                          Self.isGameStreamPortOpen(address, port: port),
+                          // Re-check after the probe: a cancel that landed
+                          // during it must not start a full validation
+                          // for a sweep already declared invalid.
+                          self.currentGeneration() == gen else {
+                        continue
+                    }
+                    let target = port == Self.gameStreamPort
+                        ? address : "\(address):\(port)"
+                    if let host = self.validate(address: target, discoveryManager: discoveryManager,
+                                                isCurrent: { self.currentGeneration() == gen }),
+                       self.currentGeneration() == gen {
+                        onHost(host)
+                        break
+                    }
                 }
             }
         }
@@ -270,7 +290,7 @@ import Foundation
 
     /// Fast non-blocking connect with a short timeout: true only if
     /// something accepts TCP connections on the GameStream port.
-    private static func isGameStreamPortOpen(_ address: String) -> Bool {
+    private static func isGameStreamPortOpen(_ address: String, port: UInt16) -> Bool {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { return false }
         defer { close(fd) }
@@ -284,7 +304,7 @@ import Foundation
         var addr = sockaddr_in()
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = gameStreamPort.bigEndian
+        addr.sin_port = port.bigEndian
         guard inet_pton(AF_INET, address, &addr.sin_addr) == 1 else { return false }
 
         let connectResult = withUnsafePointer(to: &addr) { ptr in

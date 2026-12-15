@@ -55,20 +55,27 @@ class X1Mouse: NSObject {
     @objc func start() {
         centralManager = CBCentralManager(delegate: self, queue: nil)
     }
+
+    // Review-12 A-L4: shared with the characteristic extension
+    // below (its storage is already a single static).
+    static var lastButtonsState: UInt8 {
+        get { return X1KitButtonsState.value }
+        set { X1KitButtonsState.value = newValue }
+    }
+}
+
+private enum X1KitButtonsState {
+    static var value: UInt8 = 0
 }
 
 extension CBCharacteristic {
-    private struct X1KitState {
-        static var buttonsState: UInt8 = 0
-    }
-
     var x1LastButtonsState: UInt8 {
         get {
-            return X1KitState.buttonsState
+            return X1Mouse.lastButtonsState
         }
 
         set(newValue) {
-            X1KitState.buttonsState = newValue
+            X1Mouse.lastButtonsState = newValue
         }
     }
 }
@@ -114,6 +121,16 @@ extension X1Mouse: CBCentralManagerDelegate {
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
+        // Review-12 A-L4: release any buttons held at disconnect
+        // and reset the remembered state, so they neither stick
+        // on the host nor suppress the next press after reconnect.
+        for bit: UInt8 in 0...2 {
+            if bitState(value: X1Mouse.lastButtonsState, forBit: bit) == (1 << bit),
+               let button = X1MouseButton(rawValue: bit) {
+                delegate?.mouseUp(identifier: peripheral.identifier, button: button)
+            }
+        }
+        X1Mouse.lastButtonsState = 0
         delegate?.connectedStateDidChange(identifier: peripheral.identifier, isConnected: false)
 
         centralManager?.connect(peripheral)
@@ -243,11 +260,16 @@ extension X1Mouse: CBPeripheralDelegate {
                 }
 
                 // check to see if any bits in the button state have changed
-
+                // Review-12 A-L4: snapshot the previous state and
+                // update it once, after the loop — updating it
+                // inside the loop made every simultaneous button
+                // after the first compare against the NEW state
+                // and vanish.
+                let previousButtonsState = characteristic.x1LastButtonsState
                 for bit: UInt8 in 0...2 {
                     guard let button = X1MouseButton(rawValue: bit) else { continue }
 
-                    if bitState(value: reportData[0], forBit: bit) == bitState(value: characteristic.x1LastButtonsState, forBit: bit) {
+                    if bitState(value: reportData[0], forBit: bit) == bitState(value: previousButtonsState, forBit: bit) {
                         continue
                     }
 
@@ -256,9 +278,8 @@ extension X1Mouse: CBPeripheralDelegate {
                     } else {
                         delegate?.mouseUp(identifier: peripheral.identifier, button: button)
                     }
-
-                    characteristic.x1LastButtonsState = UInt8.init(reportData[0])
                 }
+                characteristic.x1LastButtonsState = UInt8.init(reportData[0])
 
                 // check whether wheel moved
 

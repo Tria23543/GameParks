@@ -90,8 +90,14 @@ final class GPHomeViewController: GPBaseViewController {
     // MARK: - Rendering
 
     private static func greeting() -> String {
+        // Review-12 B-L16: midnight-5am is not "morning".
         let hour = Calendar.current.component(.hour, from: Date())
-        return hour < 12 ? "Good morning" : (hour < 17 ? "Good afternoon" : "Good evening")
+        switch hour {
+        case 5..<12: return "Good morning"
+        case 12..<17: return "Good afternoon"
+        case 17..<22: return "Good evening"
+        default: return "Good night"
+        }
     }
 
     override func rebuildContent() {

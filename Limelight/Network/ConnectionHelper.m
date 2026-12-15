@@ -24,8 +24,16 @@
         [hMan executeRequestSynchronously:[HttpRequest requestForResponse:appListResp withUrlRequest:[hMan newAppListRequest]]];
         if (![appListResp isStatusOk] || [appListResp getAppList] == nil) {
             Log(LOG_W, @"Failed to get applist on try %d: %@", i, appListResp.statusMessage);
-            
-            // Wait for one second then retry
+            // Review-12 B-L11: retry only transient failures
+            // (transport, 408/425/429, 5xx) — a definitive 4xx
+            // will not change — and never sleep after the
+            // final attempt.
+            NSInteger status = appListResp.statusCode;
+            BOOL transient = status <= 0 || status == 408 || status == 425
+                || status == 429 || status >= 500;
+            if (!transient || i == 4) {
+                break;
+            }
             [NSThread sleepForTimeInterval:1];
         }
         else {

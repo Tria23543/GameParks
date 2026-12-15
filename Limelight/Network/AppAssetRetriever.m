@@ -47,7 +47,11 @@ static const int MAX_ATTEMPTS = 5;
         // for empty bodies, so Sunshine's normal no-art shape — a
         // bare 404 with no body — was retried all 5 attempts.)
         NSInteger statusCode = appAssetResp.statusCode;
-        if (statusCode >= 400 && statusCode < 500) {
+        // Review-12 B-L10: 408/425/429 are transient — treating
+        // every 4xx as definitive suppressed art for an hour
+        // after a timeout or rate-limit.
+        BOOL transient4xx = statusCode == 408 || statusCode == 425 || statusCode == 429;
+        if (statusCode >= 400 && statusCode < 500 && !transient4xx) {
             outcome = AppAssetRetrievalOutcomeDefinitiveNoArt;
             break;
         }
@@ -55,7 +59,11 @@ static const int MAX_ATTEMPTS = 5;
         // GP v2.6 (B-02): an empty body is no body at all — v2.5's
         // data != nil test let a 0-byte 200 response be written as a
         // "cover" that no existence check would ever re-fetch.
-        NSData *data = (appAssetResp.data.length > 0) ? appAssetResp.data : nil;
+        // Review-12 B-L10: bound the body — an unbounded 200
+        // was probed, rendered and written to disk as-is.
+        NSData *data = (appAssetResp.data.length > 0
+                        && appAssetResp.data.length <= 16 * 1024 * 1024)
+            ? appAssetResp.data : nil;
         if (statusCode == 200 && data != nil) {
             // GP v2.5 (A-02): only a real 200 body is box art. An error
             // body must never be cached. (5xx and transport failures

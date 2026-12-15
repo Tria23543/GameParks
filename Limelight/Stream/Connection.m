@@ -60,13 +60,32 @@ static int audioFrameSize;
 
 static VideoDecoderRenderer* renderer;
 
+// Review-12 B-M2: the locks were created check-then-set in
+// init — two Connections initialising concurrently (double
+// Connecting) could each create a different lock and then
+// "serialise" on different objects. Create them exactly once.
+static void GPEnsureConnectionLocks(void)
+{
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        initLock = [[NSLock alloc] init];
+        videoStatsLock = [[NSLock alloc] init];
+    });
+}
+
 int DrDecoderSetup(int videoFormat, int width, int height, int redrawRate, void* context, int drFlags)
 {
     [renderer setupWithVideoFormat:videoFormat width:width height:height frameRate:redrawRate];
+    // Review-12 B-M2: reset under the same lock getVideoStats
+    // reads with — an unlocked memset could hand the overlay a
+    // half-reset stats window.
+    GPEnsureConnectionLocks();
+    [videoStatsLock lock];
     lastFrameNumber = 0;
     activeVideoFormat = videoFormat;
     memset(&currentVideoStats, 0, sizeof(currentVideoStats));
     memset(&lastVideoStats, 0, sizeof(lastVideoStats));
+    [videoStatsLock unlock];
     return 0;
 }
 
@@ -82,6 +101,7 @@ void DrStop(void)
 
 -(BOOL) getVideoStats:(video_stats_t*)stats
 {
+    GPEnsureConnectionLocks();
     // We return lastVideoStats because it is a complete 1 second window
     [videoStatsLock lock];
     if (lastVideoStats.endTime != 0) {
@@ -388,6 +408,7 @@ void ClSetControllerLED(uint16_t controllerNumber, uint8_t r, uint8_t g, uint8_t
 
 -(void) terminate
 {
+    GPEnsureConnectionLocks();
     BOOL started;
     @synchronized (self) {
         // Review-5: idempotent — willMove and the termination
@@ -451,14 +472,8 @@ void ClSetControllerLED(uint16_t controllerNumber, uint8_t r, uint8_t g, uint8_t
 
     // Use a lock to ensure that only one thread is initializing
     // or deinitializing a connection at a time.
-    if (initLock == nil) {
-        initLock = [[NSLock alloc] init];
-    }
-    
-    if (videoStatsLock == nil) {
-        videoStatsLock = [[NSLock alloc] init];
-    }
-    
+    GPEnsureConnectionLocks(); // Review-12 B-M2
+
     // Review-8: a nil/invalid-bracket host address (or a missing
     // appVersion) makes the C string NULL and strncpy crashes.
     NSString *rawAddress = [Utils addressPortStringToAddress:config.host] ?: @"";
@@ -560,6 +575,7 @@ void ClSetControllerLED(uint16_t controllerNumber, uint8_t r, uint8_t g, uint8_t
 
 -(void) main
 {
+    GPEnsureConnectionLocks();
     [initLock lock];
     @synchronized (self) {
         // Review-5: terminated while queued — never start a

@@ -25,13 +25,21 @@
 }
 
 - (BOOL) getIntTag:(NSString *)tag value:(NSInteger*)value {
-    NSString* stringVal = [self getStringTag:tag];
-    if (stringVal != nil) {
-        *value = [stringVal integerValue];
-        return true;
-    } else {
+    NSString* stringVal = [[self getStringTag:tag]
+        stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (stringVal.length == 0) {
         return false;
     }
+    // Review-12 B-L11: strict whole-string parse — "47984junk"
+    // and "abc" used to read as 47984 and 0, overwriting known
+    // ports/pair state with garbage-derived values.
+    NSScanner *scanner = [NSScanner scannerWithString:stringVal];
+    NSInteger parsed = 0;
+    if (![scanner scanInteger:&parsed] || ![scanner isAtEnd]) {
+        return false;
+    }
+    *value = parsed;
+    return true;
 }
 
 - (BOOL) isStatusOk {
@@ -40,7 +48,14 @@
 
 - (void) parseData {
     _elements = [[NSMutableDictionary alloc] init];
-    xmlDocPtr docPtr = xmlParseMemory([self.data bytes], (int)[self.data length]);
+    // Review-12 B-L11: entity-safe parse — no network access,
+    // no external entity expansion (XXE / billion-laughs), and
+    // libxml2's default size/depth limits stay on (no HUGE).
+    xmlDocPtr docPtr = self.data.length > 0
+        ? xmlReadMemory([self.data bytes], (int)[self.data length],
+                        NULL, NULL,
+                        XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING)
+        : NULL;
     if (docPtr == NULL) {
         Log(LOG_W, @"An error occured trying to parse xml.");
         return;
@@ -55,9 +70,15 @@
 
     xmlChar* statusStr = xmlGetProp(node, (const xmlChar*)[TAG_STATUS_CODE UTF8String]);
     if (statusStr != NULL) {
-        int status = (int)[[NSString stringWithUTF8String:(const char*)statusStr] longLongValue];
+        // Review-12 B-L11: strict status parse; junk/invalid
+        // UTF-8 leaves the failure default, not 0.
+        NSString *statusString = [NSString stringWithUTF8String:(const char*)statusStr];
+        NSScanner *scanner = [NSScanner scannerWithString:statusString ?: @""];
+        NSInteger status = 0;
+        if ([scanner scanInteger:&status] && [scanner isAtEnd]) {
+            self.statusCode = (int)status;
+        }
         xmlFree(statusStr);
-        self.statusCode = status;
     }
     
     xmlChar* statusMsgXml = xmlGetProp(node, (const xmlChar*)[TAG_STATUS_MESSAGE UTF8String]);
@@ -101,7 +122,7 @@
     
     xmlFreeDoc(docPtr);
     
-    Log(LOG_D, @"Parsed XML data: %@", _elements);
+    // Review-12 B-L9: elements can carry pairing material.
 }
 
 @end

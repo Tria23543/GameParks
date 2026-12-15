@@ -129,32 +129,45 @@ static NSString* DB_NAME = @"Limelight_iOS.sqlite";
 // If the context doesn't already exist, it is created and bound to the persistent store coordinator for the application.
 - (NSManagedObjectContext *)managedObjectContext
 {
-    if (_managedObjectContext != nil) {
+    // Review-12 B-L12: synchronised stack — concurrent first
+    // access from discovery/session threads could build two
+    // contexts/coordinators and split the store.
+    @synchronized (self) {
+        if (_managedObjectContext != nil) {
+            return _managedObjectContext;
+        }
+        NSPersistentStoreCoordinator *coordinator = [self persistentStoreCoordinator];
+        if (coordinator != nil) {
+            _managedObjectContext = [[NSManagedObjectContext alloc] initWithConcurrencyType:NSPrivateQueueConcurrencyType];
+            [_managedObjectContext setPersistentStoreCoordinator:coordinator];
+        }
         return _managedObjectContext;
     }
-    
-    NSPersistentStoreCoordinator *coordinator = [self persistentStoreCoordinator];
-    if (coordinator != nil) {
-        _managedObjectContext = [[NSManagedObjectContext alloc] initWithConcurrencyType:NSPrivateQueueConcurrencyType];
-        [_managedObjectContext setPersistentStoreCoordinator:coordinator];
-    }
-    return _managedObjectContext;
 }
 
 // Returns the managed object model for the application.
 // If the model doesn't already exist, it is created from the application's model.
 - (NSManagedObjectModel *)managedObjectModel
 {
-    if (_managedObjectModel != nil) {
+    @synchronized (self) { // Review-12 B-L12
+        if (_managedObjectModel != nil) {
+            return _managedObjectModel;
+        }
+        _managedObjectModel = [NSManagedObjectModel mergedModelFromBundles:nil];
         return _managedObjectModel;
     }
-    _managedObjectModel = [NSManagedObjectModel mergedModelFromBundles:nil];
-    return _managedObjectModel;
 }
 
 // Returns the persistent store coordinator for the application.
 // If the coordinator doesn't already exist, it is created and the application's store added to it.
 - (NSPersistentStoreCoordinator *)persistentStoreCoordinator
+{
+    @synchronized (self) { // Review-12 B-L12 (recursive: model getter re-takes it)
+        return [self gpPersistentStoreCoordinatorLocked];
+    }
+}
+
+- (NSPersistentStoreCoordinator *)gpPersistentStoreCoordinatorLocked
 {
     if (_persistentStoreCoordinator != nil) {
         return _persistentStoreCoordinator;
@@ -201,11 +214,17 @@ static NSString* DB_NAME = @"Limelight_iOS.sqlite";
         }
 
         Log(LOG_E, @"Critical database error: %@, %@", error, [error userInfo]);
-        if (attempt == 0) {
+        if (attempt == 0 && [self gpStoreErrorIsCorruption:error]) {
             // Drop the database and retry once on a fresh
             // coordinator (the ivar stays nil until an add
             // actually succeeds).
             [self dropDatabase];
+        } else if (attempt == 0) {
+            // Review-12 B-L12: disk-full / IO / busy is not
+            // corruption — dropping the database would destroy
+            // the user's hosts/settings for a transient fault.
+            // Surface nil and leave the file for a later launch.
+            return nil;
         }
     }
 
@@ -221,11 +240,42 @@ static NSString* DB_NAME = @"Limelight_iOS.sqlite";
     return [[[NSFileManager defaultManager] URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask] lastObject];
 }
 
+// Review-12 B-L12: only corruption / incompatible-schema
+// errors justify dropping the store.
+- (BOOL) gpStoreErrorIsCorruption:(NSError*)error {
+    if (error == nil) {
+        return NO;
+    }
+    if ([error.domain isEqualToString:NSCocoaErrorDomain]) {
+        // Incompatible version hash / schema, migration failure.
+        return error.code == 134100 || error.code == 134140
+            || error.code == 134110 || error.code == 134120
+            || error.code == 134130;
+    }
+    if ([error.domain isEqualToString:@"NSSQLiteErrorDomain"]) {
+        // SQLITE_CORRUPT (11), SQLITE_NOTADB (26). Not FULL (13),
+        // IOERR (10), BUSY (5) or CANTOPEN (14).
+        return error.code == 11 || error.code == 26;
+    }
+    NSError *underlying = error.userInfo[NSUnderlyingErrorKey];
+    return underlying != nil && underlying != error
+        && [self gpStoreErrorIsCorruption:underlying];
+}
+
 - (void) dropDatabase
 {
-    // Delete the file on disk
-    [[NSFileManager defaultManager] removeItemAtURL:[self getStoreURL] error:nil];
-    
+    // Delete the file on disk, plus its WAL/SHM/journal
+    // sidecars — leaving them let SQLite resurrect or
+    // re-corrupt the fresh store (Review-12 B-L12).
+    NSURL *storeURL = [self getStoreURL];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    [fm removeItemAtURL:storeURL error:nil];
+    for (NSString *suffix in @[@"-wal", @"-shm", @"-journal"]) {
+        NSURL *sidecar = [NSURL fileURLWithPath:
+            [[storeURL path] stringByAppendingString:suffix]];
+        [fm removeItemAtURL:sidecar error:nil];
+    }
+
 #if TARGET_OS_TV
     // Also delete the copy in the NSUserDefaults on tvOS
     [[NSUserDefaults standardUserDefaults] removeObjectForKey:DB_NAME];

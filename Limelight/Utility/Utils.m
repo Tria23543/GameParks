@@ -83,42 +83,94 @@ NSString *const deviceName = @"roth";
 }
 
 + (BOOL) parseAddressPortString:(NSString*)addressPort address:(NSRange*)address port:(NSRange*)port {
-    if (![addressPort containsString:@":"]) {
-        // If there's no port or IPv6 separator, the whole thing is an address
+    // Review-12 B-L7: validate the whole string. The old parse
+    // accepted spaces, schemes, paths, junk after a bracket and
+    // unbracketed IPv6 (cut at the first colon, so
+    // "2001:db8::1" became host "2001"), and callers then built
+    // URLs like "http://(null):47989" or polled a wrong host.
+    if (addressPort.length == 0) {
+        return FALSE;
+    }
+    NSCharacterSet *forbidden = [NSCharacterSet characterSetWithCharactersInString:@" \t\r\n/?#@\\"];
+    if ([addressPort rangeOfCharacterFromSet:forbidden].location != NSNotFound
+        || [addressPort rangeOfCharacterFromSet:[NSCharacterSet controlCharacterSet]].location != NSNotFound) {
+        return FALSE;
+    }
+
+    if ([addressPort hasPrefix:@"["]) {
+        // Bracketed IPv6, optionally with :port after the bracket.
+        NSUInteger closing = [addressPort rangeOfString:@"]"].location;
+        if (closing == NSNotFound || closing < 3) {
+            return FALSE;
+        }
+        NSString *inside = [addressPort substringWithRange:NSMakeRange(1, closing - 1)];
+        if (![inside containsString:@":"]
+            || [inside rangeOfCharacterFromSet:[[NSCharacterSet characterSetWithCharactersInString:@"0123456789abcdefABCDEF:.%"] invertedSet]].location != NSNotFound) {
+            return FALSE;
+        }
+        *address = NSMakeRange(1, closing - 1);
+        NSString *rest = [addressPort substringFromIndex:closing + 1];
+        if (rest.length == 0) {
+            *port = NSMakeRange(NSNotFound, 0);
+            return TRUE;
+        }
+        if (![rest hasPrefix:@":"] || rest.length < 2) {
+            return FALSE;
+        }
+        *port = NSMakeRange(closing + 2, rest.length - 1);
+        return [self gpIsValidPortString:[addressPort substringWithRange:*port]];
+    }
+    if ([addressPort containsString:@"["] || [addressPort containsString:@"]"]) {
+        return FALSE;
+    }
+
+    NSUInteger colons = [[addressPort componentsSeparatedByString:@":"] count] - 1;
+    if (colons == 0) {
+        if (![self gpIsValidHostString:addressPort]) {
+            return FALSE;
+        }
         *address = NSMakeRange(0, [addressPort length]);
         *port = NSMakeRange(NSNotFound, 0);
         return TRUE;
     }
-    
-    NSInteger locationOfOpeningBracket = [addressPort rangeOfString:@"["].location;
-    NSInteger locationOfClosingBracket = [addressPort rangeOfString:@"]"].location;
-    if (locationOfOpeningBracket != NSNotFound || locationOfClosingBracket != NSNotFound) {
-        // If we have brackets, it's an IPv6 address
-        if (locationOfOpeningBracket == NSNotFound || locationOfClosingBracket == NSNotFound ||
-            locationOfClosingBracket < locationOfOpeningBracket) {
-            // Invalid address format
+    if (colons > 1) {
+        // Unbracketed IPv6 literal with no port.
+        if ([addressPort rangeOfCharacterFromSet:[[NSCharacterSet characterSetWithCharactersInString:@"0123456789abcdefABCDEF:.%"] invertedSet]].location != NSNotFound) {
             return FALSE;
         }
-        
-        // Cut at the brackets
-        *address = NSMakeRange(locationOfOpeningBracket + 1, locationOfClosingBracket - locationOfOpeningBracket - 1);
-    }
-    else {
-        // It's an IPv4 address, so just cut at the port separator
-        *address = NSMakeRange(0, [addressPort rangeOfString:@":"].location);
-    }
-    
-    NSUInteger remainingStringLocation = address->location + address->length;
-    NSRange remainingStringRange = NSMakeRange(remainingStringLocation, [addressPort length] - remainingStringLocation);
-    NSInteger locationOfPortSeparator = [addressPort rangeOfString:@":" options:0 range:remainingStringRange].location;
-    if (locationOfPortSeparator != NSNotFound) {
-        *port = NSMakeRange(locationOfPortSeparator + 1, [addressPort length] - locationOfPortSeparator - 1);
-    }
-    else {
+        *address = NSMakeRange(0, [addressPort length]);
         *port = NSMakeRange(NSNotFound, 0);
+        return TRUE;
     }
-    
+    NSUInteger separator = [addressPort rangeOfString:@":"].location;
+    NSString *host = [addressPort substringToIndex:separator];
+    NSString *portString = [addressPort substringFromIndex:separator + 1];
+    if (![self gpIsValidHostString:host] || ![self gpIsValidPortString:portString]) {
+        return FALSE;
+    }
+    *address = NSMakeRange(0, separator);
+    *port = NSMakeRange(separator + 1, portString.length);
     return TRUE;
+}
+
++ (BOOL) gpIsValidHostString:(NSString*)host {
+    if (host.length == 0 || host.length > 253) {
+        return FALSE;
+    }
+    // Hostname / IPv4: letters, digits, hyphen, dot, underscore.
+    return [host rangeOfCharacterFromSet:
+        [[NSCharacterSet characterSetWithCharactersInString:
+            @"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._"] invertedSet]].location == NSNotFound;
+}
+
++ (BOOL) gpIsValidPortString:(NSString*)portString {
+    if (portString.length == 0 || portString.length > 5) {
+        return FALSE;
+    }
+    NSScanner *scanner = [NSScanner scannerWithString:portString];
+    NSInteger port = 0;
+    return [scanner scanInteger:&port] && [scanner isAtEnd]
+        && port >= 1 && port <= 65535;
 }
 
 + (NSString*) addressPortStringToAddress:(NSString*)addressPort {
@@ -159,13 +211,18 @@ NSString *const deviceName = @"roth";
     if (port == 0) {
         port = 47989;
     }
-    if ([address containsString:@":"]) {
-        // IPv6 addresses require escaping
-        return [NSString stringWithFormat:@"[%@]:%u", address, port];
+    // Review-12 B-L7: an address that does not parse back is
+    // not stored (no "(null):port", no scheme/path junk).
+    if ([address hasPrefix:@"["] && [address hasSuffix:@"]"]) {
+        address = [address substringWithRange:NSMakeRange(1, address.length - 2)];
     }
-    else {
-        return [NSString stringWithFormat:@"%@:%u", address, port];
+    NSString *probe = [address containsString:@":"]
+        ? [NSString stringWithFormat:@"[%@]:%u", address, port]
+        : [NSString stringWithFormat:@"%@:%u", address, port];
+    if ([self addressPortStringToAddress:probe] == nil) {
+        return nil;
     }
+    return probe;
 }
 
 @end

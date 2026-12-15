@@ -24,7 +24,10 @@
 
 - (void) propagateChangesToParent:(App*)parent withHost:(Host*)host {
     parent.id = self.id;
-    parent.name = self.name;
+    // Review-12 B-L6: never overwrite a stored name with nil/empty.
+    if (self.name.length > 0 || parent.name.length == 0) {
+        parent.name = self.name ?: @"";
+    }
     parent.hdrSupported = self.hdrSupported;
     parent.hidden = self.hidden;
     parent.host = host;

@@ -57,6 +57,7 @@
 // Lets the in-stream menu show/hide the virtual gamepad live, after
 // the new level has been saved to the settings store.
 - (void) gpApplyOnScreenControlsFromSettings:(ControllerSupport*)controllerSupport;
+- (void) gpResendHeldMouseButtons; // Review-12 A-L3
 
 #if !TARGET_OS_TV
 - (void) updateCursorLocation:(CGPoint)location isMouse:(BOOL)isMouse;
