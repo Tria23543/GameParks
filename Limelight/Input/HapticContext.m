@@ -322,6 +322,12 @@
 }
 
 -(id) initWithGamepad:(GCController*)gamepad locality:(GCHapticsLocality)locality API_AVAILABLE(ios(14.0), tvos(14.0)) {
+    // Review-29: super init first — the early nil returns
+    // below previously skipped it entirely.
+    self = [super init];
+    if (self == nil) {
+        return nil;
+    }
     if (gamepad.haptics == nil) {
         Log(LOG_W, @"Controller %d does not support haptics", gamepad.playerIndex);
         return nil;

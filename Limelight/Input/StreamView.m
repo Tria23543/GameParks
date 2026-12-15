@@ -80,7 +80,18 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
     NSInteger lastMouseButtonMask;
     float lastMouseX;
     float lastMouseY;
-    CGPoint lastScrollTranslation;
+    // Review-29: discrete and continuous recognizers each
+    // own a baseline + unsent residual. The shared baseline
+    // let one recognizer's gesture corrupt the other's
+    // delta, and resetting it at gesture end discarded
+    // sub-click / sub-unit slow-scroll residuals (and any
+    // amount over the per-event clamp). Baselines reset
+    // per gesture; residuals carry across gestures.
+    CGPoint _gpDiscreteScrollBaseline;
+    CGPoint _gpDiscreteScrollResidual; // points
+    CGPoint _gpContinuousScrollBaseline;
+    CGPoint _gpContinuousScrollResidual; // high-res units
+    id _gpMouseConnectObserver;
     
     // Citrix X1 mouse support
     X1Mouse* x1mouse;
@@ -163,6 +174,20 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
     return atomic_load(&gpKeyGenerationStorage);
 }
 
+// Review-29: GCMouse takeover — release the indirect
+// source and forget its diff mask / cursor dedupe /
+// retained position (owner only: the source is
+// device-stable across a restart swap).
+- (void)gpRetireIndirectPointerForGCMouse {
+    if (![GPInputGate gpIsOwner:_gpControllerSupport]) {
+        return;
+    }
+    [GPInputGate gpReleaseMouseSource:@"indirect"];
+    lastMouseButtonMask = 0;
+    _gpLastMouseValid = NO;
+    _gpPendingCursorValid = NO;
+}
+
 - (void) setupStreamView:(ControllerSupport*)controllerSupport
      interactionDelegate:(id<UserInteractionDelegate>)interactionDelegate
                   config:(StreamConfiguration*)streamConfig {
@@ -170,6 +195,10 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
     // still queued from the previous one.
     atomic_fetch_add(&gpKeyGenerationStorage, 1);
     _gpControllerSupport = controllerSupport;
+    _gpDiscreteScrollBaseline = CGPointZero;
+    _gpDiscreteScrollResidual = CGPointZero;
+    _gpContinuousScrollBaseline = CGPointZero;
+    _gpContinuousScrollResidual = CGPointZero;
     // Review-23 L2: cleanup releases this view's toolbar
     // keys after mouse teardown (see ControllerSupport).
     [GPInputGate gpRegisterToolbarKeySource:
@@ -187,6 +216,30 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
         if (held & (1u << BUTTON_X1)) lastMouseButtonMask |= UIEventButtonMaskForButtonNumber(4);
         if (held & (1u << BUTTON_X2)) lastMouseButtonMask |= UIEventButtonMaskForButtonNumber(5);
     }
+#if !TARGET_OS_TV
+    // Review-29: a GCMouse already present owns buttons/
+    // position — retire any indirect hold replayed across
+    // the swap instead of seeding the diff mask from it.
+    // Same on a mid-stream connect: the UIKit path is
+    // ignored from then on, so a held indirect button
+    // would never see its release and the mask/dedupe
+    // stayed stale until some later pointer event.
+    if (@available(iOS 14.0, *)) {
+        if ([GCMouse current] != nil) {
+            [self gpRetireIndirectPointerForGCMouse];
+        }
+        if (_gpMouseConnectObserver == nil) {
+            __weak typeof(self) weakSelf = self;
+            _gpMouseConnectObserver = [[NSNotificationCenter defaultCenter]
+                addObserverForName:GCMouseDidConnectNotification
+                            object:nil
+                             queue:[NSOperationQueue mainQueue]
+                        usingBlock:^(NSNotification *note) {
+                [weakSelf gpRetireIndirectPointerForGCMouse];
+            }];
+        }
+    }
+#endif
     self->interactionDelegate = interactionDelegate;
     self->streamAspectRatio = (float)streamConfig.width / (float)streamConfig.height;
     
@@ -1108,10 +1161,7 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
                     // the indirect mask, or its stale bits made
                     // the next indirect press/release diff wrong
                     // (and replayed a phantom held button).
-                    [GPInputGate gpReleaseMouseSource:@"indirect"];
-                    lastMouseButtonMask = 0;
-                    _gpLastMouseValid = NO; // Review-23 L1 takeover
-                    _gpPendingCursorValid = NO;
+                    [self gpRetireIndirectPointerForGCMouse];
                     return YES;
                 }
             }
@@ -1194,12 +1244,7 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
                         // We'll handle this with GCMouse.
                         // Review-19 A4: owner-guarded (see
                         // handleMouseButtonEvent:).
-                        if ([GPInputGate gpIsOwner:_gpControllerSupport]) {
-                            [GPInputGate gpReleaseMouseSource:@"indirect"]; // Review-14 A-F7
-                            lastMouseButtonMask = 0; // Review-13 A4
-                            _gpLastMouseValid = NO; // Review-23 L1 takeover
-                            _gpPendingCursorValid = NO;
-                        }
+                        [self gpRetireIndirectPointerForGCMouse];
                         continue;
                     }
                 }
@@ -1317,10 +1362,10 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
     }
     remaining = [self gpTouchesAfterStylus:remaining];
 #endif
-    if (remaining.count == 0) {
-        return;
-    }
-
+    // Review-29: no early return on remaining==0 — an
+    // indirect/stylus-only end on a superseded view skipped
+    // the handler invalidation below, leaving a pre-swap
+    // drag/click hold to replay into the new session.
     // Review-3 A11: forward the touches the OSC did not claim, even
     // when it claimed others in the same set — otherwise a mouse
     // touch ending alongside an OSC touch never reaches the mouse
@@ -1328,7 +1373,9 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
     // endings forward nothing, so a still-held mouse touch is
     // undisturbed.
     NSSet* gpMouseTouches = [self gpMouseTouches:remaining];
-    [onScreenControls handleTouchUpEvent:remaining];
+    if (remaining.count > 0) {
+        [onScreenControls handleTouchUpEvent:remaining];
+    }
     if (![GPInputGate gpIsOwner:_gpControllerSupport]) {
         // Review-28: release-only (see touchesBegan:) — a
         // forwarded end could tap-click or rearm/press
@@ -1438,12 +1485,7 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
             // We'll handle this with GCMouse. Do nothing here.
             // Review-19 A4: owner-guarded (see
             // handleMouseButtonEvent:).
-            if ([GPInputGate gpIsOwner:_gpControllerSupport]) {
-                [GPInputGate gpReleaseMouseSource:@"indirect"]; // Review-14 A-F7
-                lastMouseButtonMask = 0; // Review-13 A4
-                _gpLastMouseValid = NO; // Review-23 L1 takeover
-                _gpPendingCursorValid = NO; // Review-20 A1: GCMouse owns position now
-            }
+            [self gpRetireIndirectPointerForGCMouse];
             return nil;
         }
     }
@@ -1478,92 +1520,131 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
     // Review-26: owner only — established is the new
     // session's gate after a swap, not this view's.
     if (![GPInputGate gpIsOwner:_gpControllerSupport]) {
-        lastScrollTranslation = CGPointMake(0, 0);
+        _gpContinuousScrollBaseline = CGPointZero;
+        _gpContinuousScrollResidual = CGPointZero;
         return;
     }
     switch (gesture.state) {
         case UIGestureRecognizerStateBegan:
         case UIGestureRecognizerStateChanged:
             break;
-        
+
         case UIGestureRecognizerStateEnded:
         default:
-            // Ignore recognition failure and other states
-            lastScrollTranslation = CGPointMake(0, 0);
+            // Gesture over: baseline resets for the next
+            // gesture's translation, but the unsent
+            // residual carries over (Review-29).
+            _gpContinuousScrollBaseline = CGPointZero;
             return;
     }
-    
+
     CGPoint currentScrollTranslation = [gesture translationInView:self];
-    const short translationMultiplier = 120 * 20; // WHEEL_DELTA * 20
-    
-    // Review-5: each axis advances only its own component of
-    // lastScrollTranslation. Updating the whole point when the
-    // vertical axis fired zeroed the horizontal delta computed
-    // after it, so diagonal trackpad scrolling lost its
-    // horizontal half (and any sub-threshold accumulation).
-    {
-        short translationDeltaY = ((currentScrollTranslation.y - lastScrollTranslation.y) / self.bounds.size.height) * translationMultiplier;
-        if (translationDeltaY != 0) {
-            if ([GPInputGate gpIsEstablished]) LiSendHighResScrollEvent(translationDeltaY); // Review-14 A-F1
-            lastScrollTranslation.y = currentScrollTranslation.y;
-        }
+    const double translationMultiplier = 120 * 20; // WHEEL_DELTA * 20
+    CGPoint delta = CGPointMake(
+        currentScrollTranslation.x - _gpContinuousScrollBaseline.x,
+        currentScrollTranslation.y - _gpContinuousScrollBaseline.y);
+    _gpContinuousScrollBaseline = currentScrollTranslation;
+
+    if (![GPInputGate gpIsEstablished]) {
+        // Pre-establishment scroll is discarded, not
+        // replayed (as before); drop any stale residual.
+        _gpContinuousScrollResidual = CGPointZero;
+        return;
     }
 
-    {
-        short translationDeltaX = ((currentScrollTranslation.x - lastScrollTranslation.x) / self.bounds.size.width) * translationMultiplier;
-        if (translationDeltaX != 0) {
+    // Review-29: accumulate in high-res units and send
+    // only whole units, keeping the fraction. The old
+    // short cast + baseline=current discarded the
+    // sub-unit remainder on every event, so a slow
+    // trackpad scroll lost most of its travel; the cast
+    // also overflowed on a huge delta. Clamping the send
+    // leaves the excess in the residual for the next
+    // event instead of dropping it.
+    if (self.bounds.size.height > 0) {
+        _gpContinuousScrollResidual.y +=
+            (delta.y / self.bounds.size.height) * translationMultiplier;
+        double sendY = MAX(-32767.0, MIN(32767.0,
+            trunc(_gpContinuousScrollResidual.y)));
+        if (sendY != 0) {
+            LiSendHighResScrollEvent((short)sendY);
+            _gpContinuousScrollResidual.y -= sendY;
+        }
+    }
+    if (self.bounds.size.width > 0) {
+        _gpContinuousScrollResidual.x +=
+            (delta.x / self.bounds.size.width) * translationMultiplier;
+        double sendX = MAX(-32767.0, MIN(32767.0,
+            trunc(_gpContinuousScrollResidual.x)));
+        if (sendX != 0) {
             // Direction is reversed from vertical scrolling
-            if ([GPInputGate gpIsEstablished]) LiSendHighResHScrollEvent(-translationDeltaX); // Review-14 A-F1
-            lastScrollTranslation.x = currentScrollTranslation.x;
+            LiSendHighResHScrollEvent((short)-sendX);
+            _gpContinuousScrollResidual.x -= sendX;
         }
     }
 }
 
 - (void)mouseWheelMovedDiscrete:(UIPanGestureRecognizer *)gesture {
     if (![GPInputGate gpIsOwner:_gpControllerSupport]) {
-        lastScrollTranslation = CGPointMake(0, 0);
+        _gpDiscreteScrollBaseline = CGPointZero;
+        _gpDiscreteScrollResidual = CGPointZero;
         return; // Review-26: see mouseWheelMovedContinuous:
     }
     switch (gesture.state) {
         case UIGestureRecognizerStateBegan:
         case UIGestureRecognizerStateChanged:
             break;
-        
+
         case UIGestureRecognizerStateEnded:
         default:
-            // Ignore recognition failure and other states
-            lastScrollTranslation = CGPointMake(0, 0);
+            // Baseline resets; residual carries (Review-29).
+            _gpDiscreteScrollBaseline = CGPointZero;
             return;
     }
-    
+
     // Using velocityInView is 0 for discrete scroll events
     // when scrolling very slowly, but translationInView does work.
     CGPoint currentScrollTranslation = [gesture translationInView:self];
+    CGPoint delta = CGPointMake(
+        currentScrollTranslation.x - _gpDiscreteScrollBaseline.x,
+        currentScrollTranslation.y - _gpDiscreteScrollBaseline.y);
+    _gpDiscreteScrollBaseline = currentScrollTranslation;
 
-    // Review-28: send the magnitude, not just the sign.
-    // A fast wheel spin coalesces several notches into one
-    // Changed event whose translation delta is several
-    // clicks; sending +/-1 collapsed it to a single click.
-    // Each axis advances only by the whole clicks sent, so
-    // a sub-click residual (slow wheel) accumulates into
-    // the next event instead of being truncated away by
-    // the old short cast + unconditional last= current.
+    if (![GPInputGate gpIsEstablished]) {
+        _gpDiscreteScrollResidual = CGPointZero;
+        return;
+    }
+
+    // Review-29: points per click. UIKit does not document
+    // how many translation points one wheel notch is —
+    // translation is in points (content movement), and
+    // upstream Moonlight sent only the sign, so Review-28's
+    // 1 pt = 1 click could turn one notch into many clicks.
+    // 10 pt/click is the conservative line-sized calibration
+    // other UIKit wheel code assumes; with the residual
+    // below, a smaller real notch still accumulates into a
+    // click instead of being lost, and a larger one no
+    // longer explodes. A fast spin coalescing several
+    // notches still sends its magnitude, clamped per event
+    // with the excess kept in the residual.
+    const double pointsPerClick = 10.0;
+    _gpDiscreteScrollResidual.y += delta.y;
     {
-        int clicksY = (int)(currentScrollTranslation.y - lastScrollTranslation.y);
-        clicksY = MAX(-127, MIN(127, clicksY));
+        double clicksY = MAX(-127.0, MIN(127.0,
+            trunc(_gpDiscreteScrollResidual.y / pointsPerClick)));
         if (clicksY != 0) {
-            if ([GPInputGate gpIsEstablished]) LiSendScrollEvent((signed char)clicksY); // Review-14 A-F1
-            lastScrollTranslation.y += clicksY;
+            LiSendScrollEvent((signed char)clicksY);
+            _gpDiscreteScrollResidual.y -= clicksY * pointsPerClick;
         }
     }
 
+    _gpDiscreteScrollResidual.x += delta.x;
     {
-        int clicksX = (int)(currentScrollTranslation.x - lastScrollTranslation.x);
-        clicksX = MAX(-127, MIN(127, clicksX));
+        double clicksX = MAX(-127.0, MIN(127.0,
+            trunc(_gpDiscreteScrollResidual.x / pointsPerClick)));
         if (clicksX != 0) {
             // Direction is reversed from vertical scrolling
-            if ([GPInputGate gpIsEstablished]) LiSendHScrollEvent((signed char)-clicksX); // Review-14 A-F1
-            lastScrollTranslation.x += clicksX;
+            LiSendHScrollEvent((signed char)-clicksX);
+            _gpDiscreteScrollResidual.x -= clicksX * pointsPerClick;
         }
     }
 }
@@ -1967,6 +2048,11 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
 }
 
 - (void)gpTeardown {
+    if (_gpMouseConnectObserver != nil) {
+        [[NSNotificationCenter defaultCenter]
+            removeObserver:_gpMouseConnectObserver];
+        _gpMouseConnectObserver = nil;
+    }
     [interactionTimer invalidate];
     interactionTimer = nil;
     if ([touchHandler respondsToSelector:@selector(gpInvalidateTimers)]) {
@@ -2011,6 +2097,11 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
 }
 
 - (void)dealloc {
+    if (_gpMouseConnectObserver != nil) {
+        [[NSNotificationCenter defaultCenter]
+            removeObserver:_gpMouseConnectObserver];
+        _gpMouseConnectObserver = nil;
+    }
     [interactionTimer invalidate]; // Review-13 A6
     // Review-24: mouse before keys, as everywhere else —
     // this fallback released the toolbar modifiers first

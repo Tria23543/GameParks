@@ -81,7 +81,12 @@ import Foundation
     /// is called exactly once, on the main queue, with true if the
     /// sweep ran to completion and false if it was superseded,
     /// cancelled, or there was no subnet to sweep.
+    /// `removalGenerationsAtStart` is DiscoveryManager's per-UUID
+    /// removal-generation snapshot from when the sweep started; it
+    /// is handed to every probe's discoverHost so a PC removed at
+    /// any point during the sweep is not re-queued by a later probe.
     @objc func scan(discoveryManager: DiscoveryManager,
+              removalGenerationsAtStart: [String: NSNumber],
               onHost: @escaping (TemporaryHost) -> Void,
               completion: @escaping (Bool) -> Void) {
         let gen = bumpGeneration()
@@ -136,6 +141,7 @@ import Foundation
                     let target = port == Self.gameStreamPort
                         ? address : "\(address):\(port)"
                     if let host = self.validate(address: target, discoveryManager: discoveryManager,
+                                                removalGenerationsAtStart: removalGenerationsAtStart,
                                                 isCurrent: { self.currentGeneration() == gen }),
                        self.currentGeneration() == gen {
                         onHost(host)
@@ -195,6 +201,7 @@ import Foundation
     /// orphaned request is left to time out on its own queue, so one
     /// silent host can no longer stall the sweep or its completion.
     private func validate(address: String, discoveryManager: DiscoveryManager,
+                          removalGenerationsAtStart: [String: NSNumber],
                           isCurrent: @escaping () -> Bool) -> TemporaryHost? {
         let semaphore = DispatchSemaphore(value: 0)
         let box = ValidateBox()
@@ -203,7 +210,11 @@ import Foundation
             // sweep generation immediately before discoverHost would
             // add the host to the discovery queue, so a validation that
             // finishes after this sweep was cancelled/superseded has
-            // no discovery side effect.
+            // no discovery side effect. The sweep-start removal
+            // generations are the baseline for its atomic
+            // generation-check-and-add, so a PC removed earlier in
+            // this sweep (before this address was probed) is not
+            // re-queued either.
             discoveryManager.discoverHost(address, withCallback: { host, error in
                 // Review-26: an already-known host comes back
                 // as host + "Host information updated" (for
@@ -213,7 +224,8 @@ import Foundation
                 // new while claiming a find.
                 box.store(error == nil ? host : nil)
                 semaphore.signal()
-            }, shouldAddToDiscovery: { !box.isAbandoned && isCurrent() })
+            }, shouldAddToDiscovery: { !box.isAbandoned && isCurrent() },
+               removalGenerationsAtStart: removalGenerationsAtStart)
         }
         guard semaphore.wait(timeout: .now() + Self.validationTimeout) == .success else {
             box.abandon()

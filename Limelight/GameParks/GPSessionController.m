@@ -749,6 +749,15 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
     @synchronized (_hostGenerations) {
         generationsAtStart = [_hostGenerations copy];
     }
+    // Same sweep-start moment, DiscoveryManager's removal
+    // generations: every probe's discoverHost checks against
+    // this baseline (atomically with its queue add), so a PC
+    // removed during the sweep — even before its address was
+    // probed — is not re-queued for updateAllHosts to
+    // re-list. The adopt-side check above alone could not
+    // stop that queue resurrection.
+    NSDictionary<NSString *, NSNumber *> *removalGenerationsAtStart =
+        [_discMan gpRemovalGenerationsSnapshot];
     _scanInProgress = YES;
     _lastScanStart = [NSDate date];
     _scanGeneration += 1;
@@ -771,7 +780,9 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
     _scanner.candidatePorts = [[candidatePorts allObjects]
         sortedArrayUsingSelector:@selector(compare:)];
     __weak typeof(self) weakSelf = self;
-    [_scanner scanWithDiscoveryManager:_discMan onHost:^(TemporaryHost *host) {
+    [_scanner scanWithDiscoveryManager:_discMan
+           removalGenerationsAtStart:removalGenerationsAtStart
+                                onHost:^(TemporaryHost *host) {
         [weakSelf adoptScannedHost:host
                 generationsAtStart:generationsAtStart];
     } completion:^(BOOL completed) {
@@ -1791,6 +1802,14 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
     @synchronized (_hostGenerations) {
         generationsAtStart = [_hostGenerations copy];
     }
+    // Same add-start moment for DiscoveryManager's removal
+    // generations (the sweep-start variant): a removal
+    // landing after the tap but before the probe starts on
+    // the queue below must not be re-queued by discoverHost
+    // for updateAllHosts to re-list, even though the
+    // generation check in the callback blocks persisting it.
+    NSDictionary<NSString *, NSNumber *> *removalGenerationsAtStart =
+        [_discMan gpRemovalGenerationsSnapshot];
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
         [self->_discMan discoverHost:address withCallback:^(TemporaryHost *host, NSString *error) {
             if (host != nil && host.uuid.length == 0) {
@@ -1856,7 +1875,8 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
                     completion(NO, error ?: @"PC not found at that address.");
                 });
             }
-        }];
+        } shouldAddToDiscovery:nil
+          removalGenerationsAtStart:removalGenerationsAtStart];
     });
 }
 

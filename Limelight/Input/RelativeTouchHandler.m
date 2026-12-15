@@ -263,8 +263,22 @@ static dispatch_queue_t gpClickQueue(void) {
         CGPoint secondLocation = [[[mouseTouches allObjects] objectAtIndex:1] locationInView:view];
         
         CGPoint avgLocation = CGPointMake((firstLocation.x + secondLocation.x) / 2, (firstLocation.y + secondLocation.y) / 2);
-        if (touchLocation.y != avgLocation.y) {
-            if ([GPInputGate gpIsEstablished]) LiSendHighResScrollEvent((avgLocation.y - touchLocation.y) * 10); // Review-14 A-F1
+        if ([GPInputGate gpIsEstablished]) {
+            // Review-29: advance touchLocation.y only by
+            // what was sent (whole high-res units / 10).
+            // Snapping it to the midpoint below discarded
+            // the sub-unit remainder every event, so a slow
+            // two-finger scroll (<0.1 pt/event) never moved.
+            double scrollUnits = MAX(-32767.0, MIN(32767.0,
+                trunc((avgLocation.y - touchLocation.y) * 10)));
+            if (scrollUnits != 0) {
+                LiSendHighResScrollEvent((short)scrollUnits); // Review-14 A-F1
+                touchLocation.y += scrollUnits / 10;
+            }
+            touchLocation.x = avgLocation.x;
+        } else {
+            // Gated scroll is discarded, not replayed.
+            touchLocation = avgLocation;
         }
 
         // If we've moved far enough to confirm this wasn't just human/machine error,
@@ -275,8 +289,8 @@ static dispatch_queue_t gpClickQueue(void) {
         if ([self isConfirmedMove:avgLocation from:originalLocation]) {
             touchMoved = true;
         }
-        
-        touchLocation = avgLocation;
+        // touchLocation.y deliberately not snapped to
+        // avgLocation.y: it holds the scroll residual.
     }
 }
 

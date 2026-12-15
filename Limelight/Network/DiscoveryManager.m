@@ -256,6 +256,12 @@
 }
 
 - (void) discoverHost:(NSString *)hostAddress withCallback:(void (^)(TemporaryHost *, NSString*))callback shouldAddToDiscovery:(BOOL (^)(void))shouldAddToDiscovery {
+    [self discoverHost:hostAddress withCallback:callback
+        shouldAddToDiscovery:shouldAddToDiscovery
+        removalGenerationsAtStart:nil];
+}
+
+- (void) discoverHost:(NSString *)hostAddress withCallback:(void (^)(TemporaryHost *, NSString*))callback shouldAddToDiscovery:(BOOL (^)(void))shouldAddToDiscovery removalGenerationsAtStart:(NSDictionary<NSString *, NSNumber *> *)removalGenerationsAtStart {
     BOOL prohibitedAddress = [DiscoveryManager isProhibitedAddress:hostAddress];
     NSString* prohibitedAddressMessage = [NSString stringWithFormat: @"GameParks only supports adding PCs on your local network on %s.",
     #if TARGET_OS_TV
@@ -270,11 +276,13 @@
     // scanned/manually-added PCs the user had just
     // removed. A removal completed before the discover
     // started is in the snapshot and does not block a
-    // deliberate re-add.
-    NSDictionary *removalGenerationsAtStart;
-    @synchronized (_hostQueue) {
-        removalGenerationsAtStart = [_removalGenerationsByUUID copy];
-    }
+    // deliberate re-add. The scanner instead supplies the
+    // snapshot from when its SWEEP started: with a
+    // probe-start baseline, a removal earlier in the sweep
+    // (before this address was probed) read as "removed
+    // before the discover" and the sweep re-queued the PC.
+    NSDictionary *removalBaseline =
+        removalGenerationsAtStart ?: [self gpRemovalGenerationsSnapshot];
     ServerInfoResponse* serverInfoResponse = [self getServerInfoResponseForAddress:hostAddress];
     
     TemporaryHost* host = nil;
@@ -381,8 +389,9 @@
             callback(nil, @"Discovery superseded");
             return;
         }
-        // Review-26: removed during the probe (see the
-        // snapshot at entry) — do not resurrect it. The
+        // Review-26: removed since the baseline snapshot
+        // (probe start, or sweep start for the scanner) —
+        // do not resurrect it. The
         // generation check and the add are atomic under
         // the host-queue lock (recursive; removal bumps
         // the generation under the same lock), so a
@@ -398,7 +407,7 @@
         @synchronized (_hostQueue) {
             BOOL generationMoved =
                 [_removalGenerationsByUUID[host.uuid] unsignedIntegerValue]
-                != [removalGenerationsAtStart[host.uuid] unsignedIntegerValue];
+                != [removalBaseline[host.uuid] unsignedIntegerValue];
             removedDuringProbe = generationMoved
                 && [self getHostInDiscovery:host.uuid] == nil;
             if (!removedDuringProbe) {
@@ -1217,6 +1226,12 @@
 - (NSArray*) gpHostsSnapshot {
     @synchronized (_hostQueue) {
         return [_hostQueue copy];
+    }
+}
+
+- (NSDictionary<NSString*, NSNumber*>*) gpRemovalGenerationsSnapshot {
+    @synchronized (_hostQueue) {
+        return [_removalGenerationsByUUID copy];
     }
 }
 

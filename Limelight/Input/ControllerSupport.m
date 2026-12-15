@@ -1075,10 +1075,18 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
     
     [_controllerStreamLock lock];
     @synchronized(controller) {
-        // Handle Start+Select+L1+R1 gamepad quit combo
-        if (controller.lastButtonFlags == (PLAY_FLAG | BACK_FLAG | LB_FLAG | RB_FLAG)) {
+        // Handle Start+Select+L1+R1 gamepad quit combo.
+        // Review-29: test the physically held set, as a
+        // superset. lastButtonFlags is the reported set:
+        // Select/Special emulation consumes PLAY/LB/RB/BACK
+        // out of it, so the combo could never match exactly
+        // on an emulating pad, and any extra button held
+        // alongside also defeated the equality.
+        const int quitCombo = PLAY_FLAG | BACK_FLAG | LB_FLAG | RB_FLAG;
+        if ((controller.physicalButtonFlags & quitCombo) == quitCombo) {
             controller.lastButtonFlags = 0;
             controller.physicalButtonFlags = 0; // Review-11 A-L4
+            controller.emulatingButtonFlags = 0;
             exitRequested = YES;
         }
         
@@ -2094,13 +2102,16 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
         if (![GPInputGate gpIsOwner:self]
             || ![GPInputGate gpIsEstablished]) return; // Review-26/14
         self->accumulatedScrollX += value;
-        
-        short truncatedScrollX = (short)self->accumulatedScrollX;
-        
+
+        // Review-29: clamp the send (x20 must fit a short);
+        // only what was sent leaves the accumulator, so
+        // the sub-unit slow-scroll residual and any clamped
+        // excess carry to the next event.
+        int truncatedScrollX = (int)MAX(-1638.0f,
+            MIN(1638.0f, truncf(self->accumulatedScrollX)));
         if (truncatedScrollX != 0) {
             // Direction is reversed from vertical scrolling
             LiSendHighResHScrollEvent(-truncatedScrollX * 20);
-            
             self->accumulatedScrollX -= truncatedScrollX;
         }
     };
@@ -2108,12 +2119,11 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
         if (![GPInputGate gpIsOwner:self]
             || ![GPInputGate gpIsEstablished]) return; // Review-26/14
         self->accumulatedScrollY += value;
-        
-        short truncatedScrollY = (short)self->accumulatedScrollY;
-        
+
+        int truncatedScrollY = (int)MAX(-1638.0f,
+            MIN(1638.0f, truncf(self->accumulatedScrollY)));
         if (truncatedScrollY != 0) {
             LiSendHighResScrollEvent(truncatedScrollY * 20);
-            
             self->accumulatedScrollY -= truncatedScrollY;
         }
     };

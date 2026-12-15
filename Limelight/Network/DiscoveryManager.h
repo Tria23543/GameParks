@@ -36,6 +36,13 @@
 // for the stamped updateAllHosts: check above.
 - (NSUInteger) gpRemovalGeneration;
 - (NSArray*) gpHostsSnapshot;
+// Per-UUID removal generations, snapshotted under the
+// host-queue lock. Captured when a subnet sweep starts and
+// handed back (via the scanner) to the discoverHost variant
+// below, so a host removed at any point during the sweep —
+// including before its address was even probed — is not
+// re-queued by that sweep.
+- (NSDictionary<NSString*, NSNumber*>*) gpRemovalGenerationsSnapshot;
 - (BOOL) addHostToDiscovery:(TemporaryHost*)host;
 - (void) removeHostFromDiscovery:(TemporaryHost*)host;
 - (void) pauseDiscoveryForHost:(TemporaryHost *)host;
@@ -53,5 +60,17 @@
 // it returns NO, the add (and its updateAllHosts side effect) is skipped
 // and the callback receives (nil, @"Discovery superseded").
 - (void) discoverHost:(NSString*)hostAddress withCallback:(void (^)(TemporaryHost*, NSString*))callback shouldAddToDiscovery:(BOOL (^)(void))shouldAddToDiscovery;
+// Sweep-start variant: removalGenerationsAtStart is the
+// gpRemovalGenerationsSnapshot taken when the caller's sweep
+// began, used as the removal baseline instead of one taken
+// when this probe starts. Snapshotting at probe start was
+// too late for a sweep — a removal earlier in the sweep was
+// already in the baseline, so discoverHost re-queued the
+// removed PC (and the next updateAllHosts re-listed it) even
+// though adoption was generation-blocked. The generation
+// check and the queue add remain atomic under the host-queue
+// lock. Nil means snapshot at probe start (legacy callers;
+// manual add passes its own add-start snapshot).
+- (void) discoverHost:(NSString*)hostAddress withCallback:(void (^)(TemporaryHost*, NSString*))callback shouldAddToDiscovery:(BOOL (^)(void))shouldAddToDiscovery removalGenerationsAtStart:(NSDictionary<NSString*, NSNumber*>*)removalGenerationsAtStart;
 
 @end

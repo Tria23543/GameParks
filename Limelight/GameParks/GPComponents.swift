@@ -339,7 +339,14 @@ class GPBaseViewController: UIViewController, UIScrollViewDelegate {
             // ([2001:db8::1]:47989) and host:port are accepted.
             guard !address.isEmpty,
                   Self.gpIsValidHostAddress(address) else {
-                self.presentAlert(title: "Invalid address", message: "Enter the PC's IP address, for example 192.168.1.100. A custom port looks like 192.168.1.100:47989.")
+                // Defer until this alert has finished dismissing:
+                // presenting now (or on the next runloop turn)
+                // finds the add alert still up/dismissing, and
+                // presentAlert's no-stacking guard drops the
+                // invalid-address alert silently.
+                alert?.dismiss(animated: true) { [weak self] in
+                    self?.presentAlert(title: "Invalid address", message: "Enter the PC's IP address, for example 192.168.1.100. A custom port looks like 192.168.1.100:47989.")
+                }
                 return
             }
             GPSessionController.shared().addHost(atAddress: address) { [weak self] success, error in
