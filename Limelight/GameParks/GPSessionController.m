@@ -128,6 +128,10 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
 
     BOOL _started;
     BOOL _streamActive;
+    // Review-3 B4: bumped when a launch begins; a delayed
+    // end-session quit scheduled under an older generation is
+    // cancelled instead of quitting from under the new launch.
+    NSUInteger _gpLaunchGeneration;
 }
 
 + (instancetype)sharedController {
@@ -460,6 +464,12 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
 #pragma mark - App lifecycle (upstream: beginForegroundRefresh / handleEnterBackground)
 
 - (void)appDidBecomeActive {
+    // Review-3 B2: discovery/scan/activation must not restart
+    // under a pairing attempt (polling breaks pairing; its own
+    // exits restart discovery).
+    if (_pairingInProgress) {
+        return;
+    }
     if (_streamActive) {
         // Upstream's observers are removed while streaming; mirror by
         // doing nothing until the stream ends.
@@ -563,6 +573,14 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
 }
 
 - (void)activateHost:(TemporaryHost *)host userInitiated:(BOOL)userInitiated skipFastPath:(BOOL)skipFastPath {
+    [self activateHost:host userInitiated:userInitiated skipFastPath:skipFastPath mayPair:userInitiated];
+}
+
+// Review-3 B3: userInitiated used to mean both "surface errors"
+// and "may start pairing". Reconnect wants the first without the
+// second — pairing with no sheet up is invisible (PIN nowhere,
+// discovery stopped until the watchdog).
+- (void)activateHost:(TemporaryHost *)host userInitiated:(BOOL)userInitiated skipFastPath:(BOOL)skipFastPath mayPair:(BOOL)mayPair {
     [self setSelectedHostInternal:host];
 
     // Upstream fast path: online, paired, and a cached app list —
@@ -700,7 +718,7 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
             if (![self resultIsCurrentForHost:host generation:generation key:hostKey]) {
                 return;
             }
-            NSMutableArray<NSNumber *> *samples = [NSMutableArray arrayWithArray:self->_pingSamplesMs[host.uuid] ?: @[]];
+            NSMutableArray<NSNumber *> *samples = [NSMutableArray arrayWithArray:(host.uuid != nil ? self->_pingSamplesMs[host.uuid] : nil) ?: @[]];
             [samples addObject:@(elapsedMs)];
             while (samples.count > 10) {
                 [samples removeObjectAtIndex:0];
@@ -717,8 +735,9 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
             Log(LOG_I, @"Already Paired");
             [self fetchAppListForHost:host];
         }
-        // Only pair when this was the result of explicit user action.
-        else if (userInitiated) {
+        // Only pair when this was the result of explicit user action
+        // that may pair (the pairing sheet path).
+        else if (mayPair) {
             Log(LOG_I, @"Trying to pair");
             [self startPairingWithHost:host httpManager:hMan];
         }
@@ -1107,7 +1126,9 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
                 return;
             }
             [self updateAppList:[appListResp getAppList] forHost:host];
-            [self->_appListErrors removeObjectForKey:host.uuid];
+            if (host.uuid != nil) {
+                [self->_appListErrors removeObjectForKey:host.uuid];
+            }
             [self postAppListChanged:host];
             [self postHostsChanged];
             // GP: with a fresh app list in hand, fetch any box art
@@ -1161,7 +1182,8 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
 }
 
 - (NSString *)appListErrorForHost:(TemporaryHost *)host {
-    return _appListErrors[host.uuid];
+    // Review-3 B6: a nil key raises on subscript lookup.
+    return host.uuid != nil ? _appListErrors[host.uuid] : nil;
 }
 
 /// Upstream updateApplist:forHost:, verbatim apart from the name.
@@ -1254,8 +1276,10 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
     if (_selectedHost.uuid != nil && [_selectedHost.uuid isEqualToString:host.uuid]) {
         _selectedHost = nil;
     }
-    [_appListErrors removeObjectForKey:host.uuid];
-    [_pingSamplesMs removeObjectForKey:host.uuid];
+    if (host.uuid != nil) {
+        [_appListErrors removeObjectForKey:host.uuid];
+        [_pingSamplesMs removeObjectForKey:host.uuid];
+    }
     if (_pairingHost != nil && [_pairingHost.uuid isEqualToString:host.uuid]) {
         _pairingHost = nil;
         _pairingPINWindowEnd = nil; // GP v2.7 (C-15)
@@ -1390,6 +1414,7 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
 #pragma mark - Stream launch (upstream: prepareToStreamApp: + createStreamFrame segue)
 
 - (UIViewController *)streamViewControllerForApp:(TemporaryApp *)app {
+    _gpLaunchGeneration += 1; // Review-3 B4 (also covers restart)
     StreamConfiguration *config = [self streamConfigForApp:app];
     if (config == nil) {
         return nil;
@@ -1445,11 +1470,14 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
     if (config == nil || config.serverCert == nil || config.appID == nil) {
         return;
     }
+    NSUInteger gpGeneration = _gpLaunchGeneration;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
                    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         // A new stream starting within the beat means the user
-        // changed their mind — never quit from under it.
-        if (self->_streamActive) {
+        // changed their mind — never quit from under it. The
+        // generation covers a launch still in Connecting, before
+        // noteStreamStarted sets _streamActive (Review-3 B4).
+        if (self->_streamActive || self->_gpLaunchGeneration != gpGeneration) {
             return;
         }
         [self gpEndSessionForConfigNow:config];
@@ -1605,7 +1633,12 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
     return streamConfig;
 }
 
+- (void)noteLaunchBegan {
+    _gpLaunchGeneration += 1;
+}
+
 - (void)noteStreamStarted {
+    _gpLaunchGeneration += 1;
     _streamActive = YES;
     // Upstream's front-end disappears when the stream is pushed,
     // which stops its discovery. Mirror that here.
@@ -1614,7 +1647,17 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
 }
 
 - (void)noteStreamEnded {
+    // Review-3 B2: only on an actual stream transition — the
+    // navigation delegate also fires this when the root first
+    // shows, which must not restart discovery/scan/activation
+    // (start already did), least of all under a pairing attempt.
+    if (!_streamActive) {
+        return;
+    }
     _streamActive = NO;
+    if (_pairingInProgress) {
+        return;
+    }
     // Upstream beginForegroundRefresh.
     [_discMan resetDiscoveryState];
     [_discMan startDiscovery];
@@ -1629,7 +1672,7 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
 #pragma mark - Ping
 
 - (NSInteger)lastPingMsForHost:(TemporaryHost *)host {
-    NSArray<NSNumber *> *samples = _pingSamplesMs[host.uuid];
+    NSArray<NSNumber *> *samples = host.uuid != nil ? _pingSamplesMs[host.uuid] : nil;
     if (samples.count == 0) {
         return -1;
     }

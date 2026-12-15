@@ -12,6 +12,10 @@
 #import "Controller.h"
 #include "Limelight.h"
 
+@interface OnScreenControls ()
+- (BOOL)handleTouchUpEvent:(NSSet*)touches cancelled:(BOOL)cancelled;
+@end
+
 #define UPDATE_BUTTON(x, y) (buttonFlags = \
 (y) ? (buttonFlags | (x)) : (buttonFlags & ~(x)))
 
@@ -61,11 +65,13 @@
     
     BOOL _iPad;
     CGRect _controlArea;
-    UIView* _view;
+    // Review-3 A1: StreamView retains this object; retaining it back
+    // (and ControllerSupport, retained by the stream VC) was a cycle.
+    __weak UIView* _view;
     OnScreenControlsLevel _level;
     BOOL _visible;
     
-    ControllerSupport *_controllerSupport;
+    __weak ControllerSupport *_controllerSupport;
     Controller *_controller;
     NSMutableArray* _deadTouches;
     BOOL _swapABXY;
@@ -286,7 +292,66 @@ static float L3_Y;
 - (void) updateControls {
     _gpPulseGenerationL++;
     _gpPulseGenerationR++;
-    [_controllerSupport clearButtonFlag:_controller flags:LS_CLK_FLAG | RS_CLK_FLAG];
+    // Review-3 A3: a layout/level change resets ALL input state, so a
+    // button/stick/trigger held across it cannot stick on the host.
+    // The cleared state is sent once below — but only when something
+    // was actually held: sending unconditionally would report the
+    // OSC gamepad's arrival even when it is Off / absolute-touch.
+    BOOL gpHadInput = _controller.lastButtonFlags != 0
+        || _controller.lastLeftTrigger != 0 || _controller.lastRightTrigger != 0
+        || _controller.lastLeftStickX != 0 || _controller.lastLeftStickY != 0
+        || _controller.lastRightStickX != 0 || _controller.lastRightStickY != 0;
+    [_controllerSupport clearButtonFlag:_controller
+                                  flags:A_FLAG | B_FLAG | X_FLAG | Y_FLAG
+                                      | UP_FLAG | DOWN_FLAG | LEFT_FLAG | RIGHT_FLAG
+                                      | LB_FLAG | RB_FLAG | PLAY_FLAG | BACK_FLAG
+                                      | LS_CLK_FLAG | RS_CLK_FLAG];
+    [_controllerSupport updateTriggers:_controller left:0 right:0];
+    [_controllerSupport updateLeftStick:_controller x:0 y:0];
+    [_controllerSupport updateRightStick:_controller x:0 y:0];
+    // Fingers still down are parked as dead touches until they
+    // lift, so their moved/ended events stay claimed here instead
+    // of leaking into mouse handling mid-gesture. Dead touches
+    // that already lifted are dropped.
+    NSMutableArray* gpStillDown = [NSMutableArray array];
+    for (UITouch* gpTouch in @[_aTouch ?: [NSNull null], _bTouch ?: [NSNull null],
+                               _xTouch ?: [NSNull null], _yTouch ?: [NSNull null],
+                               _dpadTouch ?: [NSNull null], _lsTouch ?: [NSNull null],
+                               _rsTouch ?: [NSNull null], _startTouch ?: [NSNull null],
+                               _selectTouch ?: [NSNull null], _r1Touch ?: [NSNull null],
+                               _r2Touch ?: [NSNull null], _r3Touch ?: [NSNull null],
+                               _l1Touch ?: [NSNull null], _l2Touch ?: [NSNull null],
+                               _l3Touch ?: [NSNull null]]) {
+        if (gpTouch != (id)[NSNull null]
+            && gpTouch.phase != UITouchPhaseEnded
+            && gpTouch.phase != UITouchPhaseCancelled) {
+            [gpStillDown addObject:gpTouch];
+        }
+    }
+    for (UITouch* gpTouch in [_deadTouches copy]) {
+        if (gpTouch.phase == UITouchPhaseEnded
+            || gpTouch.phase == UITouchPhaseCancelled) {
+            [_deadTouches removeObject:gpTouch];
+        }
+    }
+    [_deadTouches addObjectsFromArray:gpStillDown];
+    _aTouch = _bTouch = _xTouch = _yTouch = _dpadTouch = nil;
+    _lsTouch = _rsTouch = _startTouch = _selectTouch = nil;
+    _r1Touch = _r2Touch = _r3Touch = _l1Touch = _l2Touch = _l3Touch = nil;
+    l3TouchStart = nil;
+    r3TouchStart = nil;
+    _lsTapStartDate = nil;
+    _rsTapStartDate = nil;
+    _lsTapDragged = NO;
+    _rsTapDragged = NO;
+    l3Set = NO;
+    r3Set = NO;
+    _l3Button.borderWidth = 0.0f;
+    _r3Button.borderWidth = 0.0f;
+    _leftStick.borderWidth = 0.0f;
+    _rightStick.borderWidth = 0.0f;
+    _leftStick.transform = CATransform3DIdentity;
+    _rightStick.transform = CATransform3DIdentity;
     // v2.28: pressed-state dimming never carries across a layout
     // or level change.
     for (CALayer* layer in @[_aButton, _bButton, _xButton, _yButton,
@@ -405,6 +470,9 @@ static float L3_Y;
         default:
             Log(LOG_W, @"Unknown on-screen controls level: %d", (int)_level);
             break;
+    }
+    if (gpHadInput) {
+        [_controllerSupport updateFinished:_controller];
     }
 }
 
@@ -871,13 +939,15 @@ static float L3_Y;
     Controller* controller = _controller;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
-        // Always clear our own flag; only the visual restore is
-        // skipped when a newer pulse/layout superseded this one.
-        [support clearButtonFlag:controller flags:flag];
-        [support updateFinished:controller];
+        // Review-3 A5: a stale timer no-ops entirely. Clearing here
+        // could clear a newer latch/pulse set after the layout
+        // change that superseded this pulse; updateControls (A3)
+        // already sent the cleared state for that change.
         if (generation != (left ? _gpPulseGenerationL : _gpPulseGenerationR)) {
             return;
         }
+        [support clearButtonFlag:controller flags:flag];
+        [support updateFinished:controller];
         stick.contents = (id) [UIImage imageNamed:(left ? @"GpFrostStickL" : @"GpFrostStickR")].CGImage;
         stick.borderWidth = 0.0f;
         stick.transform = CATransform3DIdentity;
@@ -1062,80 +1132,85 @@ static float L3_Y;
     BOOL updated = false;
     BOOL stickTouch = false;
     for (UITouch* touch in touches) {
+        // Review-3 A8: handled-ness is per touch. The aggregate
+        // flags made every later touch in the set skip the
+        // dead-zone test once an earlier touch was handled.
+        BOOL touchUpdated = false;
+        BOOL touchStick = false;
         CGPoint touchLocation = [touch locationInView:_view];
         
         if ([self gpFrosted] && [self gpHandleFrostedClusterTouch:touch location:touchLocation]) {
-            updated = true;
+            touchUpdated = true;
         } else if (_aButton.superlayer != nil && [_aButton.presentationLayer hitTest:touchLocation]) {
             [_controllerSupport setButtonFlag:_controller flags:A_FLAG];
             [self gpSetPressed:_aButton pressed:YES];
             _aTouch = touch;
-            updated = true;
+            touchUpdated = true;
         } else if (_bButton.superlayer != nil && [_bButton.presentationLayer hitTest:touchLocation]) {
             [_controllerSupport setButtonFlag:_controller flags:B_FLAG];
             [self gpSetPressed:_bButton pressed:YES];
             _bTouch = touch;
-            updated = true;
+            touchUpdated = true;
         } else if (_xButton.superlayer != nil && [_xButton.presentationLayer hitTest:touchLocation]) {
             [_controllerSupport setButtonFlag:_controller flags:X_FLAG];
             [self gpSetPressed:_xButton pressed:YES];
             _xTouch = touch;
-            updated = true;
+            touchUpdated = true;
         } else if (_yButton.superlayer != nil && [_yButton.presentationLayer hitTest:touchLocation]) {
             [_controllerSupport setButtonFlag:_controller flags:Y_FLAG];
             [self gpSetPressed:_yButton pressed:YES];
             _yTouch = touch;
-            updated = true;
+            touchUpdated = true;
         } else if (_upButton.superlayer != nil && [_upButton.presentationLayer hitTest:touchLocation]) {
             [_controllerSupport setButtonFlag:_controller flags:UP_FLAG];
             [self gpSetPressed:_upButton pressed:YES];
             _dpadTouch = touch;
-            updated = true;
+            touchUpdated = true;
         } else if (_downButton.superlayer != nil && [_downButton.presentationLayer hitTest:touchLocation]) {
             [_controllerSupport setButtonFlag:_controller flags:DOWN_FLAG];
             [self gpSetPressed:_downButton pressed:YES];
             _dpadTouch = touch;
-            updated = true;
+            touchUpdated = true;
         } else if (_leftButton.superlayer != nil && [_leftButton.presentationLayer hitTest:touchLocation]) {
             [_controllerSupport setButtonFlag:_controller flags:LEFT_FLAG];
             [self gpSetPressed:_leftButton pressed:YES];
             _dpadTouch = touch;
-            updated = true;
+            touchUpdated = true;
         } else if (_rightButton.superlayer != nil && [_rightButton.presentationLayer hitTest:touchLocation]) {
             [_controllerSupport setButtonFlag:_controller flags:RIGHT_FLAG];
             [self gpSetPressed:_rightButton pressed:YES];
             _dpadTouch = touch;
-            updated = true;
+            touchUpdated = true;
         } else if (_startButton.superlayer != nil && [_startButton.presentationLayer hitTest:touchLocation]) {
             [_controllerSupport setButtonFlag:_controller flags:PLAY_FLAG];
             [self gpSetPressed:_startButton pressed:YES];
             _startTouch = touch;
-            updated = true;
+            touchUpdated = true;
         } else if (_selectButton.superlayer != nil && [_selectButton.presentationLayer hitTest:touchLocation]) {
             [_controllerSupport setButtonFlag:_controller flags:BACK_FLAG];
             [self gpSetPressed:_selectButton pressed:YES];
             _selectTouch = touch;
-            updated = true;
+            touchUpdated = true;
         } else if (_l1Button.superlayer != nil && [_l1Button.presentationLayer hitTest:touchLocation]) {
             [_controllerSupport setButtonFlag:_controller flags:LB_FLAG];
             [self gpSetPressed:_l1Button pressed:YES];
             _l1Touch = touch;
-            updated = true;
+            touchUpdated = true;
         } else if (_r1Button.superlayer != nil && [_r1Button.presentationLayer hitTest:touchLocation]) {
             [_controllerSupport setButtonFlag:_controller flags:RB_FLAG];
             [self gpSetPressed:_r1Button pressed:YES];
             _r1Touch = touch;
-            updated = true;
+            touchUpdated = true;
         } else if (_l2Button.superlayer != nil && [_l2Button.presentationLayer hitTest:touchLocation]) {
             [_controllerSupport updateLeftTrigger:_controller left:0xFF];
             [self gpSetPressed:_l2Button pressed:YES];
             _l2Touch = touch;
-            updated = true;
+            touchUpdated = true;
         } else if (_r2Button.superlayer != nil && [_r2Button.presentationLayer hitTest:touchLocation]) {
             [_controllerSupport updateRightTrigger:_controller right:0xFF];
             [self gpSetPressed:_r2Button pressed:YES];
             _r2Touch = touch;
-            updated = true;
+            touchUpdated = true;
         } else if (_l3Button.superlayer != nil && [_l3Button.presentationLayer hitTest:touchLocation]) {
             if (l3Set) {
                 [_controllerSupport clearButtonFlag:_controller flags:LS_CLK_FLAG];
@@ -1146,7 +1221,7 @@ static float L3_Y;
             }
             l3Set = !l3Set;
             _l3Touch = touch;
-            updated = true;
+            touchUpdated = true;
         } else if (_r3Button.superlayer != nil && [_r3Button.presentationLayer hitTest:touchLocation]) {
             if (r3Set) {
                 [_controllerSupport clearButtonFlag:_controller flags:RS_CLK_FLAG];
@@ -1157,7 +1232,7 @@ static float L3_Y;
             }
             r3Set = !r3Set;
             _r3Touch = touch;
-            updated = true;
+            touchUpdated = true;
         } else if (_leftStick.superlayer != nil && ([_leftStick.presentationLayer hitTest:touchLocation] ||
                    ([self gpFrosted] && hypotf(touchLocation.x - LS_CENTER_X, touchLocation.y - LS_CENTER_Y) < STICK_OUTER_SIZE / 2))) {
             _lsTapStartPoint = touchLocation;
@@ -1169,11 +1244,15 @@ static float L3_Y;
                 double l3TouchTime = [l3TouchStart timeIntervalSinceNow] * -1000.0;
                 if (l3TouchTime < STICK_CLICK_RATE) {
                     [_controllerSupport setButtonFlag:_controller flags:LS_CLK_FLAG];
-                    updated = true;
+                    touchUpdated = true;
                 }
             }
             _lsTouch = touch;
-            stickTouch = true;
+            touchStick = true;
+            // Review-3 A9: send the initial deflection now (same
+            // computation as the moved path) so grabbing the stick
+            // ring registers without waiting for a move.
+            [self handleTouchMovedEvent:[NSSet setWithObject:touch]];
         } else if (_rightStick.superlayer != nil && ([_rightStick.presentationLayer hitTest:touchLocation] ||
                    ([self gpFrosted] && hypotf(touchLocation.x - RS_CENTER_X, touchLocation.y - RS_CENTER_Y) < STICK_OUTER_SIZE / 2))) {
             _rsTapStartPoint = touchLocation;
@@ -1185,16 +1264,19 @@ static float L3_Y;
                 double r3TouchTime = [r3TouchStart timeIntervalSinceNow] * -1000.0;
                 if (r3TouchTime < STICK_CLICK_RATE) {
                     [_controllerSupport setButtonFlag:_controller flags:RS_CLK_FLAG];
-                    updated = true;
+                    touchUpdated = true;
                 }
             }
             _rsTouch = touch;
-            stickTouch = true;
+            touchStick = true;
+            [self handleTouchMovedEvent:[NSSet setWithObject:touch]];
         }
-        if (!updated && !stickTouch && [self isInDeadZone:touch]) {
+        if (!touchUpdated && !touchStick && [self isInDeadZone:touch]) {
             [_deadTouches addObject:touch];
-            updated = true;
+            touchUpdated = true;
         }
+        updated = updated || touchUpdated;
+        stickTouch = stickTouch || touchStick;
     }
     if (updated) {
         [_controllerSupport updateFinished:_controller];
@@ -1203,6 +1285,10 @@ static float L3_Y;
 }
 
 - (BOOL)handleTouchUpEvent:touches {
+    return [self handleTouchUpEvent:touches cancelled:NO];
+}
+
+- (BOOL)handleTouchUpEvent:(NSSet*)touches cancelled:(BOOL)cancelled {
     BOOL updated = false;
     BOOL touched = false;
     for (UITouch* touch in touches) {
@@ -1268,11 +1354,16 @@ static float L3_Y;
         } else if (touch == _lsTouch) {
             _leftStick.frame = CGRectMake(LS_CENTER_X - STICK_INNER_SIZE / 2, LS_CENTER_Y - STICK_INNER_SIZE / 2, STICK_INNER_SIZE, STICK_INNER_SIZE);
             [_controllerSupport updateLeftStick:_controller x:0 y:0];
-            [_controllerSupport clearButtonFlag:_controller flags:LS_CLK_FLAG];
-            l3TouchStart = [NSDate date];
+            // Review-3 A6: a latched LS (l3Set) survives stick-up.
+            if (!l3Set) {
+                [_controllerSupport clearButtonFlag:_controller flags:LS_CLK_FLAG];
+            }
+            // Review-3 A7: a cancelled touch neither arms the
+            // double-tap window nor pulses.
+            l3TouchStart = cancelled ? nil : [NSDate date];
             // v2.28: quick tap near the stick centre (no drag,
             // under 250 ms) pulses LS; a drag never fires it.
-            if ([self gpFrosted] && !_lsTapDragged && _lsTapStartDate != nil &&
+            if (!cancelled && [self gpFrosted] && !_lsTapDragged && _lsTapStartDate != nil &&
                 [_lsTapStartDate timeIntervalSinceNow] * -1000.0 < 250 &&
                 hypotf(_lsTapStartPoint.x - LS_CENTER_X, _lsTapStartPoint.y - LS_CENTER_Y) < STICK_INNER_SIZE * 0.45f) {
                 [self gpPulseStickClick:YES];
@@ -1283,9 +1374,11 @@ static float L3_Y;
         } else if (touch == _rsTouch) {
             _rightStick.frame = CGRectMake(RS_CENTER_X - STICK_INNER_SIZE / 2, RS_CENTER_Y - STICK_INNER_SIZE / 2, STICK_INNER_SIZE, STICK_INNER_SIZE);
             [_controllerSupport updateRightStick:_controller x:0 y:0];
-            [_controllerSupport clearButtonFlag:_controller flags:RS_CLK_FLAG];
-            r3TouchStart = [NSDate date];
-            if ([self gpFrosted] && !_rsTapDragged && _rsTapStartDate != nil &&
+            if (!r3Set) {
+                [_controllerSupport clearButtonFlag:_controller flags:RS_CLK_FLAG];
+            }
+            r3TouchStart = cancelled ? nil : [NSDate date];
+            if (!cancelled && [self gpFrosted] && !_rsTapDragged && _rsTapStartDate != nil &&
                 [_rsTapStartDate timeIntervalSinceNow] * -1000.0 < 250 &&
                 hypotf(_rsTapStartPoint.x - RS_CENTER_X, _rsTapStartPoint.y - RS_CENTER_Y) < STICK_INNER_SIZE * 0.45f) {
                 [self gpPulseStickClick:NO];
@@ -1315,9 +1408,32 @@ static float L3_Y;
 }
 
 - (BOOL)handleTouchCancelledEvent:(NSSet*)touches {
-    _lsTapStartDate = nil;
-    _rsTapStartDate = nil;
-    return [self handleTouchUpEvent:touches];
+    // Review-3 A7: only the cancelled stick's tap date is cleared
+    // (inside the shared path, per matching touch) — cancelling
+    // one stick must not disarm the other stick's tap.
+    return [self handleTouchUpEvent:touches cancelled:YES];
+}
+
+// Review-3 A11: the touches in the set this object has NOT claimed
+// (no button/stick slot, not a dead-zone touch). StreamView uses
+// it to forward ended/cancelled mouse touches that arrive in the
+// same set as OSC touches.
+- (NSSet*)gpUnclaimedTouches:(NSSet*)touches {
+    NSMutableSet* unclaimed = [touches mutableCopy];
+    for (UITouch* claimed in @[_aTouch ?: [NSNull null], _bTouch ?: [NSNull null],
+                               _xTouch ?: [NSNull null], _yTouch ?: [NSNull null],
+                               _dpadTouch ?: [NSNull null], _lsTouch ?: [NSNull null],
+                               _rsTouch ?: [NSNull null], _startTouch ?: [NSNull null],
+                               _selectTouch ?: [NSNull null], _r1Touch ?: [NSNull null],
+                               _r2Touch ?: [NSNull null], _r3Touch ?: [NSNull null],
+                               _l1Touch ?: [NSNull null], _l2Touch ?: [NSNull null],
+                               _l3Touch ?: [NSNull null]]) {
+        if (claimed != (id)[NSNull null]) {
+            [unclaimed removeObject:claimed];
+        }
+    }
+    [unclaimed minusSet:[NSSet setWithArray:_deadTouches]];
+    return unclaimed;
 }
 
 - (BOOL) isInDeadZone:(UITouch*) touch {

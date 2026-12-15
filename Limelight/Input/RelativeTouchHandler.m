@@ -25,7 +25,8 @@ static const int REFERENCE_HEIGHT = 720;
     UIGestureRecognizer* remoteLongPressRecognizer;
 #endif
     
-    UIView* view;
+    // Review-3 A1: StreamView retains this handler.
+    __weak UIView* view;
 }
 
 - (id)initWithView:(StreamView*)view {

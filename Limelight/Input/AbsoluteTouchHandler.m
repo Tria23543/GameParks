@@ -23,7 +23,8 @@
 #define DOUBLE_TAP_DEAD_ZONE_DELTA 0.025f
 
 @implementation AbsoluteTouchHandler {
-    StreamView* view;
+    // Review-3 A1: StreamView retains this handler.
+    __weak StreamView* view;
     
     NSTimer* longPressTimer;
     UITouch* lastTouchDown;

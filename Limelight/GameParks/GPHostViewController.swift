@@ -318,7 +318,9 @@ final class GPHostViewController: GPBaseViewController {
         // stateChanged rebuild clears it.
         reconnectInProgress = true
         requestContentRebuild()
-        GPSessionController.shared().activateHost(host, userInitiated: true, skipFastPath: true)
+        // Review-3 B3: surface errors, but never start an invisible
+        // pairing — an unpaired PC gets the Pair button instead.
+        GPSessionController.shared().activateHost(host, userInitiated: true, skipFastPath: true, mayPair: false)
     }
 
     @objc private func addGameTapped() {

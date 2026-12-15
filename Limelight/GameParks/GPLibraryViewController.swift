@@ -30,6 +30,8 @@ final class GPLibraryViewController: GPBaseViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
+        // Review-3 B9: dragging the list dismisses the search keyboard.
+        scrollView.keyboardDismissMode = .onDrag
 
         let header = UIStackView()
         header.axis = .vertical

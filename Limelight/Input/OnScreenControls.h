@@ -31,6 +31,8 @@ typedef NS_ENUM(NSInteger, OnScreenControlsLevel) {
 // GameParks v2.28: release path for cancelled touches (no tap pulse).
 - (BOOL) handleTouchCancelledEvent:(NSSet*)touches;
 - (BOOL) handleTouchMovedEvent:(NSSet*)touches;
+// Review-3 A11: touches in the set not claimed by the controls.
+- (NSSet*) gpUnclaimedTouches:(NSSet*)touches;
 - (void) setLevel:(OnScreenControlsLevel)level;
 - (OnScreenControlsLevel) getLevel;
 // GameParks: recompute the control layout from the view's current

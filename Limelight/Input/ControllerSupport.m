@@ -29,14 +29,16 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
     
     NSLock *_controllerStreamLock;
     NSMutableDictionary *_controllers;
-    id<ControllerSupportDelegate> _delegate;
+    // Review-3 A1: the delegate (stream VC) retains this object.
+    __weak id<ControllerSupportDelegate> _delegate;
     
     float accumulatedDeltaX;
     float accumulatedDeltaY;
     float accumulatedScrollX;
     float accumulatedScrollY;
     
-    OnScreenControls *_osc;
+    // Review-3 A1: StreamView retains the OSC.
+    __weak OnScreenControls *_osc;
     Controller *_oscController;
     
 #define EMULATING_SELECT     0x1
@@ -955,16 +957,21 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
     
     // If we didn't find a gamepad present and we have a keyboard or mouse, turn
     // the on-screen controls off to get the overlays out of the way.
-    if (level == OnScreenControlsLevelFull && [ControllerSupport hasKeyboardOrMouse]) {
+    BOOL gpHideOscForKeyboardMouse = (level == OnScreenControlsLevelFull
+                                      && [ControllerSupport hasKeyboardOrMouse]);
+    if (gpHideOscForKeyboardMouse) {
         level = OnScreenControlsLevelOff;
-        
+    }
+
+    [_osc setLevel:level];
+
+    if (gpHideOscForKeyboardMouse) {
         // Ensure the virtual gamepad disappears to avoid confusing some games.
         // If the mouse and keyboard disconnect later, it will reappear when the
-        // first OSC input is received.
+        // first OSC input is received. Sent after setLevel: so the
+        // controls' cleared-state event (A3) cannot resurrect it.
         LiSendMultiControllerEvent(0, 0, 0, 0, 0, 0, 0, 0, 0);
     }
-    
-    [_osc setLevel:level];
 }
 
 -(void) initAutoOnScreenControlMode:(OnScreenControls*)osc
@@ -985,9 +992,14 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
             limeController.supportedEmulationFlags = EMULATING_SPECIAL | EMULATING_SELECT;
             limeController.gamepad = controller;
 
-            // If this is player 0, it shares state with the OSC
-            limeController.mergedWithController = _oscController;
-            _oscController.mergedWithController = limeController;
+            // If this is player 0, it shares state with the OSC.
+            // Review-3 A2: only player 0 — merging a later player
+            // stole the OSC merge from player 0 (and broke the
+            // disconnect assert).
+            if (i == 0) {
+                limeController.mergedWithController = _oscController;
+                _oscController.mergedWithController = limeController;
+            }
             
             if (@available(iOS 13.0, tvOS 13.0, *)) {
                 if (controller.extendedGamepad != nil &&
@@ -1091,7 +1103,11 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
     _oscController.playerIndex = 0;
 
     DataManager* dataMan = [[DataManager alloc] init];
-    _oscEnabled = (OnScreenControlsLevel)[[dataMan getSettings].onscreenControls integerValue] != OnScreenControlsLevelOff;
+    TemporarySettings* gpSettings = [dataMan getSettings];
+    // Review-3 A10: absolute touch mode forces the OSC off, so it
+    // must not count as enabled here either.
+    _oscEnabled = (OnScreenControlsLevel)[gpSettings.onscreenControls integerValue] != OnScreenControlsLevelOff
+        && !gpSettings.absoluteTouchMode;
     
     Log(LOG_I, @"Number of supported controllers connected: %d", [ControllerSupport getGamepadCount]);
     Log(LOG_I, @"Multi-controller: %d", _multiController);
@@ -1148,7 +1164,11 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
         }
         
         [self unregisterControllerCallbacks:controller];
-        self->_controllerNumbers &= ~(1 << controller.playerIndex);
+        // Review-3 A4: playerIndex is -1 for an unassigned pad;
+        // shifting by it is undefined.
+        if (controller.playerIndex >= 0 && controller.playerIndex < 4) {
+            self->_controllerNumbers &= ~(1 << controller.playerIndex);
+        }
         Log(LOG_I, @"Unassigning controller index: %ld", (long)controller.playerIndex);
         
         Controller* limeController = [self->_controllers objectForKey:[NSNumber numberWithInteger:controller.playerIndex]];
@@ -1162,14 +1182,25 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
             // Stop battery reports on this controller
             [self cleanupControllerBattery:limeController];
             
+            // Review-3 A4: zero the disconnected pad's state so the
+            // final event cannot leave a button/stick stuck. The
+            // merge is dropped AFTER that event, so a merged OSC's
+            // live state is still what player 1 reports.
+            limeController.lastButtonFlags = 0;
+            limeController.emulatingButtonFlags = 0;
+            [self updateTriggers:limeController left:0 right:0];
+            [self updateLeftStick:limeController x:0 y:0];
+            [self updateRightStick:limeController x:0 y:0];
+
+            // Inform the server of the updated active gamepads before removing this controller
+            [self updateFinished:limeController];
+
             // Disassociate this controller from any controllers merged with it
             if (limeController.mergedWithController) {
                 assert(limeController.mergedWithController.mergedWithController == limeController);
                 limeController.mergedWithController.mergedWithController = nil;
+                limeController.mergedWithController = nil;
             }
-            
-            // Inform the server of the updated active gamepads before removing this controller
-            [self updateFinished:limeController];
             [self->_controllers removeObjectForKey:[NSNumber numberWithInteger:controller.playerIndex]];
             
             // Re-evaluate the on-screen control mode
@@ -1244,6 +1275,29 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
     }
 }
 
+// Review-3 A10: keep _oscEnabled in step with the level actually
+// applied (panel toggle / settings re-apply), not just the level
+// at init. Enabling reports the OSC's arrival; disabling sends a
+// final zeroed event with the OSC out of the active mask (in
+// multi-controller mode; single-controller mask is always 1).
+-(void) gpSetOscEnabled:(BOOL)enabled
+{
+    if (enabled) {
+        _oscEnabled = YES;
+        [self reportControllerArrival:_oscController];
+        [self updateFinished:_oscController];
+    }
+    else if (_oscEnabled) {
+        _oscEnabled = NO;
+        _oscController.lastButtonFlags = 0;
+        _oscController.emulatingButtonFlags = 0;
+        [self updateTriggers:_oscController left:0 right:0];
+        [self updateLeftStick:_oscController x:0 y:0];
+        [self updateRightStick:_oscController x:0 y:0];
+        [self updateFinished:_oscController];
+    }
+}
+
 -(void) cleanup
 {
     [[NSNotificationCenter defaultCenter] removeObserver:_controllerConnectObserver];
@@ -1261,7 +1315,9 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
     _keyboardDisconnectObserver = nil;
     
     _controllerNumbers = 0;
-    
+    _delegate = nil;
+    _osc = nil;
+
     for (Controller* controller in [_controllers allValues]) {
         [self cleanupControllerHaptics:controller];
         [self cleanupControllerMotion:controller];

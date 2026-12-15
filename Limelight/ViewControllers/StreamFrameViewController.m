@@ -616,6 +616,10 @@
         [_controllerSupport cleanup];
         [UIApplication sharedApplication].idleTimerDisabled = NO;
         [_streamMan stopStream];
+        // Review-3 B1: the repeating stats timer retains this
+        // controller; leaving it running here leaks the screen.
+        [_statsUpdateTimer invalidate];
+        _statsUpdateTimer = nil;
         if (_inactivityTimer != nil) {
             [_inactivityTimer invalidate];
             _inactivityTimer = nil;
@@ -810,6 +814,19 @@
     [self returnToMainFrame];
 }
 
+// Review-3 B5: failure alerts must not present on a controller
+// that already presents the stream panel (UIKit drops the alert).
+// Dismiss whatever is up first, then present.
+- (void)gpPresentFailureAlert:(UIAlertController *)alert {
+    if (self.presentedViewController != nil) {
+        [self dismissViewControllerAnimated:NO completion:^{
+            [self presentViewController:alert animated:YES completion:nil];
+        }];
+    } else {
+        [self presentViewController:alert animated:YES completion:nil];
+    }
+}
+
 - (void) connectionStarted {
     Log(LOG_I, @"Connection started");
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -828,7 +845,9 @@
         // writer is the in-stream menu, live.
         VideoDecoderRenderer *renderer = self->_streamView.videoRenderer;
         if (renderer != nil) {
-            renderer.gpDisplayMode = (GPDisplayMode)[[NSUserDefaults standardUserDefaults] integerForKey:@"GPDisplayAspectMode"];
+            // Review-3 B8: clamp to the known GPDisplayMode range.
+            NSInteger gpAspect = [[NSUserDefaults standardUserDefaults] integerForKey:@"GPDisplayAspectMode"];
+            renderer.gpDisplayMode = (GPDisplayMode)MIN(MAX(gpAspect, 0), 5);
             [renderer updateDisplayLayerGeometry];
         }
 #endif
@@ -838,11 +857,16 @@
         // change it before the connection finishes starting, and the
         // snapshot would override the user's choice.
         if ([[[DataManager alloc] init] getSettings].statsOverlay) {
+            // Review-3 B1: the panel may already have started the
+            // timer; a second one would orphan the first (repeating,
+            // retaining this controller) with no way to invalidate it.
+            if (self->_statsUpdateTimer == nil) {
             self->_statsUpdateTimer = [NSTimer scheduledTimerWithTimeInterval:1.0f
                                                                        target:self
                                                                      selector:@selector(updateStatsOverlay)
                                                                      userInfo:nil
                                                                       repeats:YES];
+            }
             // GameParks v2.12: show the stats strip; the layout
             // pass moves the pill pair below it. (The strip is
             // iOS-only chrome; on tvOS it is nil and this is a
@@ -928,7 +952,7 @@
         [conTermAlert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(UIAlertAction* action){
             [self returnToMainFrame];
         }]];
-        [self presentViewController:conTermAlert animated:YES completion:nil];
+        [self gpPresentFailureAlert:conTermAlert];
     });
 
     [_streamMan stopStream];
@@ -974,7 +998,7 @@
         [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(UIAlertAction* action){
             [self returnToMainFrame];
         }]];
-        [self presentViewController:alert animated:YES completion:nil];
+        [self gpPresentFailureAlert:alert];
     });
     
     [_streamMan stopStream];
@@ -994,7 +1018,7 @@
         [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(UIAlertAction* action){
             [self returnToMainFrame];
         }]];
-        [self presentViewController:alert animated:YES completion:nil];
+        [self gpPresentFailureAlert:alert];
     });
 }
 

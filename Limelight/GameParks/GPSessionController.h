@@ -80,6 +80,11 @@ extern NSString * const GPHostInfoErrorMessageKey;
 /// stream ends, like upstream's post-stream refresh.
 - (void)activateHost:(TemporaryHost *)host userInitiated:(BOOL)userInitiated skipFastPath:(BOOL)skipFastPath;
 
+/// Review-3 B3: as above, but mayPair:NO surfaces errors without
+/// ever starting pairing (Reconnect). Pairing only starts where a
+/// sheet is up to show the PIN.
+- (void)activateHost:(TemporaryHost *)host userInitiated:(BOOL)userInitiated skipFastPath:(BOOL)skipFastPath mayPair:(BOOL)mayPair;
+
 /// Starts pairing with the selected host (activate, user-initiated).
 - (void)pairSelectedHost;
 
@@ -161,6 +166,10 @@ extern NSString * const GPHostInfoErrorMessageKey;
 /// full refresh runs when it ends (upstream's beginForegroundRefresh).
 - (void)noteStreamStarted;
 - (void)noteStreamEnded;
+
+/// Review-3 B4: a launch began (Connecting screen shown). Cancels
+/// any delayed end-session quit still pending from the last stream.
+- (void)noteLaunchBegan;
 
 /// Last measured server-info round trip for the host, in ms
 /// (-1 when unknown). A relative indicator, like upstream's timing.

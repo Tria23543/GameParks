@@ -83,7 +83,9 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
     // GameParks v2.18: start from the controller layout the user
     // picked (Settings or the stream menu write the same key);
     // the menu can change it live via setOnScreenControllerLayout:.
-    [onScreenControls setControllerLayout:[[NSUserDefaults standardUserDefaults] integerForKey:@"GPControllerLayout"]];
+    // Review-3 B8: clamp the stored layout to the known values.
+    NSInteger gpLayout = [[NSUserDefaults standardUserDefaults] integerForKey:@"GPControllerLayout"];
+    [onScreenControls setControllerLayout:MIN(MAX(gpLayout, 0), 1)];
     OnScreenControlsLevel level = (OnScreenControlsLevel)[settings.onscreenControls integerValue];
     if (settings.absoluteTouchMode) {
         Log(LOG_I, @"On-screen controls disabled in absolute touch mode");
@@ -96,6 +98,8 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
         Log(LOG_I, @"Setting manual on-screen controls level: %d", (int)level);
         [onScreenControls setLevel:level];
     }
+    [controllerSupport gpSetOscEnabled:(!settings.absoluteTouchMode
+                                        && level != OnScreenControlsLevelOff)];
     
     // It would be nice to just use GCMouse on iOS 14+ and the older API on iOS 13
     // but unfortunately that isn't possible today. GCMouse doesn't recognize many
@@ -234,6 +238,9 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
     else {
         [onScreenControls setLevel:level];
     }
+    // Review-3 A10: the panel toggle path keeps _oscEnabled current.
+    [controllerSupport gpSetOscEnabled:(!settings.absoluteTouchMode
+                                        && level != OnScreenControlsLevelOff)];
 }
 
 - (CGSize) getVideoAreaSize {
@@ -684,14 +691,34 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
     }
 #endif
     
-    if (![onScreenControls handleTouchUpEvent:touches]) {
-        [touchHandler touchesEnded:touches withEvent:event];
+    // Review-3 A11: forward the touches the OSC did not claim, even
+    // when it claimed others in the same set — otherwise a mouse
+    // touch ending alongside an OSC touch never reaches the mouse
+    // handler and its drag timer / drag state sticks. OSC-only
+    // endings forward nothing, so a still-held mouse touch is
+    // undisturbed. (Began/moved are not partitioned: the mouse
+    // handler counts [event allTouches], so a subset there would
+    // be misread as a two-finger gesture.)
+    // (No OSC on tvOS, and the OSC is forced Off in absolute-touch
+    // mode, whose handler needs the full set for its
+    // all-touches-ended check: every touch is the mouse handler's.)
+    NSSet* gpMouseTouches = (onScreenControls
+                             && ![touchHandler isKindOfClass:[AbsoluteTouchHandler class]])
+        ? [onScreenControls gpUnclaimedTouches:touches] : touches;
+    [onScreenControls handleTouchUpEvent:touches];
+    if (gpMouseTouches.count > 0) {
+        [touchHandler touchesEnded:gpMouseTouches withEvent:event];
     }
 }
 
 - (void)touchesCancelled:(NSSet *)touches withEvent:(UIEvent *)event {
+    NSSet* gpMouseTouches = (onScreenControls
+                             && ![touchHandler isKindOfClass:[AbsoluteTouchHandler class]])
+        ? [onScreenControls gpUnclaimedTouches:touches] : touches;
     [onScreenControls handleTouchCancelledEvent:touches];
-    [touchHandler touchesCancelled:touches withEvent:event];
+    if (gpMouseTouches.count > 0) {
+        [touchHandler touchesCancelled:gpMouseTouches withEvent:event];
+    }
     [self handleMouseButtonEvent:BUTTON_ACTION_RELEASE
                       forTouches:touches
                        withEvent:event];
@@ -921,7 +948,11 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
     NSString *normalized = [[text stringByReplacingOccurrencesOfString:@"\r\n" withString:@"\n"]
                             stringByReplacingOccurrencesOfString:@"\r" withString:@"\n"];
     if (normalized.length > 4096) {
-        normalized = [normalized substringToIndex:4096];
+        // Review-3 B7: truncate on a composed-character boundary —
+        // a raw cut can split a surrogate pair / grapheme.
+        NSRange gpLastSeq = [normalized rangeOfComposedCharacterSequenceAtIndex:4095];
+        NSUInteger gpCut = NSMaxRange(gpLastSeq) > 4096 ? gpLastSeq.location : 4096;
+        normalized = [normalized substringToIndex:gpCut];
     }
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
         BOOL sendAsKeys = normalized.length <= 64;
@@ -939,6 +970,9 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
         }
         if (!sendAsKeys) {
             const char *utf8String = [normalized UTF8String];
+            if (utf8String == NULL) {
+                return;
+            }
             LiSendUtf8TextEvent(utf8String, (int)strlen(utf8String));
             return;
         }

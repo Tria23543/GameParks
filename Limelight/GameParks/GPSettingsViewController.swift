@@ -116,7 +116,8 @@ enum GPSettingsStore {
     /// reads the same key ("GPDisplayAspectMode") when a stream
     /// connects, and the in-stream menu writes it here.
     static var displayAspectMode: Int {
-        get { UserDefaults.standard.integer(forKey: "GPDisplayAspectMode") }
+        // Review-3 B8: clamp on read to the known mode range.
+        get { min(max(UserDefaults.standard.integer(forKey: "GPDisplayAspectMode"), 0), 5) }
         set { UserDefaults.standard.set(newValue, forKey: "GPDisplayAspectMode") }
     }
 
@@ -130,7 +131,7 @@ enum GPSettingsStore {
     /// when a stream connects; the in-stream menu and Settings →
     /// Controls both write it here.
     static var controllerLayout: Int {
-        get { UserDefaults.standard.integer(forKey: "GPControllerLayout") }
+        get { min(max(UserDefaults.standard.integer(forKey: "GPControllerLayout"), 0), 1) }
         set { UserDefaults.standard.set(newValue, forKey: "GPControllerLayout") }
     }
 

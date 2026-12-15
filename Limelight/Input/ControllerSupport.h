@@ -25,6 +25,8 @@
 -(void) connectionEstablished;
 
 -(void) initAutoOnScreenControlMode:(OnScreenControls*)osc;
+// Review-3 A10: update OSC-enabled state when a level is applied.
+-(void) gpSetOscEnabled:(BOOL)enabled;
 -(void) cleanup;
 -(Controller*) getOscController;
 

@@ -136,6 +136,9 @@ final class GPConnectingViewController: GPBaseViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
+        // Review-3 B4: this launch cancels any delayed quit still
+        // pending from the stream the user just left.
+        GPSessionController.shared().noteLaunchBegan()
         contentStack.addArrangedSubview(makeHeader(
             title: "Connecting…",
             subtitle: "\(app.name ?? "Game") · \(host.name ?? "your PC")",
