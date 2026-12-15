@@ -112,8 +112,11 @@ static NSString* NV_SERVICE_TYPE = @"_nvstream._tcp";
         unsigned short port = ntohs(sin->sin_port);
         // Review-14 B-F13: port 0 / unspecified / loopback /
         // multicast / reserved mDNS records are not a host.
-        if (port == 0 || h == 0 || (h >> 24) == 0 || (h >> 24) == 127
-            || (h >> 24) >= 224) {
+        // Review-21 B3: same special-range validation as
+        // STUN/reported addresses (documentation, benchmarking
+        // and IETF-special records are not a host either).
+        if (port == 0
+            || ![Utils gpIsUsableIPv4HostOrder:h external:NO]) {
             return nil;
         }
         inet_ntop(addr->sa_family, &sin->sin_addr, addrStr, sizeof(addrStr));
@@ -123,18 +126,15 @@ static NSString* NV_SERVICE_TYPE = @"_nvstream._tcp";
              && addrData.length >= sizeof(struct sockaddr_in6)) {
         struct sockaddr_in6* sin6 = (struct sockaddr_in6*)addr;
         unsigned short port = ntohs(sin6->sin6_port);
-        if (port == 0 || IN6_IS_ADDR_UNSPECIFIED(&sin6->sin6_addr)
-            || IN6_IS_ADDR_LOOPBACK(&sin6->sin6_addr)
-            || IN6_IS_ADDR_MULTICAST(&sin6->sin6_addr)) {
-            return nil; // Review-14 B-F13
-        }
-        // Review-20 B1: link-local (fe80::/10) without a
-        // scope ID names no interface and cannot be dialed;
-        // it used to be chosen as the local address and the
-        // host never answered. With a scope it is usable
-        // (ranked last among local candidates).
-        if (IN6_IS_ADDR_LINKLOCAL(&sin6->sin6_addr)
-            && sin6->sin6_scope_id == 0) {
+        // Review-14 B-F13 + Review-20 B1 (link-local without
+        // a scope ID names no interface and cannot be dialed)
+        // + Review-21 B3: one shared validation — special
+        // ranges (documentation/benchmarking/ORCHID/discard/
+        // mapped/NAT64) are not a host on any path.
+        if (port == 0
+            || ![Utils gpIsUsableIPv6Bytes:sin6->sin6_addr.s6_addr
+                                  external:NO
+                                  hasScope:sin6->sin6_scope_id != 0]) {
             return nil;
         }
         inet_ntop(addr->sa_family, &sin6->sin6_addr, addrStr, sizeof(addrStr));
@@ -209,37 +209,22 @@ static NSString* NV_SERVICE_TYPE = @"_nvstream._tcp";
         if (sin6->sin6_family != AF_INET6) {
             continue;
         }
-
-        if ([MDNSManager isLocalIpv6Address:addrData]) {
-            // Skip non-global addresses
+        // Review-21 B3: best-global means the same external
+        // scope every other path uses — global unicast only,
+        // no local/site/link-local, documentation,
+        // benchmarking, ORCHID, discard, mapped/NAT64, and
+        // no Teredo/6to4 (their embedded IPv4 decides
+        // reachability). This used to accept e.g.
+        // 2001:db8::/32 documentation and 100::/64 discard
+        // records as the host's global address.
+        if (![Utils gpIsUsableIPv6Bytes:sin6->sin6_addr.s6_addr
+                               external:YES
+                               hasScope:sin6->sin6_scope_id != 0]) {
             continue;
         }
-        
-        uint8_t* addrBytes = sin6->sin6_addr.s6_addr;
-        // Review-9 B-L1: the Teredo check below compares 32
-        // bits; the old prefix[2] was read 2 bytes past its
-        // end (stack over-read, garbage match/miss).
-        uint8_t prefix[16] = {0};
-        
-        // 2002::/16
-        prefix[0] = 0x20;
-        prefix[1] = 0x02;
-        if ([MDNSManager isAddress:addrBytes inSubnet:prefix netmask:16]) {
-            Log(LOG_I, @"Ignoring 6to4 address: %@", [MDNSManager sockAddrToString:addrData]);
-            continue;
-        }
-        
-        // 2001::/32
-        prefix[0] = 0x20;
-        prefix[1] = 0x01;
-        if ([MDNSManager isAddress:addrBytes inSubnet:prefix netmask:32]) {
-            Log(LOG_I, @"Ignoring Teredo address: %@", [MDNSManager sockAddrToString:addrData]);
-            continue;
-        }
-        
-        // Review-15 B6: a rejected record (port 0 / loopback /
-        // multicast) yields nil — keep looking instead of
-        // returning nil over later usable addresses.
+        // Review-15 B6: a rejected record (port 0 etc.) yields
+        // nil — keep looking instead of returning nil over
+        // later usable addresses.
         NSString *candidate = [MDNSManager sockAddrToString:addrData];
         if (candidate != nil) {
             return candidate;
@@ -265,6 +250,12 @@ static NSString* NV_SERVICE_TYPE = @"_nvstream._tcp";
         return -1;
     }
     uint32_t h = ntohl(sin->sin_addr.s_addr);
+    // Review-21 B3: unusable/special IPv4 is not a candidate
+    // at any rank (it used to rank 3, "other", and only the
+    // sockAddrToString: nil kept some of them out).
+    if (![Utils gpIsUsableIPv4HostOrder:h external:NO]) {
+        return -1;
+    }
     uint32_t a = h >> 24, b = (h >> 16) & 0xFF;
     if (a == 10 || (a == 172 && b >= 16 && b <= 31)
         || (a == 192 && b == 168)) {
@@ -370,14 +361,13 @@ static NSString* NV_SERVICE_TYPE = @"_nvstream._tcp";
             // for our PC's external address.
             struct in_addr wanAddr = {0}; // Review-15 B6: was uninitialised on STUN failure
             int err = LiFindExternalAddressIP4("stun.moonlight-stream.org", 3478, &wanAddr.s_addr);
-            uint32_t wanHost = ntohl(wanAddr.s_addr);
-            uint32_t wa = wanHost >> 24, wb = (wanHost >> 16) & 0xFF;
-            BOOL wanUsable = err == 0 && wanHost != 0 && wa != 0 && wa != 127
-                && wa < 224 && wa != 10
-                && !(wa == 172 && wb >= 16 && wb <= 31)
-                && !(wa == 192 && wb == 168)
-                && !(wa == 169 && wb == 254)
-                && !(wa == 100 && wb >= 64 && wb <= 127);
+            // Review-21 B3: shared external validation — STUN
+            // used to accept documentation/benchmarking/IETF
+            // special results the reported-external check
+            // rejects, and stored them as the WAN address.
+            BOOL wanUsable = err == 0
+                && [Utils gpIsUsableIPv4HostOrder:ntohl(wanAddr.s_addr)
+                                         external:YES];
             if (wanUsable) { // Review-14 B-F13 STUN scope
                 char addrStr[INET_ADDRSTRLEN];
                 inet_ntop(AF_INET, &wanAddr, addrStr, sizeof(addrStr));

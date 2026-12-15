@@ -310,9 +310,21 @@ extension X1Mouse: CBPeripheralDelegate {
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
         // Review-19 A3: a failed read-back (above) must not
         // parse a stale/nil value as a button report.
-        guard error == nil else { return }
+        // Review-21 A2: clear the pending flag on error too —
+        // left set, the next genuine report was treated as
+        // the read-back and its wheel/xy silently suppressed.
+        guard error == nil else {
+            readbackPending.remove(peripheral.identifier)
+            return
+        }
         guard characteristic.uuid==X1Mouse.characteristicReport else { return }
-        guard let descriptors = characteristic.descriptors as [CBDescriptor]? else { return }
+        guard let descriptors = characteristic.descriptors as [CBDescriptor]? else {
+            // Review-21 A2: malformed report structure — the
+            // read-back (if this was it) will never parse, so
+            // do not leave the flag to eat a genuine report.
+            readbackPending.remove(peripheral.identifier)
+            return
+        }
 
         for descriptor in descriptors where descriptor.uuid == X1Mouse.descriptorReportReference {
             guard let value = descriptor.value as? NSData else { continue }
@@ -333,11 +345,20 @@ extension X1Mouse: CBPeripheralDelegate {
                 delegate?.mouseDidMove(identifier: peripheral.identifier, deltaX: deltaX, deltaY: deltaY)
 
              case X1Mouse.wheelAndButtonsReport:
-                guard let reportData = characteristic.value as NSData? else { continue }
+                // Review-21 A2: a malformed wheel/buttons
+                // report (nil value / wrong length) still
+                // discharges the read-back — clear the flag
+                // instead of suppressing the next genuine
+                // report's wheel/xy.
+                guard let reportData = characteristic.value as NSData? else {
+                    readbackPending.remove(peripheral.identifier)
+                    continue
+                }
 
                 var wheelByte = reportData.count - 2
 
                 if (reportData.count != 3) && (reportData.count != 5) {
+                    readbackPending.remove(peripheral.identifier)
                     continue
                 }
 

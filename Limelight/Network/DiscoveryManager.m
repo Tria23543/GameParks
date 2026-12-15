@@ -109,6 +109,80 @@
     return NO;
 }
 
+// Review-21 B2: is this add-host address local-scope? The
+// STUN gate used inet_addr() on the raw entry, so a LAN
+// address with a port ("192.168.1.5:47989") or a hostname
+// ("mypc.local") never parsed as LAN and STUN never ran —
+// the host simply never got an external address. Strip the
+// port, parse IP literals directly, and resolve hostnames:
+// every resolved address must be local-scope (a name
+// resolving to both LAN and public addresses may have been
+// reached over the public one, whose WAN is not ours to
+// attribute to this host).
++ (BOOL) gpHostAddressIsLocalScope:(NSString*)hostAddress {
+    NSString *address = [Utils addressPortStringToAddress:hostAddress];
+    if (address.length == 0) {
+        return NO;
+    }
+    NSInteger rank = [Utils gpLocalRankForAddressPortString:address];
+    if (rank >= 0) {
+        // Ranks 0-2 (RFC1918/CGNAT/link-local IPv4) and 4-6
+        // (ULA/site/scoped-link-local IPv6) are local scope;
+        // 3/7 are other usable (public/global) addresses.
+        return rank <= 2 || (rank >= 4 && rank <= 6);
+    }
+    struct addrinfo hints;
+    struct addrinfo* result = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo([address UTF8String], NULL, &hints, &result) != 0
+        || result == NULL) {
+        return NO;
+    }
+    BOOL sawAddress = NO;
+    BOOL allLocal = YES;
+    NSUInteger checked = 0;
+    for (struct addrinfo* ai = result; ai != NULL; ai = ai->ai_next) {
+        if (++checked > 32) { // cap: treat overflow as not proven local
+            allLocal = NO;
+            break;
+        }
+        char addrStr[INET6_ADDRSTRLEN];
+        const void *addrBytes = NULL;
+        BOOL hasScope = NO;
+        if (ai->ai_family == AF_INET
+            && ai->ai_addrlen >= sizeof(struct sockaddr_in)) {
+            addrBytes = &((struct sockaddr_in*)ai->ai_addr)->sin_addr;
+        } else if (ai->ai_family == AF_INET6
+                   && ai->ai_addrlen >= sizeof(struct sockaddr_in6)) {
+            struct sockaddr_in6* sin6 = (struct sockaddr_in6*)ai->ai_addr;
+            addrBytes = &sin6->sin6_addr;
+            hasScope = sin6->sin6_scope_id != 0;
+        } else {
+            continue;
+        }
+        if (inet_ntop(ai->ai_family, addrBytes, addrStr, sizeof(addrStr)) == NULL) {
+            allLocal = NO;
+            break;
+        }
+        NSString *resolved = [NSString stringWithUTF8String:addrStr];
+        if (hasScope) {
+            resolved = [resolved stringByAppendingString:@"%1"];
+        }
+        NSInteger resolvedRank =
+            [Utils gpLocalRankForAddressPortString:resolved];
+        sawAddress = YES;
+        if (!(resolvedRank <= 2
+              || (resolvedRank >= 4 && resolvedRank <= 6))) {
+            allLocal = NO;
+            break;
+        }
+    }
+    freeaddrinfo(result);
+    return sawAddress && allLocal;
+}
+
 // This ensures that only RFC 1918 IPv4 addresses can be passed to
 // the Add PC dialog. This is required to comply with Apple App Store
 // Guideline 4.2.7a.
@@ -124,7 +198,11 @@
     // tell whether they are local or not.
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_INET;
-    err = getaddrinfo([address UTF8String], NULL, &hints, &result);
+    // Review-21 B2: strip any :port first — getaddrinfo on
+    // "1.2.3.4:47989" failed and the address was waved
+    // through as not prohibited.
+    NSString *bareAddress = [Utils addressPortStringToAddress:address];
+    err = getaddrinfo([(bareAddress ?: address) UTF8String], NULL, &hints, &result);
     if (err != 0 || result == NULL) {
         Log(LOG_W, @"getaddrinfo(%@) failed: %d", address, err);
         return NO;
@@ -187,6 +265,7 @@
         
         // Check if this is a new PC
         if (![self getHostInDiscovery:host.uuid]) {
+            BOOL lanProven = NO; // Review-21 B2
             // Enforce LAN restriction for App Store Guideline 4.2.7a
             if ([DiscoveryManager isProhibitedAddress:hostAddress]) {
                 // We have a prohibited address. This might be because the user specified their WAN address
@@ -204,6 +283,7 @@
                     else {
                         // This is the same host that is reachable on the LAN
                         prohibitedAddress = NO;
+                        lanProven = YES; // Review-21 B2
                     }
                 }
                 else {
@@ -214,13 +294,20 @@
             else {
                 // It's an RFC 1918 IPv4 address or IPv6 address which counts as LAN
                 prohibitedAddress = NO;
+                // Review-21 B2: local scope of the entered
+                // address itself, port stripped and hostname
+                // resolved — inet_addr() on the raw entry
+                // never matched "192.168.1.5:47989" or
+                // "mypc.local", so STUN never ran for them.
+                lanProven =
+                    [DiscoveryManager gpHostAddressIsLocalScope:hostAddress];
             }
-            
+
             if (prohibitedAddress) {
                 callback(nil, prohibitedAddressMessage);
                 return;
             }
-            else if ([DiscoveryManager isAddressLAN:inet_addr([hostAddress UTF8String])]) {
+            else if (lanProven) {
                 // Don't send a STUN request if we're connected to a VPN. We'll likely get the VPN
                 // gateway's external address rather than the external address of the LAN.
                 if (![Utils isActiveNetworkVPN]) {
@@ -228,17 +315,13 @@
                     // external address for this host.
                     struct in_addr wanAddr = {0}; // Review-20 B2
                     int err = LiFindExternalAddressIP4("stun.moonlight-stream.org", 3478, &wanAddr.s_addr);
-                    // Review-20 B2: only a usable public IPv4
-                    // becomes the external address (same scope
-                    // check as the mDNS STUN path).
-                    uint32_t wanHost = ntohl(wanAddr.s_addr);
-                    uint32_t wa = wanHost >> 24, wb = (wanHost >> 16) & 0xFF;
-                    BOOL wanUsable = err == 0 && wanHost != 0 && wa != 0 && wa != 127
-                        && wa < 224 && wa != 10
-                        && !(wa == 172 && wb >= 16 && wb <= 31)
-                        && !(wa == 192 && wb == 168)
-                        && !(wa == 169 && wb == 254)
-                        && !(wa == 100 && wb >= 64 && wb <= 127);
+                    // Review-20 B2 + Review-21 B3: only a
+                    // usable public IPv4 becomes the external
+                    // address, via the shared external
+                    // validation (special ranges included).
+                    BOOL wanUsable = err == 0
+                        && [Utils gpIsUsableIPv4HostOrder:ntohl(wanAddr.s_addr)
+                                                 external:YES];
                     if (wanUsable) {
                         char addrStr[INET_ADDRSTRLEN];
                         inet_ntop(AF_INET, &wanAddr, addrStr, sizeof(addrStr));

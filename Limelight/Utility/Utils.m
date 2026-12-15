@@ -218,6 +218,107 @@ NSString *const deviceName = @"roth";
         && port >= 1 && port <= 65535;
 }
 
++ (BOOL) gpIsUsableIPv4HostOrder:(uint32_t)h external:(BOOL)external {
+    uint32_t a = h >> 24, b = (h >> 16) & 0xFF, c = (h >> 8) & 0xFF;
+    if (h == 0 || a == 0 || a == 127) return NO; // unspecified/this-net/loopback
+    if (a >= 224) return NO; // multicast/reserved/broadcast
+    // Special ranges are never a real host, local or external:
+    if (a == 192 && b == 0 && (c == 0 || c == 2)) return NO; // IETF special / TEST-NET-1
+    if (a == 198 && (b == 18 || b == 19)) return NO; // benchmarking 198.18/15
+    if (a == 198 && b == 51 && c == 100) return NO; // TEST-NET-2
+    if (a == 203 && b == 0 && c == 113) return NO; // TEST-NET-3
+    if (external) {
+        if (a == 10 || (a == 172 && b >= 16 && b <= 31)
+            || (a == 192 && b == 168)) return NO; // private
+        if (a == 169 && b == 254) return NO; // link-local
+        if (a == 100 && b >= 64 && b <= 127) return NO; // CGNAT
+        // Broader special blocks the reported-external check
+        // has always rejected; STUN now matches it (B3).
+        if (a == 192 && b == 0) return NO;
+        if (a == 198 && b == 51) return NO;
+        if (a == 203 && b == 0) return NO;
+    }
+    return YES;
+}
+
++ (BOOL) gpIsUsableIPv6Bytes:(const uint8_t*)bytes external:(BOOL)external hasScope:(BOOL)hasScope {
+    if (bytes == NULL) return NO;
+    struct in6_addr addr;
+    memcpy(&addr, bytes, sizeof(addr));
+    if (IN6_IS_ADDR_UNSPECIFIED(&addr) || IN6_IS_ADDR_LOOPBACK(&addr)
+        || IN6_IS_ADDR_MULTICAST(&addr)) return NO;
+    // Special ranges are never a real host, local or external:
+    if (bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x0D
+        && bytes[3] == 0xB8) return NO; // documentation 2001:db8::/32
+    if (bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x00
+        && bytes[3] == 0x02) return NO; // benchmarking 2001:2::/48
+    if (bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x00
+        && (bytes[3] & 0xF0) == 0x20) return NO; // ORCHIDv2 2001:20::/28
+    if (bytes[0] == 0x01 && bytes[1] == 0 && bytes[2] == 0 && bytes[3] == 0
+        && bytes[4] == 0 && bytes[5] == 0 && bytes[6] == 0
+        && bytes[7] == 0) return NO; // discard-only 100::/64
+    if (bytes[0] == 0x5F && bytes[1] == 0x00) return NO; // SRv6 SIDs 5f00::/16
+    // IPv4-mapped/compatible and NAT64 embed an IPv4 address
+    // whose scope this check cannot see (a mapped loopback
+    // or private address bypassed every scope rule).
+    BOOL first80Zero = YES;
+    for (int i = 0; i < 10; i++) {
+        if (bytes[i] != 0) first80Zero = NO;
+    }
+    if (first80Zero && bytes[10] == 0xFF && bytes[11] == 0xFF) return NO; // ::ffff:0:0/96
+    BOOL first96Zero = first80Zero && bytes[10] == 0 && bytes[11] == 0;
+    if (first96Zero) return NO; // ::/96 compatible (incl. ::1, already above)
+    if (bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xFF
+        && bytes[3] == 0x9B) return NO; // NAT64 64:ff9b::/96 + 64:ff9b:1::/48
+    if (IN6_IS_ADDR_LINKLOCAL(&addr) && !hasScope) return NO; // fe80::/10 needs a scope
+    if (external) {
+        // Global unicast only (2000::/3), minus tunnels whose
+        // embedded IPv4 decides reachability, not this address.
+        if ((bytes[0] & 0xE0) != 0x20) return NO;
+        if (bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0
+            && bytes[3] == 0) return NO; // Teredo 2001::/32
+        if (bytes[0] == 0x20 && bytes[1] == 0x02) return NO; // 6to4 2002::/16
+    }
+    return YES;
+}
+
++ (NSInteger) gpLocalRankForAddressPortString:(NSString*)addressPort {
+    NSString *address = [self addressPortStringToAddress:addressPort];
+    if (address.length == 0) {
+        address = addressPort; // bare address without a port
+    }
+    if (address.length == 0) return -1;
+    struct in_addr v4;
+    if (inet_pton(AF_INET, [address UTF8String], &v4) == 1) {
+        uint32_t h = ntohl(v4.s_addr);
+        if (![self gpIsUsableIPv4HostOrder:h external:NO]) return -1;
+        uint32_t a = h >> 24, b = (h >> 16) & 0xFF;
+        if (a == 10 || (a == 172 && b >= 16 && b <= 31)
+            || (a == 192 && b == 168)) return 0; // RFC1918
+        if (a == 100 && b >= 64 && b <= 127) return 1; // CGNAT
+        if (a == 169 && b == 254) return 2; // link-local
+        return 3; // other usable IPv4
+    }
+    NSString *literal = address;
+    BOOL hasScope = NO;
+    NSRange zone = [literal rangeOfString:@"%"];
+    if (zone.location != NSNotFound) {
+        hasScope = zone.location + 1 < literal.length;
+        literal = [literal substringToIndex:zone.location];
+    }
+    struct in6_addr v6;
+    if (inet_pton(AF_INET6, [literal UTF8String], &v6) == 1) {
+        if (![self gpIsUsableIPv6Bytes:v6.s6_addr external:NO hasScope:hasScope]) {
+            return -1;
+        }
+        if ((v6.s6_addr[0] & 0xFE) == 0xFC) return 4; // ULA
+        if (v6.s6_addr[0] == 0xFE && (v6.s6_addr[1] & 0xC0) == 0xC0) return 5; // site-local
+        if (IN6_IS_ADDR_LINKLOCAL(&v6)) return 6; // scoped link-local
+        return 7; // other usable IPv6
+    }
+    return -1;
+}
+
 + (NSString*) addressPortStringToAddress:(NSString*)addressPort {
     NSRange addressRange, portRange;
     if (![self parseAddressPortString:addressPort address:&addressRange port:&portRange]) {

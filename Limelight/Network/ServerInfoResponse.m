@@ -11,41 +11,32 @@
 #include <arpa/inet.h>
 
 // Review-14 B-F11: reported-IP scope checks. Local: no
-// unspecified/loopback/multicast/broadcast/reserved (link-local
-// and private stay — a direct LAN can legitimately use them).
-// External: additionally no private/link-local/CGNAT/
-// documentation — a WAN address in those ranges is unreachable
-// from outside and only poisons later connection attempts.
+// unspecified/loopback/multicast/broadcast/reserved (private
+// and CGNAT stay — a direct LAN can legitimately use them).
+// External: additionally no private/link-local/CGNAT — a WAN
+// address in those ranges is unreachable from outside and
+// only poisons later connection attempts. Review-21 B3:
+// special ranges (documentation/benchmarking/IETF/ORCHID/
+// discard/mapped/NAT64) are rejected in both scopes, via the
+// shared Utils validation STUN and mDNS also use.
 static BOOL GPIsUsableReportedIP(NSString *raw, BOOL isExternal) {
     struct in_addr v4;
     struct in6_addr v6;
     if (raw.length == 0) return NO;
     if (inet_pton(AF_INET, [raw UTF8String], &v4) == 1) {
-        uint32_t h = ntohl(v4.s_addr);
-        uint32_t a = h >> 24, b = (h >> 16) & 0xFF;
-        if (h == 0 || a == 0 || a == 127) return NO;          // unspecified/this-net/loopback
-        if (a >= 224) return NO;                              // multicast/reserved/broadcast
-        if (isExternal) {
-            if (a == 10 || (a == 172 && b >= 16 && b <= 31)
-                || (a == 192 && b == 168)) return NO;         // private
-            if (a == 169 && b == 254) return NO;              // link-local
-            if (a == 100 && b >= 64 && b <= 127) return NO;   // CGNAT
-            if (a == 192 && b == 0) return NO;                // IETF special / TEST-NET-1-ish
-            if (a == 198 && (b == 18 || b == 51)) return NO;  // benchmarking/TEST-NET-2
-            if (a == 203 && b == 0) return NO;                // TEST-NET-3
-        }
-        return YES;
+        // Review-21 B3: shared validation with STUN/mDNS.
+        return [Utils gpIsUsableIPv4HostOrder:ntohl(v4.s_addr)
+                                     external:isExternal];
     }
     if (inet_pton(AF_INET6, [raw UTF8String], &v6) == 1) {
-        if (IN6_IS_ADDR_UNSPECIFIED(&v6) || IN6_IS_ADDR_LOOPBACK(&v6)
-            || IN6_IS_ADDR_MULTICAST(&v6)) return NO;
-        if (isExternal) {
-            // Global unicast only (2000::/3), minus documentation.
-            if ((v6.s6_addr[0] & 0xE0) != 0x20) return NO;
-            if (v6.s6_addr[0] == 0x20 && v6.s6_addr[1] == 0x01
-                && v6.s6_addr[2] == 0x0D && v6.s6_addr[3] == 0xB8) return NO;
-        }
-        return YES;
+        // A reported link-local address carries no scope the
+        // phone can use (any zone would name the server's
+        // interface, not ours) — undialable as a local
+        // address, unlike a scoped mDNS candidate.
+        if (IN6_IS_ADDR_LINKLOCAL(&v6)) return NO;
+        return [Utils gpIsUsableIPv6Bytes:v6.s6_addr
+                                 external:isExternal
+                                 hasScope:NO];
     }
     return NO;
 }
@@ -125,7 +116,73 @@ static BOOL GPIsUsableReportedIP(NSString *raw, BOOL isExternal) {
             localPort = 47989;
         }
         
-        host.localAddress = [Utils addressAndPortToAddressPortString:lanAddr port:localPort];
+        NSString *reportedLocal =
+            [Utils addressAndPortToAddressPortString:lanAddr port:localPort];
+        // Review-21 B1: the reported LocalIP must not defeat
+        // the mDNS ranking or a proven candidate. It used to
+        // overwrite localAddress unconditionally: a host
+        // reached through a lower-ranked candidate (the
+        // ranked-first interface unreachable) had the failing
+        // reported address restored as localAddress and
+        // persisted, while the proven candidate — transient,
+        // never persisted — was lost on the next launch and
+        // every poll burned a timeout on the failing address
+        // first. Now: a proven local address (the active
+        // address this response arrived on, when it is the
+        // known local address or a ranked candidate) stays
+        // localAddress so the worker's save persists it, the
+        // candidate list is re-pinned proven-first, and the
+        // reported address joins the candidates in rank
+        // order as a fallback. With no proven address, the
+        // reported address is inserted into the ranked
+        // candidates by rank instead of jumping the queue.
+        NSArray<NSString*> *candidates = host.gpLocalAddressCandidates;
+        BOOL provenLocal = host.activeAddress.length > 0
+            && ([host.activeAddress isEqualToString:host.localAddress]
+                || [candidates containsObject:host.activeAddress]);
+        if (reportedLocal != nil && candidates.count > 0) {
+            NSMutableArray<NSString*> *ranked = [candidates mutableCopy];
+            if (provenLocal) {
+                [ranked removeObject:host.activeAddress];
+                [ranked insertObject:host.activeAddress atIndex:0];
+            }
+            NSString *reportedAddr =
+                [Utils addressPortStringToAddress:reportedLocal];
+            BOOL alreadyListed = NO;
+            for (NSString *candidate in ranked) {
+                if ([[Utils addressPortStringToAddress:candidate]
+                        isEqualToString:reportedAddr]) {
+                    alreadyListed = YES;
+                    break;
+                }
+            }
+            if (!alreadyListed) {
+                NSInteger reportedRank =
+                    [Utils gpLocalRankForAddressPortString:reportedLocal];
+                if (reportedRank >= 0) {
+                    NSUInteger insertAt = ranked.count;
+                    for (NSUInteger i = provenLocal ? 1 : 0;
+                         i < ranked.count; i++) {
+                        if ([Utils gpLocalRankForAddressPortString:ranked[i]]
+                                > reportedRank) {
+                            insertAt = i;
+                            break;
+                        }
+                    }
+                    [ranked insertObject:reportedLocal atIndex:insertAt];
+                    if (ranked.count > 8) {
+                        [ranked removeObjectsInRange:
+                            NSMakeRange(8, ranked.count - 8)];
+                    }
+                }
+            }
+            host.gpLocalAddressCandidates = [ranked copy];
+            host.localAddress = ranked.firstObject;
+        } else if (reportedLocal != nil && !provenLocal) {
+            host.localAddress = reportedLocal;
+        }
+        // provenLocal with no candidates: keep the proven
+        // localAddress (and its persistence) as-is.
     }
     
     // This is a Sunshine extension for WAN port remapping

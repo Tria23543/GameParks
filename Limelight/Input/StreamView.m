@@ -526,8 +526,9 @@ static void gpSendModifierKeys(char modifier, int action) {
 // alongside the gate's held mouse/key replay.
 - (void)gpSyncPendingPenDowns {
     if (_gpStylusDownPending.count == 0
-        || ![GPInputGate gpIsEstablished]) {
-        return;
+        || ![GPInputGate gpIsEstablished]
+        || ![GPInputGate gpIsOwner:_gpControllerSupport]) {
+        return; // Review-21 A1: superseded view sends nothing
     }
     CGSize videoSize = [self getVideoAreaSize];
     for (UITouch* event in [_gpStylusDownPending copy]) {
@@ -556,11 +557,25 @@ static void gpSendModifierKeys(char modifier, int action) {
             break;
 
         case UIGestureRecognizerStateEnded:
+        case UIGestureRecognizerStateCancelled:
+        case UIGestureRecognizerStateFailed:
+            // Review-21 A1: cancelled/failed hover is a leave,
+            // exactly like Ended. Returning here left the host
+            // pen hovering forever (established) or synced a
+            // stale retained hover at establishment (gated).
             type = LI_TOUCH_EVENT_HOVER_LEAVE;
             break;
 
         default:
             return;
+    }
+
+    // Review-21 A1: a superseded view must neither send hover
+    // into the new stream nor capture a retained hover for a
+    // sync it no longer owns.
+    if (![GPInputGate gpIsOwner:_gpControllerSupport]) {
+        _gpPendingHoverValid = NO;
+        return;
     }
 
     CGPoint location = [self adjustCoordinatesForVideoArea:[gesture locationInView:self]];
@@ -1170,6 +1185,12 @@ static void gpSendModifierKeys(char modifier, int action) {
 
 #if !TARGET_OS_TV
 - (void) updateCursorLocation:(CGPoint)location isMouse:(BOOL)isMouse {
+    // Review-21 A1: superseded view — do not send its cursor
+    // position into the new stream or capture a retained one.
+    if (![GPInputGate gpIsOwner:_gpControllerSupport]) {
+        _gpPendingCursorValid = NO;
+        return;
+    }
     CGPoint normalizedLocation = [self adjustCoordinatesForVideoArea:location];
     CGSize videoSize = [self getVideoAreaSize];
     
