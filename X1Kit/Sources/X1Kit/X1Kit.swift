@@ -476,8 +476,7 @@ extension X1Mouse: CBPeripheralDelegate {
                               object: descriptor)
 
         let reportId = (UInt16(value[0]) << 8) | (UInt16(value[1]))
-        identifiedReports[peripheral.identifier, default: [:]]
-            [ObjectIdentifier(characteristic)] = reportId
+        identifiedReports[peripheral.identifier, default: [:]][ObjectIdentifier(characteristic)] = reportId
 
         switch reportId {
         case X1Mouse.xyReport,
@@ -539,8 +538,7 @@ extension X1Mouse: CBPeripheralDelegate {
         // didUpdateValueFor: — released buttons diff
         // against the seed and send mouseUp; still-held
         // buttons diff to nothing (no duplicate press).
-        if identifiedReports[peripheral.identifier]?
-               [ObjectIdentifier(characteristic)]
+        if identifiedReports[peripheral.identifier]?[ObjectIdentifier(characteristic)]
                == X1Mouse.wheelAndButtonsReport,
            characteristic.properties.contains(.read),
            !readbackIssued.contains(peripheral.identifier) {
