@@ -29,7 +29,7 @@
 NS_ASSUME_NONNULL_BEGIN
 
 @property (atomic, retain) NSString *name;
-@property (atomic, retain) NSString *uuid;
+@property (atomic, nullable, retain) NSString *uuid; // Review-10 B-L2: can be nil; Swift must not trap on it
 @property (atomic, retain) NSSet *appList;
 
 - (id) initFromHost:(Host*)host;

@@ -339,6 +339,15 @@
 }
 
 - (BOOL) addHostToDiscovery:(TemporaryHost *)host {
+    // Review-10 B-L6: duplicate check + add atomic under the
+    // host-queue lock (recursive — helpers below re-take it),
+    // so a concurrent removal/add cannot interleave.
+    @synchronized (_hostQueue) {
+        return [self gpAddHostToDiscoveryLocked:host];
+    }
+}
+
+- (BOOL) gpAddHostToDiscoveryLocked:(TemporaryHost *)host {
     if (host.uuid.length == 0) {
         return NO;
     }
@@ -484,16 +493,22 @@
     // discovery may have stopped, or a host may have been
     // removed, while it ran; adding/saving now would
     // resurrect the removed host or poll during pairing.
-    if (!shouldDiscover || removalGeneration != _removalGeneration) {
-        return;
-    }
-    if ([self addHostToDiscovery:host]) {
-        Log(LOG_I, @"Found new host through MDNS: %@:", host.name);
-        @synchronized (_hostQueue) {
-            [_callback updateAllHosts:_hostQueue];
+    // Review-10 B-L6: recheck + add atomic under the
+    // host-queue lock — removal (which bumps the generation
+    // under the same lock) either happened first and the
+    // recheck fails, or waits and then removes the host just
+    // added. The old unlocked recheck let a removal slip
+    // between check and add and the host came back.
+    @synchronized (_hostQueue) {
+        if (!shouldDiscover || removalGeneration != _removalGeneration) {
+            return;
         }
-    } else {
-        Log(LOG_D, @"Found existing host through MDNS: %@", host.name);
+        if ([self addHostToDiscovery:host]) {
+            Log(LOG_I, @"Found new host through MDNS: %@:", host.name);
+            [_callback updateAllHosts:_hostQueue];
+        } else {
+            Log(LOG_D, @"Found existing host through MDNS: %@", host.name);
+        }
     }
 }
 
@@ -510,6 +525,7 @@
 
 - (NSOperation*) createWorkerForHost:(TemporaryHost*)host {
     DiscoveryWorker* worker = [[DiscoveryWorker alloc] initWithHost:host uniqueId:_uniqueId];
+    worker.gpRemovalLock = _hostQueue; // Review-10 B-L6
     return worker;
 }
 

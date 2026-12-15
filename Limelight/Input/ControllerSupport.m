@@ -1147,7 +1147,9 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
         // If the mouse and keyboard disconnect later, it will reappear when the
         // first OSC input is received. Sent after setLevel: so the
         // controls' cleared-state event (A3) cannot resurrect it.
-        LiSendMultiControllerEvent(0, 0, 0, 0, 0, 0, 0, 0, 0);
+        // Review-10 A-L4: clear player 0's state but keep the
+        // real active mask — mask 0 also wiped player 1+.
+        LiSendMultiControllerEvent(0, [self getActiveGamepadMask], 0, 0, 0, 0, 0, 0, 0);
     }
 }
 
@@ -1165,6 +1167,14 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
 }
 
 -(Controller*) assignController:(GCController*)controller {
+    // Review-10 A-L1: a pad that already holds a slot must not
+    // be assigned a second one (connect/promotion re-entry) —
+    // return its existing Controller instead.
+    for (Controller* assigned in [_controllers allValues]) {
+        if (assigned.gamepad == controller) {
+            return assigned;
+        }
+    }
     for (int i = 0; i < 4; i++) {
         if (!(_controllerNumbers & (1 << i))) {
             _controllerNumbers |= (1 << i);

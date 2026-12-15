@@ -129,7 +129,7 @@ final class GPHostViewController: GPBaseViewController {
         // still reach this page's alert.
         guard navigationController?.topViewController === self,
               let errorHost = note.object as? TemporaryHost,
-              errorHost === host || (!host.uuid.isEmpty && errorHost.uuid == host.uuid),
+              errorHost === host || (!(host.uuid?.isEmpty ?? true) && errorHost.uuid == host.uuid),
               let message = note.userInfo?[GPHostInfoErrorMessageKey] as? String else {
             return
         }

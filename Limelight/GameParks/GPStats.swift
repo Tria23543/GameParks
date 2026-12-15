@@ -24,6 +24,12 @@ struct GPSessionRecord {
     let start: Date
     let duration: TimeInterval
     let bitrateKbps: Int
+    /// Review-10 B-L4: a bitrate change splits one session into
+    /// several records; exactly one of them (the first) carries
+    /// this marker, so session counts (thisWeek, lifetime) count
+    /// sessions, not segments. Legacy records have no marker on
+    /// disk and load as sessions.
+    let countsAsSession: Bool
 }
 
 final class GPStats {
@@ -38,6 +44,9 @@ final class GPStats {
     private var activeName: String?
     private var activeStart: Date?
     private var activeBitrateKbps: Int = 20000
+    /// Review-10 B-L4: whether a segment of the active session
+    /// has already been recorded carrying the session marker.
+    private var activeSessionRecorded = false
 
     // Monotonic accumulation (A-44): banked seconds plus the
     // uptime at which the current un-paused stretch began.
@@ -81,6 +90,7 @@ final class GPStats {
         activeName = appName
         activeStart = Date()
         activeBitrateKbps = max(bitrateKbps, 1)
+        activeSessionRecorded = false
         activeAccumulated = 0
         activeStretchStartUptime = ProcessInfo.processInfo.systemUptime
         persistActiveSession()
@@ -104,8 +114,9 @@ final class GPStats {
         let duration = currentAccumulatedDuration()
         if duration >= 1 {
             appendRecord(GPSessionRecord(appKey: key, appName: name, start: start,
-                                         duration: duration, bitrateKbps: activeBitrateKbps),
-                         countAsSession: false)
+                                         duration: duration, bitrateKbps: activeBitrateKbps,
+                                         countsAsSession: !activeSessionRecorded))
+            activeSessionRecorded = true
         }
         activeStart = Date()
         activeBitrateKbps = newBitrate
@@ -120,6 +131,8 @@ final class GPStats {
         }
         let duration = currentAccumulatedDuration()
         let bitrate = activeBitrateKbps
+        let countsAsSession = !activeSessionRecorded
+        activeSessionRecorded = false
         activeKey = nil
         activeName = nil
         activeStart = nil
@@ -129,7 +142,8 @@ final class GPStats {
         UserDefaults.standard.removeObject(forKey: activeSessionKey)
         guard duration >= 1 else { return }
         appendRecord(GPSessionRecord(appKey: key, appName: name, start: start,
-                                     duration: duration, bitrateKbps: bitrate))
+                                     duration: duration, bitrateKbps: bitrate,
+                                     countsAsSession: countsAsSession))
     }
 
     private func currentAccumulatedDuration() -> TimeInterval {
@@ -140,10 +154,10 @@ final class GPStats {
         return total
     }
 
-    private func appendRecord(_ record: GPSessionRecord, countAsSession: Bool = true) {
+    private func appendRecord(_ record: GPSessionRecord) {
         records.append(record)
         lifetimeSeconds += record.duration
-        if countAsSession {
+        if record.countsAsSession {
             lifetimeSessions += 1
         }
         lifetimeStreamedBits += record.duration * Double(record.bitrateKbps) * 1000.0
@@ -198,6 +212,7 @@ final class GPStats {
                                    "start": start.timeIntervalSince1970,
                                    "heartbeat": Date().timeIntervalSince1970,
                                    "accumulated": currentAccumulatedDuration(),
+                                   "recorded": activeSessionRecorded,
                                    "bitrate": activeBitrateKbps]
         UserDefaults.standard.set(dict, forKey: activeSessionKey)
     }
@@ -239,7 +254,8 @@ final class GPStats {
         guard duration >= 1 else { return }
         appendRecord(GPSessionRecord(appKey: key, appName: name,
                                      start: Date(timeIntervalSince1970: startTs),
-                                     duration: duration, bitrateKbps: bitrate))
+                                     duration: duration, bitrateKbps: bitrate,
+                                     countsAsSession: !(dict["recorded"] as? Bool ?? false)))
     }
 
     // MARK: - Aggregates
@@ -302,7 +318,8 @@ final class GPStats {
         }
         var days = [Int](repeating: 0, count: 7)
         var total = 0
-        for record in records {
+        // Review-10 B-L4: sessions only, not bitrate segments.
+        for record in records where record.countsAsSession {
             let dayIndex = calendar.dateComponents([.day], from: weekStart, to: record.start).day ?? -1
             if dayIndex >= 0 && dayIndex < 7 {
                 days[dayIndex] += 1
@@ -363,7 +380,7 @@ final class GPStats {
             // First run with aggregates: seed them from the records
             // on disk so existing history keeps its totals.
             lifetimeSeconds = records.reduce(0) { $0 + $1.duration }
-            lifetimeSessions = records.count
+            lifetimeSessions = records.filter { $0.countsAsSession }.count // Review-10 B-L4
             seedStreamedAndPerGameFromRecords()
             saveAggregates()
         }
@@ -418,7 +435,9 @@ final class GPStats {
             }
             return GPSessionRecord(appKey: key, appName: name,
                                    start: Date(timeIntervalSince1970: start),
-                                   duration: duration, bitrateKbps: bitrate)
+                                   duration: duration, bitrateKbps: bitrate,
+                                   // Legacy records predate the marker: each is a session.
+                                   countsAsSession: dict["session"] as? Bool ?? true)
         }
     }
 
@@ -426,7 +445,8 @@ final class GPStats {
         let raw: [[String: Any]] = records.map {
             ["key": $0.appKey, "name": $0.appName,
              "start": $0.start.timeIntervalSince1970,
-             "duration": $0.duration, "bitrate": $0.bitrateKbps]
+             "duration": $0.duration, "bitrate": $0.bitrateKbps,
+             "session": $0.countsAsSession]
         }
         UserDefaults.standard.set(raw, forKey: storageKey)
     }

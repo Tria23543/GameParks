@@ -189,19 +189,24 @@ static NSData* p12 = nil;
 #endif
 }
 
-+ (void) writeCryptoObject:(NSString*)item data:(NSData*)data {
++ (BOOL) writeCryptoObject:(NSString*)item data:(NSData*)data {
     if (data.length == 0) {
-        return; // Review-9 B-L5: never persist an empty identity part
+        return NO; // Review-9 B-L5: never persist an empty identity part
     }
 #if TARGET_OS_TV
     [[NSUserDefaults standardUserDefaults] setObject:data forKey:item];
+    // Review-10 B-L1: report failure instead of ignoring it.
+    return [[NSUserDefaults standardUserDefaults] synchronize]
+        && [[[NSUserDefaults standardUserDefaults] dataForKey:item] isEqualToData:data];
 #else
     NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
     NSString *documentsDirectory = [paths objectAtIndex:0];
     NSString *file = [documentsDirectory stringByAppendingPathComponent:item];
     // Review-9 B-L5: atomic — a kill mid-write used to leave a
     // truncated identity file that wedged pairing/TLS forever.
-    [data writeToFile:file atomically:YES];
+    // Review-10 B-L1: the write result was ignored, so a failed
+    // part left a mismatched identity set on disk.
+    return [data writeToFile:file atomically:YES];
 #endif
 }
 
@@ -255,8 +260,15 @@ static NSData* p12 = nil;
             EVP_PKEY* p12Key = NULL;
             X509* p12Cert = NULL;
             STACK_OF(X509)* ca = NULL;
+            // Review-10 B-L1: the p12 must hold THIS cert and
+            // its key — a p12 from a different generation opens
+            // fine but TLS then presents a cert pairing never
+            // pinned, and the set was never regenerated.
             if (PKCS12_parse(p12, "limelight", &p12Key, &p12Cert, &ca) == 1
-                && p12Key != NULL && p12Cert != NULL) {
+                && p12Key != NULL && p12Cert != NULL
+                && X509_cmp(p12Cert, x509) == 0
+                && X509_check_private_key(p12Cert, p12Key) == 1
+                && X509_check_private_key(x509, p12Key) == 1) {
                 valid = YES;
             }
             EVP_PKEY_free(p12Key);
@@ -337,29 +349,40 @@ static NSData* p12 = nil;
     static dispatch_once_t pred;
     dispatch_once(&pred, ^{
         if (![CryptoManager keyPairExists]) {
-            Log(LOG_I, @"Generating Certificate... ");
-            CertKeyPair certKeyPair = generateCertKeyPair();
-            
-            NSData* certData = [CryptoManager getCertFromCertKeyPair:&certKeyPair];
-            NSData* p12Data = [CryptoManager getP12FromCertKeyPair:&certKeyPair];
-            NSData* keyData = [CryptoManager getKeyFromCertKeyPair:&certKeyPair];
-            
-            freeCertKeyPair(certKeyPair);
+            // Review-10 B-L1: check every write and verify the
+            // persisted set reads back as one matching identity;
+            // a failed/mismatched write regenerates the whole
+            // set once instead of leaving mixed parts on disk.
+            for (int attempt = 0; attempt < 2; attempt++) {
+                Log(LOG_I, @"Generating Certificate... ");
+                CertKeyPair certKeyPair = generateCertKeyPair();
 
-            if (certData.length == 0 || p12Data.length == 0 || keyData.length == 0) {
-                Log(LOG_E, @"Certificate generation produced no identity");
-                return;
+                NSData* certData = [CryptoManager getCertFromCertKeyPair:&certKeyPair];
+                NSData* p12Data = [CryptoManager getP12FromCertKeyPair:&certKeyPair];
+                NSData* keyData = [CryptoManager getKeyFromCertKeyPair:&certKeyPair];
+
+                freeCertKeyPair(certKeyPair);
+
+                if (certData.length == 0 || p12Data.length == 0 || keyData.length == 0) {
+                    Log(LOG_E, @"Certificate generation produced no identity");
+                    continue;
+                }
+                BOOL wrote = [CryptoManager writeCryptoObject:@"client.crt" data:certData];
+                wrote = [CryptoManager writeCryptoObject:@"client.p12" data:p12Data] && wrote;
+                wrote = [CryptoManager writeCryptoObject:@"client.key" data:keyData] && wrote;
+                // Review-9 B-L5: drop any cached corrupt parts so
+                // readers see the regenerated identity immediately
+                // (in memory it is one consistent set even if the
+                // disk write failed and the retry also fails).
+                cert = certData;
+                p12 = p12Data;
+                key = keyData;
+                if (wrote && [CryptoManager keyPairExists]) {
+                    Log(LOG_I, @"Certificate created");
+                    return;
+                }
+                Log(LOG_E, @"Certificate identity did not persist as a matching set; regenerating");
             }
-            [CryptoManager writeCryptoObject:@"client.crt" data:certData];
-            [CryptoManager writeCryptoObject:@"client.p12" data:p12Data];
-            [CryptoManager writeCryptoObject:@"client.key" data:keyData];
-            // Review-9 B-L5: drop any cached corrupt parts so
-            // readers see the regenerated identity immediately.
-            cert = certData;
-            p12 = p12Data;
-            key = keyData;
-
-            Log(LOG_I, @"Certificate created");
         }
     });
 }

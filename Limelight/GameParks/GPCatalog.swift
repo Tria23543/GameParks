@@ -296,9 +296,8 @@ enum GPCatalog {
         // may be nil or point at a divergent instance while the
         // missing-art check (which already used the explicit host)
         // sees the file present and never re-triggers.
-        // (host.uuid is a non-optional String in the bridging; the
-        // v2.6 optional chain came from app.host being optional.)
-        let uuid = host.uuid
+        // Review-10 B-L2: uuid is nullable in the bridging now.
+        let uuid = host.uuid ?? ""
         guard let appID = app.id else { return nil }
         // The app name is part of the key (not just host UUID + app
         // id): if Sunshine renumbers its app ids, a renamed app must

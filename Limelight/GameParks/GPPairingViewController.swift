@@ -155,7 +155,7 @@ final class GPPairingViewController: UIViewController {
         // empty UUID must not match some other empty-UUID host.
         guard !finished,
               let current = GPSessionController.shared().hosts.first(where: {
-                  $0 === host || (!host.uuid.isEmpty && $0.uuid == host.uuid)
+                  $0 === host || (!(host.uuid?.isEmpty ?? true) && $0.uuid == host.uuid)
               }),
               current.pairState == .paired else {
             return
@@ -166,7 +166,7 @@ final class GPPairingViewController: UIViewController {
     @objc private func hostInfoError(_ note: Notification) {
         guard !finished,
               let errorHost = note.object as? TemporaryHost,
-              errorHost === host || (!host.uuid.isEmpty && errorHost.uuid == host.uuid),
+              errorHost === host || (!(host.uuid?.isEmpty ?? true) && errorHost.uuid == host.uuid),
               let message = note.userInfo?[GPHostInfoErrorMessageKey] as? String else {
             return
         }

@@ -115,6 +115,12 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
     // GP v2.5 (A-13/A-54): pairing generation + current operation.
     NSUInteger _pairingGeneration;
     PairManager *_currentPairManager;
+    // Review-10 B-L5: the most recent attempt, kept after
+    // cancel clears _currentPairManager. A new attempt depends
+    // on it finishing, so a cancelled attempt's in-flight
+    // /unpair (past its cancelled check) can never land after
+    // — and tear down — a later successful pairing.
+    PairManager *_previousPairManager;
     // GP v2.7 (C-15): the moment the current attempt's PIN window
     // closes — PIN delivery time + the pairing sheet's own 120 s
     // PIN timeout — or nil while no PIN has been delivered. The
@@ -878,8 +884,11 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
     PairManager *pMan = [[PairManager alloc] initWithManager:hMan clientCert:_clientCert callback:callback];
 
     __block BOOL stillCurrent = NO;
+    __block PairManager *previousPairManager = nil;
     void (^store)(void) = ^{
         if (self->_pairingGeneration == generation && self->_pairingInProgress) {
+            previousPairManager = self->_previousPairManager;
+            self->_previousPairManager = pMan;
             self->_currentPairManager = pMan;
             stillCurrent = YES;
         }
@@ -892,6 +901,17 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
     if (!stillCurrent) {
         [pMan cancel];
         return;
+    }
+    // Review-10 B-L5: serialize attempts (see the ivar note).
+    if (previousPairManager != nil && previousPairManager != pMan
+        && ![previousPairManager isFinished]) {
+        [pMan addDependency:previousPairManager];
+        // Drop the dependency once done, or the retained latest
+        // attempt would chain-retain every earlier attempt.
+        __weak PairManager *weakPairManager = pMan;
+        pMan.completionBlock = ^{
+            [weakPairManager removeDependency:previousPairManager];
+        };
     }
     [_opQueue addOperation:pMan];
 

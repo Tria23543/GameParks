@@ -15,6 +15,12 @@
 // which queue cancellation cannot reach. Checked wherever
 // cancellation is, before populate/save.
 @property (nonatomic, copy) BOOL (^gpShouldContinue)(void);
+// Review-10 B-L6: the manager's host-queue lock object. The
+// populate+save runs under it, mutually exclusive with host
+// removal (which cancels this worker / bumps the removal
+// generation under the same lock), so a save that passed its
+// abort check cannot resurrect a host removed right after.
+@property (nonatomic, strong) id gpRemovalLock;
 
 - (id) initWithHost:(TemporaryHost*)host uniqueId:(NSString*)uniqueId;
 - (void) discoverHost;

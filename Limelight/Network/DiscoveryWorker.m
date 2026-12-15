@@ -125,12 +125,22 @@ static const float POLL_RATE = 2.0f; // Poll every 2 seconds
             }
             receivedResponse = [self checkResponse:serverInfoResp];
             if (receivedResponse) {
-                _host.activeAddress = address;
-                [serverInfoResp populateHost:_host];
-                
-                // Update the database using the response
-                DataManager *dataManager = [[DataManager alloc] init];
-                [dataManager updateHost:_host];
+                // Review-10 B-L6: recheck + populate + save
+                // atomically under the removal lock (see the
+                // property note) — removal either happened
+                // first (aborted here, no save) or waits and
+                // deletes the record this save just wrote.
+                @synchronized (self.gpRemovalLock ?: self) {
+                    if ([self gpAborted]) {
+                        return;
+                    }
+                    _host.activeAddress = address;
+                    [serverInfoResp populateHost:_host];
+
+                    // Update the database using the response
+                    DataManager *dataManager = [[DataManager alloc] init];
+                    [dataManager updateHost:_host];
+                }
                 break;
             }
         }

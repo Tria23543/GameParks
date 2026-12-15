@@ -157,6 +157,15 @@ static const int REFERENCE_HEIGHT = 720;
     NSMutableSet *remainingTouches = [NSMutableSet setWithSet:_gpActiveMouseTouches ?: @[]];
     [remainingTouches minusSet:touches];
     if ([remainingTouches count] > 0) {
+        if ([remainingTouches count] == 2) {
+            // Review-10 A-L3: 3->2 fingers — resync the scroll
+            // midpoint to the survivors, or the next two-finger
+            // move scrolls by the jump from the stale midpoint.
+            NSArray *survivors = [remainingTouches allObjects];
+            CGPoint first = [[survivors objectAtIndex:0] locationInView:view];
+            CGPoint second = [[survivors objectAtIndex:1] locationInView:view];
+            touchLocation = CGPointMake((first.x + second.x) / 2, (first.y + second.y) / 2);
+        }
         if ([remainingTouches count] == 1) {
             touchLocation = [[remainingTouches anyObject] locationInView:view];
             if (isDragging) {
@@ -233,6 +242,12 @@ static const int REFERENCE_HEIGHT = 720;
             LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_LEFT);
         }
         peakTouchCount = 0;
+    } else if ([_gpActiveMouseTouches count] == 2) {
+        // Review-10 A-L3: same 3->2 midpoint resync as ended.
+        NSArray *survivors = [_gpActiveMouseTouches allObjects];
+        CGPoint first = [[survivors objectAtIndex:0] locationInView:view];
+        CGPoint second = [[survivors objectAtIndex:1] locationInView:view];
+        touchLocation = CGPointMake((first.x + second.x) / 2, (first.y + second.y) / 2);
     } else if ([_gpActiveMouseTouches count] == 1) {
         // Review-5: mirror touchesEnded:'s survivor resync, or
         // the next move jumps from the cancelled finger's
