@@ -117,6 +117,16 @@
     
     // Pin the cert for TLS usage on this host
     NSData* derCertBytes = [CryptoManager pemToDer:[Utils hexToBytes:plainCert]];
+    // Review-8: a malformed plaincert yields no DER cert — fail
+    // the stage instead of pinning nil (the TLS challenge then
+    // compared against NULL) and crashing later on a nil
+    // signature concat.
+    if (derCertBytes.length == 0
+        || [CryptoManager getSignatureFromCert:[Utils hexToBytes:plainCert]] == nil
+        || [CryptoManager getSignatureFromCert:_clientCert] == nil) {
+        [self finishPairing:bgId forResponse:pairResp withFallbackError:@"Server certificate invalid"];
+        return;
+    }
     [_httpManager setServerCert:derCertBytes];
     
     CryptoManager* cryptoMan = [[CryptoManager alloc] init];
@@ -206,7 +216,14 @@
         return;
     }
     
-    NSData* clientPairingSecret = [self concatData:clientSecret with:[cryptoMan signData:clientSecret withKey:[CryptoManager readKeyFromFile]]];
+    // Review-8: signData: returns nil on a corrupt/missing key
+    // file; appendData:nil would raise.
+    NSData* clientSignature = [cryptoMan signData:clientSecret withKey:[CryptoManager readKeyFromFile]];
+    if (clientSignature == nil) {
+        [self finishPairing:bgId forResponse:secretResp withFallbackError:@"Pairing stage #4 failed"];
+        return;
+    }
+    NSData* clientPairingSecret = [self concatData:clientSecret with:clientSignature];
     HttpResponse* clientSecretResp = [[HttpResponse alloc] init];
     [_httpManager executeRequestSynchronously:[HttpRequest requestForResponse:clientSecretResp withUrlRequest:[_httpManager newClientSecretRespRequest:[Utils bytesToHex:clientPairingSecret]]]];
     if (![self verifyResponseStatus:clientSecretResp]) {

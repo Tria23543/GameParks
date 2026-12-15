@@ -359,13 +359,22 @@
     CFArrayRef items = nil;
     OSStatus securityError = SecPKCS12Import(p12Data, options, &items);
 
-    if (securityError == errSecSuccess) {
-        //Log(LOG_D, @"Success opening p12 certificate. Items: %ld", CFArrayGetCount(items));
+    // Review-8: a corrupt/empty p12 can import "successfully"
+    // with zero items — index 0 would raise. No identity is a
+    // clean failure the challenge handler can decline.
+    if (securityError == errSecSuccess && items != nil && CFArrayGetCount(items) > 0) {
         CFDictionaryRef identityDict = CFArrayGetValueAtIndex(items, 0);
-        identityApp = (SecIdentityRef)CFRetain(CFDictionaryGetValue(identityDict, kSecImportItemIdentity));
+        CFTypeRef identityValue = identityDict != nil
+            ? CFDictionaryGetValue(identityDict, kSecImportItemIdentity) : nil;
+        if (identityValue != nil) {
+            identityApp = (SecIdentityRef)CFRetain(identityValue);
+        }
         CFRelease(items);
     } else {
         Log(LOG_E, @"Error opening Certificate.");
+        if (items != nil) {
+            CFRelease(items);
+        }
     }
     
     CFRelease(options);
@@ -398,7 +407,10 @@
             return;
         }
         
-        if (!CFEqual(actualCertData, (__bridge CFDataRef)_serverCert)) {
+        // Review-8: CFEqual with a NULL pinned cert crashes; no
+        // pinned cert is simply a mismatch.
+        if (_serverCert == nil
+            || !CFEqual(actualCertData, (__bridge CFDataRef)_serverCert)) {
             Log(LOG_E, @"Server certificate mismatch");
             CFRelease(actualCertData);
             completionHandler(NSURLSessionAuthChallengePerformDefaultHandling, NULL);
@@ -415,6 +427,13 @@
     else if ([challenge.protectionSpace.authenticationMethod isEqualToString:NSURLAuthenticationMethodClientCertificate])
     {
         SecIdentityRef identity = [self getClientCertificate];
+        // Review-8: no identity (corrupt/missing p12) — decline
+        // cleanly instead of CFRelease(NULL) / a nil-identity
+        // credential.
+        if (identity == nil) {
+            completionHandler(NSURLSessionAuthChallengePerformDefaultHandling, NULL);
+            return;
+        }
         NSArray* certArray = [self getCertificate:identity];
         NSURLCredential* newCredential = [NSURLCredential credentialWithIdentity:identity certificates:certArray persistence:NSURLCredentialPersistencePermanent];
         CFRelease(identity);

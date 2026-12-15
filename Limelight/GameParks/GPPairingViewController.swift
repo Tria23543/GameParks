@@ -237,6 +237,17 @@ final class GPPairingViewController: UIViewController {
     private func showResult(success: Bool, message: String?) {
         guard !finished else { return }
         finished = true
+        // Review-8: a failure shown while a coalesced pairing
+        // retry is still pending (the in-flight activation failed
+        // before pairing ever claimed) must retire that retry, or
+        // it starts pairing behind this failure card. Cancelling
+        // sets the flag the retry guard checks; Try again's fresh
+        // request clears it. Only when no attempt is actually in
+        // progress — a live attempt's own result already landed.
+        if !success, ownsPairingCallbacks,
+           !GPSessionController.shared().pairingInProgress {
+            GPSessionController.shared().cancelPairing()
+        }
         pinTimeoutWorkItem?.cancel()
         pinTimeoutWorkItem = nil
         spinner.stopAnimating()

@@ -459,12 +459,14 @@ void ClSetControllerLED(uint16_t controllerNumber, uint8_t r, uint8_t g, uint8_t
         videoStatsLock = [[NSLock alloc] init];
     }
     
-    NSString *rawAddress = [Utils addressPortStringToAddress:config.host];
+    // Review-8: a nil/invalid-bracket host address (or a missing
+    // appVersion) makes the C string NULL and strncpy crashes.
+    NSString *rawAddress = [Utils addressPortStringToAddress:config.host] ?: @"";
     strncpy(_hostString,
-            [rawAddress cStringUsingEncoding:NSUTF8StringEncoding],
+            [rawAddress cStringUsingEncoding:NSUTF8StringEncoding] ?: "",
             sizeof(_hostString) - 1);
     strncpy(_appVersionString,
-            [config.appVersion cStringUsingEncoding:NSUTF8StringEncoding],
+            [config.appVersion cStringUsingEncoding:NSUTF8StringEncoding] ?: "",
             sizeof(_appVersionString) - 1);
     if (config.gfeVersion != nil) {
         strncpy(_gfeVersionString,
@@ -517,7 +519,10 @@ void ClSetControllerLED(uint16_t controllerNumber, uint8_t r, uint8_t g, uint8_t
         _streamConfig.packetSize = 1392;
     }
 
-    memcpy(_streamConfig.remoteInputAesKey, [config.riKey bytes], [config.riKey length]);
+    // Review-8: clamp to the fixed key field — a longer riKey
+    // would overflow the stream config struct.
+    memcpy(_streamConfig.remoteInputAesKey, [config.riKey bytes],
+           MIN([config.riKey length], sizeof(_streamConfig.remoteInputAesKey)));
     memset(_streamConfig.remoteInputAesIv, 0, 16);
     int riKeyId = htonl(config.riKeyId);
     memcpy(_streamConfig.remoteInputAesIv, &riKeyId, sizeof(riKeyId));

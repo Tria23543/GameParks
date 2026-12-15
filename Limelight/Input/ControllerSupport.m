@@ -12,7 +12,17 @@
 #import "OnScreenControls.h"
 
 #import "DataManager.h"
+#import <objc/runtime.h>
 #include "Limelight.h"
+
+// Review-8: handler ownership tokens. A GCController/GCMouse has
+// ONE handler slot; when a restart swap's new stream registers on
+// the same pad/mouse before the old stream's cleanup runs, the
+// old cleanup (even limited to pads it registered, review-7)
+// nilled the NEW stream's handlers, killing physical input.
+// Registering stamps the device with this instance; unregister
+// only clears handlers this instance still owns.
+static const void *GPControllerSupportOwnerKey = &GPControllerSupportOwnerKey;
 
 @import GameController;
 @import AudioToolbox;
@@ -390,6 +400,14 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
 {
     if (controller != NULL) {
         [_registeredGamepads removeObject:controller];
+        // Review-8: a newer stream instance may have registered
+        // its handlers on this same pad since (restart swap) —
+        // those are not ours to clear.
+        if (objc_getAssociatedObject(controller, GPControllerSupportOwnerKey) != self) {
+            return;
+        }
+        objc_setAssociatedObject(controller, GPControllerSupportOwnerKey, nil,
+                                 OBJC_ASSOCIATION_ASSIGN);
         controller.controllerPausedHandler = NULL;
         
         if (controller.extendedGamepad != NULL) {
@@ -703,6 +721,8 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
             _registeredGamepads = [NSMutableSet set];
         }
         [_registeredGamepads addObject:controller];
+        objc_setAssociatedObject(controller, GPControllerSupportOwnerKey, self,
+                                 OBJC_ASSOCIATION_ASSIGN);
         // iOS 13 allows the Start button to behave like a normal button, however
         // older MFi controllers can send an instant down+up event for the start button
         // which means the button will not be down long enough to register on the PC.
@@ -855,6 +875,13 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
 
 -(void) unregisterMouseCallbacks:(GCMouse*)mouse API_AVAILABLE(ios(14.0)) {
     [_registeredMice removeObject:mouse];
+    // Review-8: see unregisterControllerCallbacks: — only clear
+    // handlers this instance still owns.
+    if (objc_getAssociatedObject(mouse, GPControllerSupportOwnerKey) != self) {
+        return;
+    }
+    objc_setAssociatedObject(mouse, GPControllerSupportOwnerKey, nil,
+                             OBJC_ASSOCIATION_ASSIGN);
     mouse.mouseInput.mouseMovedHandler = nil;
     
     mouse.mouseInput.leftButton.pressedChangedHandler = nil;
@@ -876,6 +903,8 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
         _registeredMice = [NSMutableSet set];
     }
     [_registeredMice addObject:mouse];
+    objc_setAssociatedObject(mouse, GPControllerSupportOwnerKey, self,
+                             OBJC_ASSOCIATION_ASSIGN);
     mouse.mouseInput.mouseMovedHandler = ^(GCMouseInput * _Nonnull mouse, float deltaX, float deltaY) {
         self->accumulatedDeltaX += deltaX / MOUSE_SPEED_DIVISOR;
         self->accumulatedDeltaY += -deltaY / MOUSE_SPEED_DIVISOR;

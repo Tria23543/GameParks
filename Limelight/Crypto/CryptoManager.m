@@ -93,7 +93,15 @@ static NSData* p12 = nil;
     BIO* bio = BIO_new_mem_buf([pemCertBytes bytes], (int)[pemCertBytes length]);
     x509 = PEM_read_bio_X509(bio, NULL, NULL, NULL);
     BIO_free(bio);
-    
+
+    // Review-8: plaincert is server-controlled; a malformed cert
+    // parses to NULL and must fail pairing, not feed NULL into
+    // i2d_X509_bio / pin a nil cert for the TLS challenge.
+    if (!x509) {
+        Log(LOG_E, @"Unable to parse certificate in memory");
+        return nil;
+    }
+
     bio = BIO_new(BIO_s_mem());
     i2d_X509_bio(bio, x509);
     X509_free(x509);

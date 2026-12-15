@@ -600,6 +600,13 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
 }
 
 - (void)activateHost:(TemporaryHost *)host userInitiated:(BOOL)userInitiated skipFastPath:(BOOL)skipFastPath mayPair:(BOOL)mayPair pairRetryAttempts:(NSUInteger)pairRetryAttempts {
+    // Review-8: a FRESH pairing request (sheet shown / Try again)
+    // clears any cancelled flag left by an earlier cancel, so the
+    // coalesced-retry guard below can use that flag to tell
+    // "user cancelled this sheet" apart from a new attempt.
+    if (mayPair && pairRetryAttempts == 0) {
+        _pairingCancelled = NO;
+    }
     [self setSelectedHostInternal:host];
 
     // Upstream fast path: online, paired, and a cached app list —
@@ -636,10 +643,20 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
         // (bounded; the claim guard in startPairingWithHost: and
         // the selection check below keep a stale retry from
         // pairing a host the user has moved away from).
-        if (mayPair && pairRetryAttempts < 40) {
+        // Review-8: the bound must outlast the slowest in-flight
+        // activation (15 s unknown-state wait + 5 s HTTPS + 5 s
+        // HTTP fallback = 25 s); 40 x 0.5 s = 20 s could still
+        // exhaust and leave the sheet spinning. 240 x 0.5 s = 120 s
+        // matches the pairing watchdog. The retry also aborts when
+        // the sheet is gone (callback owner cleared on dismiss) or
+        // the user cancelled — otherwise it started pairing
+        // invisibly after Cancel, PIN nowhere.
+        if (mayPair && pairRetryAttempts < 240) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
-                if (self->_pairingInProgress || host.pairState == PairStatePaired) {
+                if (self->_pairingInProgress || host.pairState == PairStatePaired
+                    || self->_pairingCancelled
+                    || self.pairingCallbackOwner == nil) {
                     return;
                 }
                 TemporaryHost *selected = self->_selectedHost;
