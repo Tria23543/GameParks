@@ -90,6 +90,16 @@ class X1Mouse: NSObject {
         reconnectAttempts.removeAll()
     }
 
+    // Review-18 A: seed a peripheral's button diff state (see
+    // StreamView's connectedStateDidChange). A fresh X1Mouse
+    // after a restart swap otherwise diffs the first report
+    // against 0 and never reports the release of a button that
+    // was held across the swap and let go before any report
+    // arrived with it still down.
+    @objc func gpSeedButtonsState(_ state: UInt8, identifier: UUID) {
+        lastButtonsStateByPeripheral[identifier] = state & 0b111
+    }
+
     func releaseHeldButtons(for peripheral: CBPeripheral) {
         let state = lastButtonsStateByPeripheral[peripheral.identifier] ?? 0
         for bit: UInt8 in 0...2 {

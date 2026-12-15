@@ -77,11 +77,6 @@ static void gpSendModifierKeys(char modifier, int action) {
     X1Mouse* x1mouse;
     double accumulatedMouseDeltaX;
     double accumulatedMouseDeltaY;
-    // Review-9 A-L3: X1 buttons currently held, released on
-    // disconnect/dealloc so none sticks on the host.
-    // Review-13 A5: per-peripheral — one mouse disconnecting
-    // released (and forgot) another mouse's held buttons.
-    NSMutableDictionary<NSUUID*, NSNumber*>* _gpX1PressedMasks;
     // Review-13 A7: touches currently down on this view, so
     // the interaction timer cannot expire under a stationary
     // held finger (hasUserInteracted alone only covered the
@@ -1490,7 +1485,26 @@ static void gpSendModifierKeys(char modifier, int action) {
 - (void)connectedStateDidChangeWithIdentifier:(NSUUID * _Nonnull)identifier isConnected:(BOOL)isConnected {
     NSLog(@"Citrix X1 mouse state change: %@ -> %s",
           identifier, isConnected ? "connected" : "disconnected");
-    if (!isConnected) {
+    if (isConnected) {
+        // Review-18 A: mirror the indirect-pointer seeding in
+        // setupStreamView. A button held across a restart swap
+        // lives on in the gate under x1:<uuid>, but this stream's
+        // new X1Mouse starts its per-peripheral diff state at 0 —
+        // if the button is released before any report arrives
+        // with it still down, the first report (0) diffs against
+        // 0, no mouseUp is ever sent, and the gate replays the
+        // press into every later session. Seed the diff state
+        // from the gate so the eventual release is seen. This
+        // runs from didConnect, before service discovery, so no
+        // button report can precede it.
+        NSUInteger held = [GPInputGate gpMouseMaskForSource:
+            [NSString stringWithFormat:@"x1:%@", identifier.UUIDString]];
+        uint8_t state = 0;
+        if (held & (1u << BUTTON_LEFT)) state |= (1u << X1MouseButtonLeft);
+        if (held & (1u << BUTTON_RIGHT)) state |= (1u << X1MouseButtonRight);
+        if (held & (1u << BUTTON_MIDDLE)) state |= (1u << X1MouseButtonMiddle);
+        [x1mouse gpSeedButtonsState:state identifier:identifier];
+    } else {
         [self gpReleaseX1ButtonsForIdentifier:identifier]; // Review-13 A5
     }
 }
@@ -1507,12 +1521,10 @@ static void gpSendModifierKeys(char modifier, int action) {
 - (void)gpReleaseX1ButtonsForIdentifier:(NSUUID*)identifier {
     [GPInputGate gpReleaseMouseSource:
         [NSString stringWithFormat:@"x1:%@", identifier.UUIDString]];
-    [_gpX1PressedMasks removeObjectForKey:identifier];
 }
 
 - (void)gpReleaseX1Buttons {
     [GPInputGate gpReleaseMouseSourcesWithPrefix:@"x1:"];
-    [_gpX1PressedMasks removeAllObjects];
 }
 
 - (void)gpTeardown {
