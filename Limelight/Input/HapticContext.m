@@ -19,6 +19,10 @@
 }
 
 -(void)cleanup API_AVAILABLE(ios(14.0), tvos(14.0)) {
+    // Review-9 A-L8: engine stopped/reset handlers run on
+    // arbitrary queues and mutate the same ivars; serialize
+    // every access under one lock.
+    @synchronized (self) {
     if (_hapticPlayer != nil) {
         [_hapticPlayer cancelAndReturnError:nil];
         _hapticPlayer = nil;
@@ -27,9 +31,11 @@
         [_hapticEngine stopWithCompletionHandler:nil];
         _hapticEngine = nil;
     }
+    }
 }
 
 -(void)setMotorAmplitude:(unsigned short)amplitude API_AVAILABLE(ios(14.0), tvos(14.0)) {
+    @synchronized (self) { // Review-9 A-L8: see cleanup
     NSError* error;
 
     // Check if the haptic engine died
@@ -81,6 +87,7 @@
         
         _playing = YES;
     }
+    }
 }
 
 -(id) initWithGamepad:(GCController*)gamepad locality:(GCHapticsLocality)locality API_AVAILABLE(ios(14.0), tvos(14.0)) {
@@ -112,9 +119,11 @@
         }
         
         Log(LOG_W, @"Controller %d: Haptic engine stopped: %p", me->_playerIndex, stoppedReason);
-        me->_hapticPlayer = nil;
-        me->_hapticEngine = nil;
-        me->_playing = NO;
+        @synchronized (me) { // Review-9 A-L8
+            me->_hapticPlayer = nil;
+            me->_hapticEngine = nil;
+            me->_playing = NO;
+        }
     };
     _hapticEngine.resetHandler = ^{
         HapticContext* me = weakSelf;
@@ -123,9 +132,11 @@
         }
         
         Log(LOG_W, @"Controller %d: Haptic engine reset", me->_playerIndex);
-        me->_hapticPlayer = nil;
-        me->_playing = NO;
-        [me->_hapticEngine startAndReturnError:nil];
+        @synchronized (me) { // Review-9 A-L8
+            me->_hapticPlayer = nil;
+            me->_playing = NO;
+            [me->_hapticEngine startAndReturnError:nil];
+        }
     };
     
     return self;

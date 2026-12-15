@@ -669,7 +669,9 @@ func gpSegmented(items: [String]) -> UISegmentedControl {    let segmented = GPG
     func streamPanelDidChangeAspectMode(_ mode: Int)
     func streamPanelDidChangeStatsOverlay(_ on: Bool)
     func streamPanelDidChangeOnScreenControls()
-    func streamPanelRequestsStreamRestart()
+    /// Returns true only when the restart actually happened
+    /// (Review-9 B-L4: stats bitrate follows the restart).
+    func streamPanelRequestsStreamRestart() -> Bool
     func streamPanelDidChangeControllerLayout(_ layout: Int)
     func streamPanelRequestsKeyboard()
     func streamPanelRequestsPaste()
@@ -1001,17 +1003,22 @@ final class GPStreamPanelViewController: UIViewController {
     @objc private func applyTapped() {
         GPSettingsStore.save(width: stagedWidth, height: stagedHeight,
                              bitrateKbps: stagedBitrateKbps)
-        // Review-7: keep the stats session's bitrate in step
-        // with the restarted stream (segment split inside).
-        GPStats.shared.updateActiveBitrate(stagedBitrateKbps)
         savedWidth = stagedWidth
         savedHeight = stagedHeight
         savedBitrateKbps = stagedBitrateKbps
         refreshApply()
         // The restart swaps the stream screen under this panel, so
         // the panel leaves first and asks on its way out.
-        dismiss(animated: true) { [weak self] in
-            self?.delegate?.streamPanelRequestsStreamRestart()
+        // Review-9 B-L4: the stats session's bitrate (Review-7
+        // segment split) moves only once the restart is
+        // confirmed — a failed restart keeps streaming at the
+        // old bitrate, and stats must keep saying so.
+        let bitrateKbps = stagedBitrateKbps
+        let panelDelegate = delegate
+        dismiss(animated: true) {
+            if panelDelegate?.streamPanelRequestsStreamRestart() == true {
+                GPStats.shared.updateActiveBitrate(bitrateKbps)
+            }
         }
     }
 }

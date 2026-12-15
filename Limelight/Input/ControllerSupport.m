@@ -23,6 +23,11 @@
 // Registering stamps the device with this instance; unregister
 // only clears handlers this instance still owns.
 static const void *GPControllerSupportOwnerKey = &GPControllerSupportOwnerKey;
+// Review-9 A-L3: per-mouse pressed-button mask, so a mouse that
+// disconnects (or is unregistered at cleanup) with a button held
+// releases exactly the buttons it pressed instead of leaving
+// them stuck down on the host.
+static const void *GPMousePressedMaskKey = &GPMousePressedMaskKey;
 
 @import GameController;
 @import AudioToolbox;
@@ -82,6 +87,15 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
 
 -(void) rumble:(unsigned short)controllerNumber lowFreqMotor:(unsigned short)lowFreqMotor highFreqMotor:(unsigned short)highFreqMotor
 {
+    // Review-9 A-L8: host rumble/motion/LED callbacks arrive off
+    // the main thread; _controllers and the haptic contexts are
+    // main-thread state (connect/disconnect/cleanup), so hop.
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self rumble:controllerNumber lowFreqMotor:lowFreqMotor highFreqMotor:highFreqMotor];
+        });
+        return;
+    }
     Controller* controller = [_controllers objectForKey:[NSNumber numberWithInteger:controllerNumber]];
     if (controller == nil && controllerNumber == 0 && _oscEnabled) {
         // TODO: Rumble emulation for OSC
@@ -97,6 +111,12 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
 
 -(void) rumbleTriggers:(uint16_t)controllerNumber leftTrigger:(uint16_t)leftTrigger rightTrigger:(uint16_t)rightTrigger
 {
+    if (![NSThread isMainThread]) { // Review-9 A-L8: see rumble:
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self rumbleTriggers:controllerNumber leftTrigger:leftTrigger rightTrigger:rightTrigger];
+        });
+        return;
+    }
     Controller* controller = [_controllers objectForKey:[NSNumber numberWithInteger:controllerNumber]];
     if (controller == nil && controllerNumber == 0 && _oscEnabled) {
         // TODO: Trigger rumble emulation for OSC
@@ -112,6 +132,12 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
 
 - (void) setMotionEventState:(uint16_t)controllerNumber motionType:(uint8_t)motionType reportRateHz:(uint16_t)reportRateHz
 {
+    if (![NSThread isMainThread]) { // Review-9 A-L8: see rumble:
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self setMotionEventState:controllerNumber motionType:motionType reportRateHz:reportRateHz];
+        });
+        return;
+    }
     if (@available(iOS 14.0, tvOS 14.0, *)) {
         Controller* controller = [_controllers objectForKey:[NSNumber numberWithInteger:controllerNumber]];
         if (controller == nil) {
@@ -134,7 +160,9 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
                     GCAcceleration emptyAccelSample = {};
                     controller.lastAccelSample = emptyAccelSample;
                     
-                    dispatch_sync(dispatch_get_main_queue(), ^{
+                    // Review-9 A-L8: already on main (entry hop);
+                    // dispatch_sync to main from main deadlocks.
+                    {
                         controller.accelTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 / reportRateHz repeats:YES block:^(NSTimer *timer) {
                             // Don't send duplicate samples
                             GCAcceleration lastAccelSample = controller.lastAccelSample;
@@ -151,7 +179,7 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
                                                         accelSample.y * -9.80665f,
                                                         accelSample.z * -9.80665f);
                         }];
-                    });
+                    }
                 }
                 break;
                 
@@ -164,7 +192,7 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
                     GCRotationRate emptyGyroSample = {};
                     controller.lastGyroSample = emptyGyroSample;
                     
-                    dispatch_sync(dispatch_get_main_queue(), ^{
+                    {
                         controller.gyroTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 / reportRateHz repeats:YES block:^(NSTimer *timer) {
                             // Don't send duplicate samples
                             GCRotationRate lastGyroSample = controller.lastGyroSample;
@@ -181,7 +209,7 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
                                                         gyroSample.z * 57.2957795f,
                                                         gyroSample.y * -57.2957795f);
                         }];
-                    });
+                    }
                 }
                 break;
         }
@@ -199,6 +227,12 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
 }
 
 -(void) setControllerLed:(uint16_t)controllerNumber r:(uint8_t)r g:(uint8_t)g b:(uint8_t)b {
+    if (![NSThread isMainThread]) { // Review-9 A-L8: see rumble:
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self setControllerLed:controllerNumber r:r g:g b:b];
+        });
+        return;
+    }
     if (@available(iOS 14.0, tvOS 14.0, *)) {
         Controller* controller = [_controllers objectForKey:[NSNumber numberWithInteger:controllerNumber]];
         if (controller == nil) {
@@ -337,6 +371,11 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
 
 -(void) updateFinished:(Controller*)controller
 {
+    // Review-9 A-M1: an unassigned pad (no free player slot)
+    // has no Controller; never send events for it.
+    if (controller == nil) {
+        return;
+    }
     BOOL exitRequested = NO;
     
     [_controllerStreamLock lock];
@@ -457,6 +496,14 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
 {
     if (@available(iOS 14.0, tvOS 14.0, *)) {
         if (controller.gamepad.battery) {
+            // Review-9 A-M2: arrival can be re-reported to a new
+            // connection (restart swap); replace any existing
+            // timer instead of stacking a second poller, and
+            // forget the last sample so the initial fire below
+            // actually sends battery state to the new host.
+            [controller.batteryTimer invalidate];
+            controller.batteryTimer = nil;
+            controller.lastBatteryLevel = -1;
             // Poll for updated battery status every 30 seconds
             controller.batteryTimer = [NSTimer scheduledTimerWithTimeInterval:30 repeats:YES block:^(NSTimer *timer) {
                 if (controller.lastBatteryState != controller.gamepad.battery.batteryState ||
@@ -501,6 +548,21 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
 
 -(BOOL) reportControllerArrival:(Controller*) limeController
 {
+    // Review-9 A-M1: no slot, no arrival.
+    if (limeController == nil) {
+        return NO;
+    }
+    // Review-9 A-M2: never announce against a connection that
+    // is not this stream's established one. During a restart
+    // swap the new screen is built while the OLD connection is
+    // still live, so an announce here succeeded against the
+    // dying host and reportedArrival then suppressed the real
+    // announce to the new host. connectionEstablished: reports
+    // every controller (and the OSC) once the new connection
+    // is up.
+    if (!_gpConnectionEstablished) {
+        return NO;
+    }
     // Only report arrival once
     if (limeController.reportedArrival) {
         return YES;
@@ -739,8 +801,21 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
         
         if (useLegacyPausedHandler) {
             controller.controllerPausedHandler = ^(GCController *controller) {
+                // Review-9 A-L8: snapshot the slot lookup on the
+                // main thread like every other _controllers read.
+                if (![NSThread isMainThread]) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        if (controller.controllerPausedHandler) {
+                            controller.controllerPausedHandler(controller);
+                        }
+                    });
+                    return;
+                }
                 Controller* limeController = [self->_controllers objectForKey:[NSNumber numberWithInteger:controller.playerIndex]];
-                
+                if (limeController == nil) {
+                    return; // Review-9 A-M1: unassigned pad
+                }
+
                 // Get off the main thread
                 dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
                     [self setButtonFlag:limeController flags:PLAY_FLAG];
@@ -873,6 +948,24 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
     }
 }
 
+// Review-9 A-L3: send a mouse button event and remember what
+// this mouse currently holds down.
+-(void) gpSendMouseButton:(int)button pressed:(BOOL)pressed forMouse:(GCMouse*)mouse API_AVAILABLE(ios(14.0)) {
+    if (mouse == nil) {
+        LiSendMouseButtonEvent(pressed ? BUTTON_ACTION_PRESS : BUTTON_ACTION_RELEASE, button);
+        return;
+    }
+    NSUInteger mask = [objc_getAssociatedObject(mouse, GPMousePressedMaskKey) unsignedIntegerValue];
+    if (pressed) {
+        mask |= (1u << button);
+    } else {
+        mask &= ~(1u << button);
+    }
+    objc_setAssociatedObject(mouse, GPMousePressedMaskKey, @(mask),
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    LiSendMouseButtonEvent(pressed ? BUTTON_ACTION_PRESS : BUTTON_ACTION_RELEASE, button);
+}
+
 -(void) unregisterMouseCallbacks:(GCMouse*)mouse API_AVAILABLE(ios(14.0)) {
     [_registeredMice removeObject:mouse];
     // Review-8: see unregisterControllerCallbacks: — only clear
@@ -880,6 +973,18 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
     if (objc_getAssociatedObject(mouse, GPControllerSupportOwnerKey) != self) {
         return;
     }
+    // Review-9 A-L3: a mouse disconnecting (or cleanup) with a
+    // button held never sends the release; send it now. Only
+    // when this instance still owns the handlers — in a restart
+    // swap the new stream's handler will see the real release.
+    NSUInteger pressedMask = [objc_getAssociatedObject(mouse, GPMousePressedMaskKey) unsignedIntegerValue];
+    for (int button = BUTTON_LEFT; button <= BUTTON_X2; button++) {
+        if (pressedMask & (1u << button)) {
+            LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, button);
+        }
+    }
+    objc_setAssociatedObject(mouse, GPMousePressedMaskKey, nil,
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(mouse, GPControllerSupportOwnerKey, nil,
                              OBJC_ASSOCIATION_ASSIGN);
     mouse.mouseInput.mouseMovedHandler = nil;
@@ -905,6 +1010,9 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
     [_registeredMice addObject:mouse];
     objc_setAssociatedObject(mouse, GPControllerSupportOwnerKey, self,
                              OBJC_ASSOCIATION_ASSIGN);
+    // Review-9 A-L3: weak, so the button handlers below do not
+    // retain the mouse that (transitively) retains them.
+    __weak GCMouse* weakMouse = mouse;
     mouse.mouseInput.mouseMovedHandler = ^(GCMouseInput * _Nonnull mouse, float deltaX, float deltaY) {
         self->accumulatedDeltaX += deltaX / MOUSE_SPEED_DIVISOR;
         self->accumulatedDeltaY += -deltaY / MOUSE_SPEED_DIVISOR;
@@ -921,24 +1029,24 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
     };
     
     mouse.mouseInput.leftButton.pressedChangedHandler = ^(GCControllerButtonInput * _Nonnull button, float value, BOOL pressed) {
-        LiSendMouseButtonEvent(pressed ? BUTTON_ACTION_PRESS : BUTTON_ACTION_RELEASE, BUTTON_LEFT);
+        [self gpSendMouseButton:BUTTON_LEFT pressed:pressed forMouse:weakMouse];
     };
     mouse.mouseInput.middleButton.pressedChangedHandler = ^(GCControllerButtonInput * _Nonnull button, float value, BOOL pressed) {
-        LiSendMouseButtonEvent(pressed ? BUTTON_ACTION_PRESS : BUTTON_ACTION_RELEASE, BUTTON_MIDDLE);
+        [self gpSendMouseButton:BUTTON_MIDDLE pressed:pressed forMouse:weakMouse];
     };
     mouse.mouseInput.rightButton.pressedChangedHandler = ^(GCControllerButtonInput * _Nonnull button, float value, BOOL pressed) {
-        LiSendMouseButtonEvent(pressed ? BUTTON_ACTION_PRESS : BUTTON_ACTION_RELEASE, BUTTON_RIGHT);
+        [self gpSendMouseButton:BUTTON_RIGHT pressed:pressed forMouse:weakMouse];
     };
     
     if (mouse.mouseInput.auxiliaryButtons != nil) {
         if (mouse.mouseInput.auxiliaryButtons.count >= 1) {
             mouse.mouseInput.auxiliaryButtons[0].pressedChangedHandler = ^(GCControllerButtonInput * _Nonnull button, float value, BOOL pressed) {
-                LiSendMouseButtonEvent(pressed ? BUTTON_ACTION_PRESS : BUTTON_ACTION_RELEASE, BUTTON_X1);
+                [self gpSendMouseButton:BUTTON_X1 pressed:pressed forMouse:weakMouse];
             };
         }
         if (mouse.mouseInput.auxiliaryButtons.count >= 2) {
             mouse.mouseInput.auxiliaryButtons[1].pressedChangedHandler = ^(GCControllerButtonInput * _Nonnull button, float value, BOOL pressed) {
-                LiSendMouseButtonEvent(pressed ? BUTTON_ACTION_PRESS : BUTTON_ACTION_RELEASE, BUTTON_X2);
+                [self gpSendMouseButton:BUTTON_X2 pressed:pressed forMouse:weakMouse];
             };
         }
     }
@@ -984,28 +1092,26 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
     }
     
     OnScreenControlsLevel level = OnScreenControlsLevelFull;
-    
-    // We currently stop after the first controller we find.
-    // Maybe we'll want to change that logic later.
-    for (int i = 0; i < [[GCController controllers] count]; i++) {
-        GCController *controller = [GCController controllers][i];
-        
-        if (controller != NULL) {
-            if (controller.extendedGamepad != NULL) {
-                level = OnScreenControlsLevelAutoGCExtendedGamepad;
-                if (@available(iOS 12.1, tvOS 12.1, *)) {
-                    if (controller.extendedGamepad.leftThumbstickButton != nil &&
-                        controller.extendedGamepad.rightThumbstickButton != nil) {
-                        level = OnScreenControlsLevelAutoGCExtendedGamepadWithStickButtons;
-                        if (@available(iOS 13.0, tvOS 13.0, *)) {
-                            if (controller.extendedGamepad.buttonOptions != nil) {
-                                // Has L3/R3 and Select, so we can show nothing :)
-                                level = OnScreenControlsLevelOff;
-                            }
-                        }
+
+    // Review-9 A-L6: the OSC complements player 0, so derive
+    // the Auto level from the pad holding player 0 — not the
+    // first pad in the system list, whose buttons (L3/R3/
+    // Select) say nothing about what player 0 is missing. No
+    // player-0 pad falls through to Full (or keyboard/mouse
+    // Off below).
+    GCController *controller = ((Controller*)[_controllers objectForKey:@0]).gamepad;
+    if (controller != NULL && controller.extendedGamepad != NULL) {
+        level = OnScreenControlsLevelAutoGCExtendedGamepad;
+        if (@available(iOS 12.1, tvOS 12.1, *)) {
+            if (controller.extendedGamepad.leftThumbstickButton != nil &&
+                controller.extendedGamepad.rightThumbstickButton != nil) {
+                level = OnScreenControlsLevelAutoGCExtendedGamepadWithStickButtons;
+                if (@available(iOS 13.0, tvOS 13.0, *)) {
+                    if (controller.extendedGamepad.buttonOptions != nil) {
+                        // Has L3/R3 and Select, so we can show nothing :)
+                        level = OnScreenControlsLevelOff;
                     }
                 }
-                break;
             }
         }
     }
@@ -1018,7 +1124,14 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
         level = OnScreenControlsLevelOff;
     }
 
-    [_osc setLevel:level];
+    // Review-9 A-L5: setLevel: rebuilds the controls and
+    // resets every held OSC input, so only apply a real
+    // change — a re-evaluation that resolves to the same
+    // level (keyboard/mouse/pad churn) must not drop a
+    // button or stick the user is holding.
+    if (level != [_osc getLevel]) {
+        [_osc setLevel:level];
+    }
 
     // Review-4 A-M1: _oscEnabled follows the RESOLVED level —
     // Auto resolving to Off (keyboard/mouse, or a full-featured
@@ -1186,9 +1299,16 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
     
     for (GCController* controller in [GCController controllers]) {
         if ([ControllerSupport isSupportedGamepad:controller]) {
-            [self assignController:controller];
-            [self registerControllerCallbacks:controller];
-            
+            // Review-9 A-M1: only register callbacks when a
+            // player slot was actually assigned (as the
+            // connect observer already does). A fifth pad
+            // registered without a slot sent events with no
+            // Controller behind them. It is promoted when a
+            // slot frees (disconnect path).
+            if ([self assignController:controller] != nil) {
+                [self registerControllerCallbacks:controller];
+            }
+
             // Note: We cannot report controller arrival to the host here,
             // because the connection has not been established yet.
         }
@@ -1281,6 +1401,32 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
             }
             [self->_controllers removeObjectForKey:[NSNumber numberWithInteger:controller.playerIndex]];
 
+            // Review-9 A-M1: a slot just freed — promote a
+            // supported pad that had none (e.g. a fifth pad
+            // present at init, never registered) into it.
+            for (GCController* candidate in [GCController controllers]) {
+                if (candidate == controller
+                    || ![ControllerSupport isSupportedGamepad:candidate]) {
+                    continue;
+                }
+                BOOL alreadyAssigned = NO;
+                for (Controller* assigned in [self->_controllers allValues]) {
+                    if (assigned.gamepad == candidate) {
+                        alreadyAssigned = YES;
+                        break;
+                    }
+                }
+                if (alreadyAssigned) {
+                    continue;
+                }
+                Controller* promoted = [self assignController:candidate];
+                if (promoted != nil) {
+                    [self registerControllerCallbacks:candidate];
+                    [self reportControllerArrival:promoted];
+                }
+                break;
+            }
+
             // Re-evaluate the on-screen control mode
             [self updateAutoOnScreenControlMode];
 
@@ -1346,8 +1492,15 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
 -(void) connectionEstablished
 {
     _gpConnectionEstablished = YES;
+    // Review-9 A-M2: this connection is a new host session
+    // (restart swap / reconnect), so every arrival must be
+    // reported to it afresh — a reportedArrival latched
+    // against the previous connection must not suppress it.
+    // Battery polling restarts inside reportControllerArrival:
+    // (initializeControllerBattery: replaces the old timer).
+    _oscController.reportedArrival = NO;
     for (Controller* controller in [_controllers allValues]) {
-        // Report the controller arrival to the host if we haven't done so yet
+        controller.reportedArrival = NO;
         [self reportControllerArrival:controller];
     }
 

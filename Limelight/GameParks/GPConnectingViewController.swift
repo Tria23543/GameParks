@@ -122,7 +122,7 @@ final class GPConnectingViewController: GPBaseViewController {
         self.host = host
         self.app = app
         self.hostUUID = host.uuid ?? ""
-        self.hostName = host.name
+        self.hostName = host.name ?? "" // Review-9 B-L2: nil name trapped
         self.hostMAC = host.mac
         self.hostAddresses = gpKnownAddresses(of: host)
         super.init(nibName: nil, bundle: nil)

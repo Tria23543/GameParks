@@ -470,7 +470,9 @@
     [_streamView pasteText:text];
 }
 
-- (void)streamPanelRequestsStreamRestart {
+// Review-9 B-L4: YES only when the swap actually happened, so
+// the panel moves the stats bitrate after a confirmed restart.
+- (BOOL)streamPanelRequestsStreamRestart {
     // The panel has already saved the new resolution/bitrate to the
     // settings store. Rebuild a stream screen for the same host/app
     // through the session's launch path (its configuration is built
@@ -488,7 +490,7 @@
                                                                 preferredStyle:UIAlertControllerStyleAlert];
         [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
         [self presentViewController:alert animated:YES completion:nil];
-        return;
+        return NO;
     }
     UINavigationController *nav = self.navigationController;
     NSMutableArray<UIViewController *> *stack = [nav.viewControllers mutableCopy];
@@ -497,7 +499,7 @@
     // this screen is not in the stack, the restart cannot
     // proceed and the live stream must keep its stats timer.
     if (index == NSNotFound) {
-        return;
+        return NO; // Review-9 B-L4
     }
     // The repeating stats timer retains this controller; the normal
     // exit path invalidates it in returnToMainFrame, so do the same
@@ -510,6 +512,7 @@
     }
     stack[index] = newStream;
     [nav setViewControllers:stack animated:NO];
+    return YES; // Review-9 B-L4
 }
 #endif
 

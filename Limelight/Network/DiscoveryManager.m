@@ -36,6 +36,10 @@
     NSString* _uniqueId;
     NSData* _cert;
     BOOL shouldDiscover;
+    // Review-9 B-M2: bumped on every host removal, so an
+    // mDNS updateHost: poll that was in flight across a
+    // removal can tell and not re-add the removed host.
+    NSUInteger _removalGeneration;
 }
 
 - (id)initWithHosts:(NSArray *)hosts andCallback:(id<DiscoveryCallback>)callback {
@@ -394,6 +398,7 @@
 
 - (void) removeHostFromDiscovery:(TemporaryHost *)host {
     @synchronized (_hostQueue) {
+        _removalGeneration++; // Review-9 B-M2
         for (DiscoveryWorker* worker in [_opQueue operations]) {
             if ([self worker:worker matchesHost:host]) {
                 [worker cancel];
@@ -457,11 +462,31 @@
 
 // Override from MDNSCallback - called in a worker thread
 - (void)updateHost:(TemporaryHost*)host {
+    // Review-9 B-L3: discovery stopped (e.g. for pairing) —
+    // a late mDNS resolve must not start polling again.
+    if (!shouldDiscover) {
+        return;
+    }
+    NSUInteger removalGeneration = _removalGeneration;
     // Discover the hosts before adding to eliminate duplicates
     Log(LOG_D, @"Found host through MDNS: %@:", host.name);
     // Since this is on a background thread, we do not need to use the opQueue
     DiscoveryWorker* worker = (DiscoveryWorker*)[self createWorkerForHost:host];
+    // Review-9 B-M2: this worker is not on the queue, so
+    // removal cannot cancel it; give it the generation check
+    // so it aborts before populating/saving a removed host.
+    worker.gpShouldContinue = ^BOOL {
+        return self->shouldDiscover
+            && self->_removalGeneration == removalGeneration;
+    };
     [worker discoverHost];
+    // Review-9 B-M2/B-L3: recheck after the blocking poll —
+    // discovery may have stopped, or a host may have been
+    // removed, while it ran; adding/saving now would
+    // resurrect the removed host or poll during pairing.
+    if (!shouldDiscover || removalGeneration != _removalGeneration) {
+        return;
+    }
     if ([self addHostToDiscovery:host]) {
         Log(LOG_I, @"Found new host through MDNS: %@:", host.name);
         @synchronized (_hostQueue) {

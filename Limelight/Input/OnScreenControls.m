@@ -209,6 +209,11 @@ static float L3_Y;
 }
 
 - (void) setLevel:(OnScreenControlsLevel)level {
+    // Review-9 A-L5: re-applying the current level rebuilt the
+    // controls and reset held input for no change.
+    if (level == _level) {
+        return;
+    }
     _level = level;
     
     // Only update controls if we're showing, otherwise
@@ -1540,10 +1545,13 @@ static float L3_Y;
 }
 
 - (BOOL) isL3R3DeadZone:(UITouch*) touch {
+    // Review-9 A-L7: the L3 strip ended at the view's left
+    // edge (zero width, padding only); mirror the Select
+    // strip and end at the button's right edge.
     return [self isDeadZone:touch
                      startX:_view.frame.origin.x
                      startY:_l3Button.frame.origin.y
-                       endX:_view.frame.origin.x
+                       endX:_l3Button.frame.origin.x + _l3Button.frame.size.width
                        endY:_view.frame.origin.y + _view.frame.size.height]
     || [self isDeadZone:touch
                  startX:_r3Button.frame.origin.x

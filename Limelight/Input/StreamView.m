@@ -75,6 +75,9 @@ static void gpSendModifierKeys(char modifier, int action) {
     X1Mouse* x1mouse;
     double accumulatedMouseDeltaX;
     double accumulatedMouseDeltaY;
+    // Review-9 A-L3: X1 buttons currently held, released on
+    // disconnect/dealloc so none sticks on the host.
+    NSUInteger _gpX1PressedMask;
     
     UIResponder* touchHandler;
 
@@ -1263,6 +1266,22 @@ static void gpSendModifierKeys(char modifier, int action) {
 - (void)connectedStateDidChangeWithIdentifier:(NSUUID * _Nonnull)identifier isConnected:(BOOL)isConnected {
     NSLog(@"Citrix X1 mouse state change: %@ -> %s",
           identifier, isConnected ? "connected" : "disconnected");
+    if (!isConnected) {
+        [self gpReleaseX1Buttons]; // Review-9 A-L3
+    }
+}
+
+- (void)gpReleaseX1Buttons {
+    for (int button = BUTTON_LEFT; button <= BUTTON_X2; button++) {
+        if (_gpX1PressedMask & (1u << button)) {
+            LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, button);
+        }
+    }
+    _gpX1PressedMask = 0;
+}
+
+- (void)dealloc {
+    [self gpReleaseX1Buttons]; // Review-9 A-L3
 }
 
 - (void)mouseDidMoveWithIdentifier:(NSUUID * _Nonnull)identifier deltaX:(int16_t)deltaX deltaY:(int16_t)deltaY {
@@ -1296,11 +1315,19 @@ static void gpSendModifierKeys(char modifier, int action) {
 }
 
 - (void)mouseDownWithIdentifier:(NSUUID * _Nonnull)identifier button:(enum X1MouseButton)button {
-    LiSendMouseButtonEvent(BUTTON_ACTION_PRESS, [self buttonFromX1ButtonCode:button]);
+    int hostButton = [self buttonFromX1ButtonCode:button];
+    if (hostButton >= 0) {
+        _gpX1PressedMask |= (1u << hostButton); // Review-9 A-L3
+    }
+    LiSendMouseButtonEvent(BUTTON_ACTION_PRESS, hostButton);
 }
 
 - (void)mouseUpWithIdentifier:(NSUUID * _Nonnull)identifier button:(enum X1MouseButton)button {
-    LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, [self buttonFromX1ButtonCode:button]);
+    int hostButton = [self buttonFromX1ButtonCode:button];
+    if (hostButton >= 0) {
+        _gpX1PressedMask &= ~(1u << hostButton); // Review-9 A-L3
+    }
+    LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, hostButton);
 }
 
 - (void)wheelDidScrollWithIdentifier:(NSUUID * _Nonnull)identifier deltaZ:(int8_t)deltaZ {

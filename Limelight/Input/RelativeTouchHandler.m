@@ -76,13 +76,14 @@ static const int REFERENCE_HEIGHT = 720;
     // stationary two-finger hold started a left-button drag.
     if ([_gpActiveMouseTouches count] == 0) {
         touchMoved = false;
+        peakTouchCount = 0; // Review-9 A-L4: fresh gesture
     }
     [_gpActiveMouseTouches unionSet:touches];
     if ([_gpActiveMouseTouches count] >= 2) {
         [dragTimer invalidate];
         dragTimer = nil;
     }
-    peakTouchCount = [_gpActiveMouseTouches count];
+    peakTouchCount = MAX(peakTouchCount, [_gpActiveMouseTouches count]);
     if ([_gpActiveMouseTouches count] == 1) {
         UITouch *touch = [_gpActiveMouseTouches anyObject];
         originalLocation = touchLocation = [touch locationInView:view];
@@ -148,6 +149,39 @@ static const int REFERENCE_HEIGHT = 720;
 }
 
 - (void)touchesEnded:(NSSet *)touches withEvent:(UIEvent *)event {
+    // Review-9 A-L4: fingers still down after this lift mean
+    // the gesture is not over. The old code released an
+    // in-progress drag and fired the two-finger right-click
+    // when the SECOND finger lifted, leaving the first finger
+    // down with no drag and a stray click.
+    NSMutableSet *remainingTouches = [NSMutableSet setWithSet:_gpActiveMouseTouches ?: @[]];
+    [remainingTouches minusSet:touches];
+    if ([remainingTouches count] > 0) {
+        if ([remainingTouches count] == 1) {
+            touchLocation = [[remainingTouches anyObject] locationInView:view];
+            if (isDragging) {
+                // Drag continues under the survivor; its lift
+                // releases the drag and must not click.
+                touchMoved = true;
+            } else if (!touchMoved) {
+                // Lone survivor that never moved: re-arm the
+                // drag timer the second finger cancelled, from
+                // the survivor's position. If it lifts first,
+                // the two-finger tap still right-clicks below.
+                originalLocation = touchLocation;
+                [dragTimer invalidate];
+                dragTimer = [NSTimer scheduledTimerWithTimeInterval:0.650
+                                                             target:self
+                                                           selector:@selector(onDragStart:)
+                                                           userInfo:nil
+                                                            repeats:NO];
+            } else {
+                touchMoved = true;
+            }
+        }
+        [_gpActiveMouseTouches minusSet:touches];
+        return;
+    }
     [dragTimer invalidate];
     dragTimer = nil;
     if (isDragging) {
@@ -181,39 +215,45 @@ static const int REFERENCE_HEIGHT = 720;
         }
     }
     
-    // We're moving from 2+ mouse touches to 1. Synchronize the
-    // current position of the active finger so we don't jump
-    // unexpectedly on the next touchesMoved callback when
-    // finger 1 switches on us. (Review-4 A-M4: mouse touches
-    // only — an OSC finger still down is not the survivor.)
-    NSMutableSet *activeSet = [NSMutableSet setWithSet:_gpActiveMouseTouches ?: @[]];
-    [activeSet minusSet:touches];
-    if ([activeSet count] == 1) {
-        touchLocation = [[activeSet anyObject] locationInView:view];
-
-        // Mark this touch as moved so we don't send a left mouse click if the user
-        // right clicks without moving their other finger.
-        touchMoved = true;
-    }
+    // Review-9 A-L4: survivor resync moved to the top — this
+    // point is only reached when no mouse touches remain.
     [_gpActiveMouseTouches minusSet:touches];
+    peakTouchCount = 0;
 }
 
 - (void)touchesCancelled:(NSSet *)touches withEvent:(UIEvent *)event {
-    [dragTimer invalidate];
-    dragTimer = nil;
-    if (isDragging) {
-        isDragging = false;
-        LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_LEFT);
-    }
     [_gpActiveMouseTouches minusSet:touches];
     if ([_gpActiveMouseTouches count] == 0) {
+        // Review-9 A-L4: release the drag only when no mouse
+        // touches remain (same rule as touchesEnded:).
+        [dragTimer invalidate];
+        dragTimer = nil;
+        if (isDragging) {
+            isDragging = false;
+            LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_LEFT);
+        }
         peakTouchCount = 0;
     } else if ([_gpActiveMouseTouches count] == 1) {
         // Review-5: mirror touchesEnded:'s survivor resync, or
         // the next move jumps from the cancelled finger's
         // position and the survivor's lift can click.
+        // Review-9 A-L4: an in-progress drag continues under
+        // the survivor; an unmoved survivor with no drag gets
+        // its drag timer re-armed.
         touchLocation = [[_gpActiveMouseTouches anyObject] locationInView:view];
-        touchMoved = true;
+        if (isDragging) {
+            touchMoved = true;
+        } else if (!touchMoved) {
+            originalLocation = touchLocation;
+            [dragTimer invalidate];
+            dragTimer = [NSTimer scheduledTimerWithTimeInterval:0.650
+                                                         target:self
+                                                       selector:@selector(onDragStart:)
+                                                       userInfo:nil
+                                                        repeats:NO];
+        } else {
+            touchMoved = true;
+        }
     }
 }
 

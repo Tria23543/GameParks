@@ -106,7 +106,9 @@ static NSString* NV_SERVICE_TYPE = @"_nvstream._tcp";
     }
     
     uint8_t* addrBytes = sin6->sin6_addr.s6_addr;
-    uint8_t prefix[2];
+    // Review-9 B-L1: sized for the longest prefix checked
+    // (zero-filled), never a 2-byte buffer read past its end.
+    uint8_t prefix[16] = {0};
     
     // fe80::/10
     prefix[0] = 0xfe;
@@ -148,7 +150,10 @@ static NSString* NV_SERVICE_TYPE = @"_nvstream._tcp";
         }
         
         uint8_t* addrBytes = sin6->sin6_addr.s6_addr;
-        uint8_t prefix[2];
+        // Review-9 B-L1: the Teredo check below compares 32
+        // bits; the old prefix[2] was read 2 bytes past its
+        // end (stack over-read, garbage match/miss).
+        uint8_t prefix[16] = {0};
         
         // 2002::/16
         prefix[0] = 0x20;
@@ -173,6 +178,12 @@ static NSString* NV_SERVICE_TYPE = @"_nvstream._tcp";
 }
 
 - (void)netServiceDidResolveAddress:(NSNetService *)service {
+    // Review-9 B-L3: a resolve finishing after discovery
+    // stopped (e.g. pairing began) must not deliver a host
+    // and restart polling.
+    if (!scanActive) {
+        return;
+    }
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         NSArray<NSData*>* addresses = [service addresses];
         
@@ -229,13 +240,19 @@ static NSString* NV_SERVICE_TYPE = @"_nvstream._tcp";
         
         host.activeAddress = host.localAddress;
         host.name = service.hostName;
+        if (!self->scanActive) {
+            return; // Review-9 B-L3: stopped while resolving
+        }
         [self.callback updateHost:host];
     });
 }
 
 - (void)netService:(NSNetService *)sender didNotResolve:(NSDictionary *)errorDict {
     Log(LOG_W, @"Did not resolve address for: %@\n%@", sender, [errorDict description]);
-    
+
+    if (!scanActive) {
+        return; // Review-9 B-L3: no retries while stopped
+    }
     // Schedule a retry in 2 seconds
     [NSTimer scheduledTimerWithTimeInterval:2.0
                                      target:self
@@ -247,6 +264,9 @@ static NSString* NV_SERVICE_TYPE = @"_nvstream._tcp";
 - (void)netServiceBrowser:(NSNetServiceBrowser *)aNetServiceBrowser didFindService:(NSNetService *)aNetService moreComing:(BOOL)moreComing {
     Log(LOG_D, @"Found service: %@", aNetService);
     
+    if (!scanActive) {
+        return; // Review-9 B-L3: do not resolve while stopped
+    }
     if (![services containsObject:aNetService]) {
         Log(LOG_I, @"Found new host: %@", aNetService.name);
         [aNetService setDelegate:self];

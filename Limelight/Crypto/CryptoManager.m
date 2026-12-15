@@ -13,6 +13,7 @@
 #include <openssl/x509.h>
 #include <openssl/pem.h>
 #include <openssl/evp.h>
+#include <openssl/pkcs12.h>
 
 @implementation CryptoManager
 static const int SHA1_HASH_LENGTH = 20;
@@ -189,13 +190,18 @@ static NSData* p12 = nil;
 }
 
 + (void) writeCryptoObject:(NSString*)item data:(NSData*)data {
+    if (data.length == 0) {
+        return; // Review-9 B-L5: never persist an empty identity part
+    }
 #if TARGET_OS_TV
     [[NSUserDefaults standardUserDefaults] setObject:data forKey:item];
 #else
     NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
     NSString *documentsDirectory = [paths objectAtIndex:0];
     NSString *file = [documentsDirectory stringByAppendingPathComponent:item];
-    [data writeToFile:file atomically:NO];
+    // Review-9 B-L5: atomic — a kill mid-write used to leave a
+    // truncated identity file that wedged pairing/TLS forever.
+    [data writeToFile:file atomically:YES];
 #endif
 }
 
@@ -221,11 +227,47 @@ static NSData* p12 = nil;
 }
 
 + (bool) keyPairExists {
-    bool keyFileExists = [CryptoManager readCryptoObject:@"client.key"] != nil;
-    bool p12FileExists = [CryptoManager readCryptoObject:@"client.p12"] != nil;
-    bool certFileExists = [CryptoManager readCryptoObject:@"client.crt"] != nil;
-    
-    return keyFileExists && p12FileExists && certFileExists;
+    NSData* keyData = [CryptoManager readCryptoObject:@"client.key"];
+    NSData* p12Data = [CryptoManager readCryptoObject:@"client.p12"];
+    NSData* certData = [CryptoManager readCryptoObject:@"client.crt"];
+    if (keyData.length == 0 || p12Data.length == 0 || certData.length == 0) {
+        return false;
+    }
+
+    // Review-9 B-L5: existence is not enough — a corrupt or
+    // truncated part (or a mismatched set from a partial
+    // write) wedged pairing and the TLS client-cert challenge
+    // permanently, because generation was skipped. Validate
+    // that the cert and key parse and belong together, and
+    // that the p12 opens with its password; anything else
+    // regenerates the whole set.
+    BOOL valid = NO;
+    BIO* certBio = BIO_new_mem_buf([certData bytes], (int)[certData length]);
+    X509* x509 = PEM_read_bio_X509(certBio, NULL, NULL, NULL);
+    BIO_free(certBio);
+    BIO* keyBio = BIO_new_mem_buf([keyData bytes], (int)[keyData length]);
+    EVP_PKEY* pkey = PEM_read_bio_PrivateKey(keyBio, NULL, NULL, NULL);
+    BIO_free(keyBio);
+    if (x509 != NULL && pkey != NULL && X509_check_private_key(x509, pkey) == 1) {
+        const unsigned char* p12Bytes = [p12Data bytes];
+        PKCS12* p12 = d2i_PKCS12(NULL, &p12Bytes, (long)[p12Data length]);
+        if (p12 != NULL) {
+            EVP_PKEY* p12Key = NULL;
+            X509* p12Cert = NULL;
+            STACK_OF(X509)* ca = NULL;
+            if (PKCS12_parse(p12, "limelight", &p12Key, &p12Cert, &ca) == 1
+                && p12Key != NULL && p12Cert != NULL) {
+                valid = YES;
+            }
+            EVP_PKEY_free(p12Key);
+            X509_free(p12Cert);
+            sk_X509_pop_free(ca, X509_free);
+            PKCS12_free(p12);
+        }
+    }
+    X509_free(x509);
+    EVP_PKEY_free(pkey);
+    return valid;
 }
 
 + (NSData *)getSignatureFromCert:(NSData *)cert {
@@ -303,11 +345,20 @@ static NSData* p12 = nil;
             NSData* keyData = [CryptoManager getKeyFromCertKeyPair:&certKeyPair];
             
             freeCertKeyPair(certKeyPair);
-            
+
+            if (certData.length == 0 || p12Data.length == 0 || keyData.length == 0) {
+                Log(LOG_E, @"Certificate generation produced no identity");
+                return;
+            }
             [CryptoManager writeCryptoObject:@"client.crt" data:certData];
             [CryptoManager writeCryptoObject:@"client.p12" data:p12Data];
             [CryptoManager writeCryptoObject:@"client.key" data:keyData];
-            
+            // Review-9 B-L5: drop any cached corrupt parts so
+            // readers see the regenerated identity immediately.
+            cert = certData;
+            p12 = p12Data;
+            key = keyData;
+
             Log(LOG_I, @"Certificate created");
         }
     });

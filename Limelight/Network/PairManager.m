@@ -30,6 +30,12 @@
 }
 
 - (void) main {
+    // Review-9 B-M1: a cancelled pairing must not run at all —
+    // its failure path used to send /unpair unconditionally,
+    // which could unpair a LATER successful pairing.
+    if ([self isCancelled]) {
+        return;
+    }
     // We have to call startPairing before calling any other _callback functions
     NSString* PIN = [self generatePIN];
     [_callback startPairing:PIN];
@@ -37,6 +43,9 @@
     ServerInfoResponse* serverInfoResp = [[ServerInfoResponse alloc] init];
     [_httpManager executeRequestSynchronously:[HttpRequest requestForResponse:serverInfoResp withUrlRequest:[_httpManager newServerInfoRequest:false]
                                                fallbackError:401 fallbackRequest:[_httpManager newHttpServerInfoRequest]]];
+    if ([self isCancelled]) {
+        return; // Review-9 B-M1: superseded while in flight
+    }
     if ([serverInfoResp isStatusOk]) {
         if (![[serverInfoResp getStringTag:@"PairStatus"] isEqual:@"1"]) {
             NSString* appversion = [serverInfoResp getStringTag:@"appversion"];
@@ -59,6 +68,16 @@
 - (void) finishPairing:(UIBackgroundTaskIdentifier)bgId
            forResponse:(HttpResponse*)resp
      withFallbackError:(NSString*)errorMsg {
+    // Review-9 B-M1: never /unpair from a cancelled attempt —
+    // by the time it lands, a newer pairing may have succeeded
+    // and this would tear that pairing down. No failure
+    // callback either: cancellation already reset the UI.
+    if ([self isCancelled]) {
+        if (bgId != UIBackgroundTaskInvalid) {
+            [[UIApplication sharedApplication] endBackgroundTask:bgId];
+        }
+        return;
+    }
     [_httpManager executeRequestSynchronously:[HttpRequest requestWithUrlRequest:[_httpManager newUnpairRequest]]];
     
     if (bgId != UIBackgroundTaskInvalid) {
@@ -74,6 +93,12 @@
 }
 
 - (void) finishPairing:(UIBackgroundTaskIdentifier)bgId withSuccess:(NSData*)derCertBytes {
+    if ([self isCancelled]) { // Review-9 B-M1: see above
+        if (bgId != UIBackgroundTaskInvalid) {
+            [[UIApplication sharedApplication] endBackgroundTask:bgId];
+        }
+        return;
+    }
     if (bgId != UIBackgroundTaskInvalid) {
         [[UIApplication sharedApplication] endBackgroundTask:bgId];
     }
@@ -98,6 +123,15 @@
     
     HttpResponse* pairResp = [[HttpResponse alloc] init];
     [_httpManager executeRequestSynchronously:[HttpRequest requestForResponse:pairResp withUrlRequest:[_httpManager newPairRequest:salt clientCert:_clientCert]]];
+    if ([self isCancelled]) {
+        // Review-9 B-M1: stop between stages; finishPairing:
+        // would skip the /unpair, but do not advance a
+        // superseded attempt any further either.
+        if (bgId != UIBackgroundTaskInvalid) {
+            [[UIApplication sharedApplication] endBackgroundTask:bgId];
+        }
+        return;
+    }
     if (![self verifyResponseStatus:pairResp]) {
         // GFE does not allow pairing while a server is busy, but Sunshine does. We give it a try and display the busy error if it fails.
         if ([state hasSuffix:@"_SERVER_BUSY"]) {
@@ -148,6 +182,15 @@
     
     HttpResponse* challengeResp = [[HttpResponse alloc] init];
     [_httpManager executeRequestSynchronously:[HttpRequest requestForResponse:challengeResp withUrlRequest:[_httpManager newChallengeRequest:encryptedChallenge]]];
+    if ([self isCancelled]) {
+        // Review-9 B-M1: stop between stages; finishPairing:
+        // would skip the /unpair, but do not advance a
+        // superseded attempt any further either.
+        if (bgId != UIBackgroundTaskInvalid) {
+            [[UIApplication sharedApplication] endBackgroundTask:bgId];
+        }
+        return;
+    }
     if (![self verifyResponseStatus:challengeResp]) {
         [self finishPairing:bgId forResponse:challengeResp withFallbackError:@"Pairing stage #2 failed"];
         return;
@@ -183,6 +226,15 @@
     
     HttpResponse* secretResp = [[HttpResponse alloc] init];
     [_httpManager executeRequestSynchronously:[HttpRequest requestForResponse:secretResp withUrlRequest:[_httpManager newChallengeRespRequest:challengeRespEncrypted]]];
+    if ([self isCancelled]) {
+        // Review-9 B-M1: stop between stages; finishPairing:
+        // would skip the /unpair, but do not advance a
+        // superseded attempt any further either.
+        if (bgId != UIBackgroundTaskInvalid) {
+            [[UIApplication sharedApplication] endBackgroundTask:bgId];
+        }
+        return;
+    }
     if (![self verifyResponseStatus:secretResp]) {
         [self finishPairing:bgId forResponse:secretResp withFallbackError:@"Pairing stage #3 failed"];
         return;
@@ -226,6 +278,15 @@
     NSData* clientPairingSecret = [self concatData:clientSecret with:clientSignature];
     HttpResponse* clientSecretResp = [[HttpResponse alloc] init];
     [_httpManager executeRequestSynchronously:[HttpRequest requestForResponse:clientSecretResp withUrlRequest:[_httpManager newClientSecretRespRequest:[Utils bytesToHex:clientPairingSecret]]]];
+    if ([self isCancelled]) {
+        // Review-9 B-M1: stop between stages; finishPairing:
+        // would skip the /unpair, but do not advance a
+        // superseded attempt any further either.
+        if (bgId != UIBackgroundTaskInvalid) {
+            [[UIApplication sharedApplication] endBackgroundTask:bgId];
+        }
+        return;
+    }
     if (![self verifyResponseStatus:clientSecretResp]) {
         [self finishPairing:bgId forResponse:clientSecretResp withFallbackError:@"Pairing stage #4 failed"];
         return;
@@ -233,6 +294,15 @@
     
     HttpResponse* clientPairChallengeResp = [[HttpResponse alloc] init];
     [_httpManager executeRequestSynchronously:[HttpRequest requestForResponse:clientPairChallengeResp withUrlRequest:[_httpManager newPairChallenge]]];
+    if ([self isCancelled]) {
+        // Review-9 B-M1: stop between stages; finishPairing:
+        // would skip the /unpair, but do not advance a
+        // superseded attempt any further either.
+        if (bgId != UIBackgroundTaskInvalid) {
+            [[UIApplication sharedApplication] endBackgroundTask:bgId];
+        }
+        return;
+    }
     if (![self verifyResponseStatus:clientPairChallengeResp]) {
         [self finishPairing:bgId forResponse:clientPairChallengeResp withFallbackError:@"Pairing stage #5 failed"];
         return;

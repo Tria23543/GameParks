@@ -31,6 +31,14 @@ static const float POLL_RATE = 2.0f; // Poll every 2 seconds
     return _host;
 }
 
+// Review-9 B-M2: cancelled, or the manager says this poll's
+// world changed underneath it (host removed / discovery
+// stopped) — either way, touch nothing.
+- (BOOL) gpAborted {
+    return self.cancelled
+        || (self.gpShouldContinue != nil && !self.gpShouldContinue());
+}
+
 - (void)main {
     while (!self.cancelled) {
         [self discoverHost];
@@ -99,7 +107,7 @@ static const float POLL_RATE = 2.0f; // Poll every 2 seconds
     // If this is an unknown PC, update the status after 1 attempt to get the UI refreshed quickly.
     for (int i = 0; i < (_host.state == StateUnknown ? 1 : 2); i++) {
         for (NSString *address in addresses) {
-            if (self.cancelled) {
+            if ([self gpAborted]) {
                 // Get out without updating the status because
                 // it might not have finished checking the various
                 // addresses
@@ -107,6 +115,14 @@ static const float POLL_RATE = 2.0f; // Poll every 2 seconds
             }
             
             ServerInfoResponse* serverInfoResp = [self requestInfoAtAddress:address cert:_host.serverCert];
+            // Review-9 B-M2: the request above can block for
+            // seconds; if the host was removed (worker
+            // cancelled) meanwhile, do not populate or re-save
+            // it — that resurrected removed hosts in the
+            // database.
+            if ([self gpAborted]) {
+                return;
+            }
             receivedResponse = [self checkResponse:serverInfoResp];
             if (receivedResponse) {
                 _host.activeAddress = address;
@@ -125,6 +141,9 @@ static const float POLL_RATE = 2.0f; // Poll every 2 seconds
         }
     }
 
+    if ([self gpAborted]) {
+        return; // Review-9 B-M2: removed while polling
+    }
     _host.state = receivedResponse ? StateOnline : StateOffline;
     if (receivedResponse) {
         Log(LOG_D, @"Received response from: %@\n{\n\t address:%@ \n\t localAddress:%@ \n\t externalAddress:%@ \n\t ipv6Address:%@ \n\t uuid:%@ \n\t mac:%@ \n\t pairState:%d \n\t online:%d \n\t activeAddress:%@ \n}", _host.name, _host.address, _host.localAddress, _host.externalAddress, _host.ipv6Address, _host.uuid, _host.mac, _host.pairState, _host.state, _host.activeAddress);
