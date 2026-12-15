@@ -307,7 +307,11 @@ static NSData* p12 = nil;
     NSString *file = [documentsDirectory stringByAppendingPathComponent:item];
     // Pre-protect the file being replaced: if the write
     // fails, the old identity part must not sit unprotected
-    // / in backups in the meantime.
+    // / in backups in the meantime. Its result does not
+    // gate the write — replacing the file with a protected
+    // one is still the better outcome, and a failed write
+    // already reports failure below (protection of the old
+    // file is retried by the next generate call).
     if ([[NSFileManager defaultManager] fileExistsAtPath:file]) {
         [CryptoManager gpProtectIdentityFile:file];
     }
@@ -321,10 +325,16 @@ static NSData* p12 = nil;
                           options:NSDataWritingAtomic
                                   | NSDataWritingFileProtectionCompleteUntilFirstUserAuthentication
                             error:nil];
-    if (wrote) {
-        [CryptoManager gpProtectIdentityFile:file];
-    }
-    return wrote;
+    // A write whose protection/backup-exclusion then
+    // failed is not a successful identity write: the
+    // private key would sit in backups (or world-readable
+    // by POSIX mode) while the caller latched the set as
+    // persisted. Report the failure so generation retries
+    // the whole set once; if protection keeps failing the
+    // identity stays usable from the in-memory/disk set
+    // and gpProtectExistingIdentityFiles retries on every
+    // later generate call (the latch stays unset).
+    return wrote && [CryptoManager gpProtectIdentityFile:file];
 #endif
 }
 

@@ -151,6 +151,18 @@
                 // of playing into a stopped engine forever.
                 me->_hapticEngine = nil;
                 [me gpScheduleDeferredRecreateLocked]; // Review-24
+            } else {
+                // Review-25: the engine restarted but the
+                // player was dropped above, and a host
+                // holding a steady rumble may never resend
+                // that amplitude — replay the remembered
+                // one (deferred, so zero/cleanup can still
+                // retire it) instead of staying silent.
+                // The engine is already up, so no recreate
+                // throttle applies to this replay.
+                me->_deferredRetries = 0;
+                me->_lastRecreateAttempt = 0;
+                [me gpScheduleDeferredRecreateLocked];
             }
         }
     };

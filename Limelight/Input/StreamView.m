@@ -34,7 +34,12 @@ static _Atomic NSUInteger gpKeyGenerationStorage;
 // (Shift+Control+arrow from the special-key commands) physically
 // pressed only the last modifier; the mask reached the host but
 // games polling the other modifier's key state never saw it.
-static void gpSendModifierKeys(char modifier, int action) {
+// Review-25: downs are bound to the gate generation the
+// keystroke was queued in (see GPInputGate); NO when a
+// swap/close in the gap rejected one, so the caller does
+// not press the main key into the new session either.
+// Releases are unconditional cleanup.
+static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGeneration) {
     struct { char bit; short keycode; } keys[] = {
         { MODIFIER_SHIFT, 0x10 },
         { MODIFIER_CTRL, 0x11 },
@@ -44,8 +49,11 @@ static void gpSendModifierKeys(char modifier, int action) {
     if (action == KEY_ACTION_DOWN) {
         for (int i = 0; i < 4; i++) {
             if (modifier & keys[i].bit) {
-                [GPInputGate gpKey:keys[i].keycode down:YES modifier:modifier
-                    nonNormalized:NO source:@"typed-modifier"]; // Review-14 A-F1/F7
+                if (![GPInputGate gpKey:keys[i].keycode down:YES modifier:modifier
+                    nonNormalized:NO source:@"typed-modifier"
+                    onlyIfGeneration:gpGateGeneration]) { // Review-14 A-F1/F7
+                    return NO;
+                }
             }
         }
     } else {
@@ -56,6 +64,7 @@ static void gpSendModifierKeys(char modifier, int action) {
             }
         }
     }
+    return YES;
 }
 
 @implementation StreamView {
@@ -1494,7 +1503,11 @@ static void gpSendModifierKeys(char modifier, int action) {
 
 - (BOOL)textFieldShouldReturn:(UITextField *)textField {
     // This method is called when the "Return" key is pressed.
-    if (![GPInputGate gpIsEstablished]) {
+    // Review-25: owner only — a superseded view's Return
+    // landed in the new session (established alone is the
+    // new session's gate, not this view's).
+    if (![GPInputGate gpIsOwner:_gpControllerSupport]
+        || ![GPInputGate gpIsEstablished]) {
         return NO; // Review-15 A5: momentary pair, see above
     }
     NSString *source = [NSString stringWithFormat:@"textfield:%p", self];
@@ -1525,7 +1538,14 @@ static void gpSendModifierKeys(char modifier, int action) {
 
 // Review-11 A-L3: the actual keystroke, callable inline by a
 // caller already running on the serial key queue.
-- (void)gpSendKeyEventInline:(struct KeyEvent)event {
+// Review-25: bound to the gate generation captured when the
+// keystroke was queued — a swap/close while it waited (or
+// between the modifier and main downs) rejects the downs
+// instead of landing them in the new session. The ups
+// always run; after a swap they no-op against the typed
+// sources the claim/establishment/cleanup dropped.
+- (void)gpSendKeyEventInline:(struct KeyEvent)event
+              gateGeneration:(NSUInteger)gpGateGeneration {
     // Review-11 A-L6: keycode 0 is "no mapping" (several
     // keyCommands charset characters translate to it, as does
     // a specialCharPressed: dict miss) — never send it, and
@@ -1545,20 +1565,35 @@ static void gpSendModifierKeys(char modifier, int action) {
     }
     // When we want to send a modified key (like uppercase letters) we need to send the
     // modifier ("shift") seperately from the key itself.
-    gpSendModifierKeys(event.modifier, KEY_ACTION_DOWN);
-    [GPInputGate gpKey:(short)event.keycode down:YES modifier:event.modifier
-        nonNormalized:YES source:@"typed"]; // Review-14 A-F1/F7
+    if (!gpSendModifierKeys(event.modifier, KEY_ACTION_DOWN, gpGateGeneration)) {
+        gpSendModifierKeys(event.modifier, KEY_ACTION_UP, gpGateGeneration);
+        return; // Review-25: stale generation, see above
+    }
+    if (![GPInputGate gpKey:(short)event.keycode down:YES modifier:event.modifier
+        nonNormalized:YES source:@"typed"
+        onlyIfGeneration:gpGateGeneration]) { // Review-14 A-F1/F7
+        gpSendModifierKeys(event.modifier, KEY_ACTION_UP, gpGateGeneration);
+        return;
+    }
     usleep(50 * 1000);
     [GPInputGate gpKey:(short)event.keycode down:NO modifier:event.modifier
         nonNormalized:YES source:@"typed"];
-    gpSendModifierKeys(event.modifier, KEY_ACTION_UP);
+    gpSendModifierKeys(event.modifier, KEY_ACTION_UP, gpGateGeneration);
 }
 
 - (void)onKeyboardPressed:(UITextField *)textField {
+    // Review-25: owner only, and capture the gate generation
+    // now (queue time) — capturing it inside the block
+    // would bind a stale keystroke to the new session.
+    if (![GPInputGate gpIsOwner:_gpControllerSupport]) {
+        textField.text = @"0";
+        return;
+    }
     NSString* inputText = textField.text;
     // Review-4 A-L4: serial queue + session generation (see the
     // queue's comment at the top of the file).
     NSUInteger gpGeneration = [StreamView gpCurrentKeyGeneration];
+    NSUInteger gpGateGeneration = [GPInputGate gpGeneration];
     dispatch_async([StreamView gpKeyQueue], ^{
         if (gpGeneration != [StreamView gpCurrentKeyGeneration]
             || ![GPInputGate gpIsEstablished]) {
@@ -1566,7 +1601,10 @@ static void gpSendModifierKeys(char modifier, int action) {
         }
         // If the text became empty, we know the user pressed the backspace key.
         if ([inputText isEqual:@""]) {
-            [GPInputGate gpKey:0x08 down:YES modifier:0 nonNormalized:NO source:@"typed"];
+            if (![GPInputGate gpKey:0x08 down:YES modifier:0 nonNormalized:NO
+                             source:@"typed" onlyIfGeneration:gpGateGeneration]) {
+                return; // Review-25: stale generation
+            }
             usleep(50 * 1000);
             [GPInputGate gpKey:0x08 down:NO modifier:0 nonNormalized:NO source:@"typed"];
         } else {
@@ -1583,9 +1621,9 @@ static void gpSendModifierKeys(char modifier, int action) {
                     NSString *clean = [[inputText substringFromIndex:1]
                         stringByReplacingOccurrencesOfString:@"\0" withString:@""];
                     NSData *utf8 = [clean dataUsingEncoding:NSUTF8StringEncoding];
-                    if (utf8.length > 0) {
-                        LiSendUtf8TextEvent([utf8 bytes], (int)utf8.length);
-                    }
+                    // Review-25: through the gate, generation-bound.
+                    [GPInputGate gpSendUtf8Text:utf8
+                             onlyIfGeneration:gpGateGeneration];
                     return;
                 }
             }
@@ -1603,7 +1641,7 @@ static void gpSendModifierKeys(char modifier, int action) {
                 }
                 struct KeyEvent event = [KeyboardSupport translateKeyEvent:[inputText characterAtIndex:i] withModifierFlags:0];
                 assert(event.keycode != 0);
-                [self gpSendKeyEventInline:event];
+                [self gpSendKeyEventInline:event gateGeneration:gpGateGeneration];
             }
         }
     });
@@ -1627,7 +1665,10 @@ static void gpSendModifierKeys(char modifier, int action) {
 // the serial keystroke queue (Review-4 A-L4) so characters can
 // never arrive out of order or bleed into the next session.
 - (void)pasteText:(NSString *)text {
-    if (text.length == 0) {
+    // Review-25: owner only (a superseded view's paste must
+    // not land in the new session).
+    if (text.length == 0
+        || ![GPInputGate gpIsOwner:_gpControllerSupport]) {
         return;
     }
     NSString *normalized = [[[text stringByReplacingOccurrencesOfString:@"\r\n" withString:@"\n"]
@@ -1641,6 +1682,9 @@ static void gpSendModifierKeys(char modifier, int action) {
         normalized = [normalized substringToIndex:gpCut];
     }
     NSUInteger gpGeneration = [StreamView gpCurrentKeyGeneration];
+    // Review-25: gate generation at queue time (see
+    // onKeyboardPressed:).
+    NSUInteger gpGateGeneration = [GPInputGate gpGeneration];
     dispatch_async([StreamView gpKeyQueue], ^{
         if (gpGeneration != [StreamView gpCurrentKeyGeneration]
             || ![GPInputGate gpIsEstablished]) {
@@ -1661,10 +1705,10 @@ static void gpSendModifierKeys(char modifier, int action) {
         }
         if (!sendAsKeys) {
             NSData *utf8 = [normalized dataUsingEncoding:NSUTF8StringEncoding];
-            if (utf8.length == 0) {
-                return;
-            }
-            LiSendUtf8TextEvent([utf8 bytes], (int)utf8.length); // Review-14 A-F8
+            // Review-14 A-F8 / Review-25: through the gate,
+            // generation-bound.
+            [GPInputGate gpSendUtf8Text:utf8
+                     onlyIfGeneration:gpGateGeneration];
             return;
         }
         for (NSUInteger i = 0; i < normalized.length; i++) {
@@ -1686,13 +1730,10 @@ static void gpSendModifierKeys(char modifier, int action) {
             else {
                 event = [KeyboardSupport translateKeyEvent:c withModifierFlags:0];
             }
-            gpSendModifierKeys(event.modifier, KEY_ACTION_DOWN);
-            [GPInputGate gpKey:(short)event.keycode down:YES modifier:event.modifier
-                nonNormalized:YES source:@"typed"];
-            usleep(50 * 1000);
-            [GPInputGate gpKey:(short)event.keycode down:NO modifier:event.modifier
-                nonNormalized:YES source:@"typed"];
-            gpSendModifierKeys(event.modifier, KEY_ACTION_UP);
+            // Review-25: the shared inline pair, generation-
+            // bound — a swap mid-paste rejects the remaining
+            // downs even if the checks above raced it.
+            [self gpSendKeyEventInline:event gateGeneration:gpGateGeneration];
         }
     });
 }
@@ -1717,14 +1758,18 @@ static void gpSendModifierKeys(char modifier, int action) {
 
 - (void)sendLowLevelEvent:(struct KeyEvent)event generation:(NSUInteger)gpGeneration {
     // Review-11 A-L6: skip unmapped keys before queueing.
-    if (event.keycode == 0) {
+    // Review-25: owner only, gate generation captured at
+    // queue time (see onKeyboardPressed:).
+    if (event.keycode == 0
+        || ![GPInputGate gpIsOwner:_gpControllerSupport]) {
         return;
     }
+    NSUInteger gpGateGeneration = [GPInputGate gpGeneration];
     dispatch_async([StreamView gpKeyQueue], ^{
         if (gpGeneration != [StreamView gpCurrentKeyGeneration]) {
             return;
         }
-        [self gpSendKeyEventInline:event];
+        [self gpSendKeyEventInline:event gateGeneration:gpGateGeneration];
     });
 }
 
@@ -1734,7 +1779,12 @@ static void gpSendModifierKeys(char modifier, int action) {
 
 - (NSArray<UIKeyCommand *> *)keyCommands
 {
-    NSString *charset = @"qwertyuiopasdfghjklzxcvbnm1234567890\t§[]\\'\"/.,`<>-´ç+`¡'º;ñ= ";
+    // Review-25: only characters translateKeyEvent: maps
+    // to a keycode. The old charset also registered
+    // § ´ ç ¡ º ñ, which translated to keycode 0 and were
+    // dropped in sendLowLevelEvent: — dead key commands
+    // intercepting those keys for nothing.
+    NSString *charset = @"qwertyuiopasdfghjklzxcvbnm1234567890\t[]\\'\"/.,`<>-+`';= ";
     
     NSMutableArray<UIKeyCommand *> * commands = [NSMutableArray<UIKeyCommand *> array];
     dictCodes = [[NSDictionary alloc] initWithObjectsAndKeys: [NSNumber numberWithInt: 0x0d], @"\r", [NSNumber numberWithInt: 0x08], @"\b", [NSNumber numberWithInt: 0x1b], UIKeyInputEscape, [NSNumber numberWithInt: 0x28], UIKeyInputDownArrow, [NSNumber numberWithInt: 0x26], UIKeyInputUpArrow, [NSNumber numberWithInt: 0x25], UIKeyInputLeftArrow, [NSNumber numberWithInt: 0x27], UIKeyInputRightArrow, nil];

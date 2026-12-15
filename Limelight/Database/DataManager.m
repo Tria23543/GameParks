@@ -65,24 +65,37 @@ static NSSet<NSString*> *GPLocalAddressKeysForAdoption(
     }
     return keys;
 }
-static BOOL GPLegacyRecordMatchesHost(Host *record,
-                                      TemporaryHost *host) {
+// Adoption evidence strength: 3 = same pinned cert,
+// 2 = same valid MAC, 1 = same name + shared local
+// address, 0 = no adoption. Identity CONFLICTS veto
+// weaker evidence: a record pinned to a different cert
+// is a different pairing identity however well its
+// MAC/name/address match (cloned MAC, reused DHCP
+// address, generic hostname), and a record carrying a
+// different valid MAC is a different NIC however well
+// its name+local address match. The two deliberate
+// exceptions: a cert match adopts despite a MAC change
+// (NIC replaced, same pinned identity), and a MAC match
+// adopts despite a name change (PC renamed) — neither
+// exception can cross a cert conflict.
+static NSInteger GPLegacyMatchEvidence(Host *record,
+                                       TemporaryHost *host) {
     if (record.uuid.length > 0) {
-        return NO; // only UUID-less legacy records adopt
+        return 0; // only UUID-less legacy records adopt
     }
-    if (record.serverCert.length > 0 && host.serverCert.length > 0
-        && [record.serverCert isEqualToData:host.serverCert]) {
-        return YES;
+    if (record.serverCert.length > 0 && host.serverCert.length > 0) {
+        return [record.serverCert isEqualToData:host.serverCert]
+            ? 3 : 0;
     }
     NSString *recordMAC = GPNormalisedMACForAdoption(record.mac);
     NSString *hostMAC = GPNormalisedMACForAdoption(host.mac);
-    if (recordMAC != nil && [recordMAC isEqualToString:hostMAC]) {
-        return YES;
+    if (recordMAC != nil && hostMAC != nil) {
+        return [recordMAC isEqualToString:hostMAC] ? 2 : 0;
     }
     if (record.name.length == 0 || host.name.length == 0
         || [record.name caseInsensitiveCompare:host.name]
                != NSOrderedSame) {
-        return NO;
+        return 0;
     }
     // Local evidence only: address/local/ipv6 fields that
     // rank local-scope (never externalAddress, never a
@@ -96,7 +109,11 @@ static BOOL GPLegacyRecordMatchesHost(Host *record,
     [hostAddresses addObjectsFromArray:host.gpLocalAddressCandidates ?: @[]];
     NSSet<NSString*> *hostKeys =
         GPLocalAddressKeysForAdoption(hostAddresses);
-    return [recordKeys intersectsSet:hostKeys];
+    return [recordKeys intersectsSet:hostKeys] ? 1 : 0;
+}
+static BOOL GPLegacyRecordMatchesHost(Host *record,
+                                      TemporaryHost *host) {
+    return GPLegacyMatchEvidence(record, host) > 0;
 }
 // Best-record score for duplicate/legacy merge: the keeper
 // is the record carrying the most irreplaceable state
@@ -113,9 +130,16 @@ static NSInteger GPHostRecordScore(Host *record) {
         [Utils gpLocalRankForAddressPortString:record.localAddress ?: @""];
     if ((rank >= 0 && rank <= 2) || (rank >= 4 && rank <= 6)) score += 5;
     if (record.name.length > 0) score += 2;
-    if (record.address.length > 0) score += 1;
-    if (record.externalAddress.length > 0) score += 1;
-    if (record.ipv6Address.length > 0) score += 1;
+    // Only validated addresses count: junk/wrong-scope
+    // values are cleared on merge, so they must not make
+    // a shell record outscore the record carrying the
+    // usable address.
+    if ([TemporaryHost gpValidatedAddress:record.address
+                                 forField:@"address"] != nil) score += 1;
+    if ([TemporaryHost gpValidatedAddress:record.externalAddress
+                                 forField:@"externalAddress"] != nil) score += 1;
+    if ([TemporaryHost gpValidatedAddress:record.ipv6Address
+                                 forField:@"ipv6Address"] != nil) score += 1;
     return score;
 }
 // Merge a duplicate record's apps into the keeper before
@@ -148,6 +172,101 @@ static void GPMergeDuplicateApps(Host *duplicate, Host *keeper,
         }
     }
 }
+// Merge a record's pinned cert + paired state into the
+// temporary host. Paired state belongs to the cert it was
+// paired under: it merges when the host adopts that cert
+// or already carries the same cert — never onto a
+// different cert. Every duplicate must be offered, not
+// just the one that supplied the cert: the best-scored
+// duplicate may carry the cert unpaired while a lesser
+// duplicate carries the same cert paired, and stopping
+// at the cert donor lost the pairing. allowPairedUpgrade
+// is NO when the host arrived carrying its cert with an
+// authoritative Unpaired from the server (PairStatus 0):
+// a stale duplicate must not resurrect a revoked pairing.
+// A certless host's Unpaired is not authoritative —
+// populateHost: computes it without a pinned cert.
+static void GPMergeRecordCertAndPairState(Host *record,
+                                          TemporaryHost *host,
+                                          BOOL allowPairedUpgrade) {
+    if (record.serverCert.length == 0) {
+        return;
+    }
+    if (host.serverCert.length == 0) {
+        host.serverCert = record.serverCert;
+        if ([record.pairState intValue] == PairStatePaired) {
+            host.pairState = PairStatePaired;
+        }
+    } else if ([host.serverCert isEqualToData:record.serverCert]
+               && [record.pairState intValue] == PairStatePaired
+               && allowPairedUpgrade) {
+        host.pairState = PairStatePaired;
+    }
+}
+// Record-to-record form for getHosts duplicate merge:
+// both sides are stored state (no fresh server verdict),
+// so paired under the same/adopted cert always survives;
+// the next poll's PairStatus corrects it if revoked.
+static void GPMergeDuplicateCertAndPairState(Host *duplicate,
+                                             Host *keeper) {
+    if (duplicate.serverCert.length == 0) {
+        return;
+    }
+    if (keeper.serverCert.length == 0) {
+        keeper.serverCert = duplicate.serverCert;
+        if ([duplicate.pairState intValue] == PairStatePaired) {
+            keeper.pairState = @(PairStatePaired);
+        }
+    } else if ([keeper.serverCert isEqualToData:duplicate.serverCert]
+               && [duplicate.pairState intValue] == PairStatePaired) {
+        keeper.pairState = @(PairStatePaired);
+    }
+}
+// Validated address merge: a valid current value wins
+// (in repaired form); a junk/wrong-scope current value
+// is treated as empty so a duplicate's valid address can
+// replace it (and clears if none does); a junk/wrong-
+// scope incoming value never merges, leaving the field
+// empty for the next duplicate instead of blocking it
+// with junk. Raw copying merged "(null):47989", private
+// external addresses and special-range locals straight
+// past every scope check the producers apply.
+static NSString *GPMergedAddressValue(NSString *current,
+                                      NSString *field,
+                                      NSString *incoming) {
+    NSString *currentValidated =
+        [TemporaryHost gpValidatedAddress:current forField:field];
+    if (currentValidated != nil) {
+        return currentValidated;
+    }
+    return [TemporaryHost gpValidatedAddress:incoming forField:field];
+}
+// Host form: an explicitly cleared field (marker, or an
+// empty-string value) is never merged back from a
+// duplicate — the clear may be a pruned stale address a
+// duplicate still carries. The empty-string form is
+// converted to a marker so later duplicates in the same
+// merge stay blocked too.
+static void GPMergeRecordAddressIntoHost(TemporaryHost *host,
+                                         NSString *field,
+                                         NSString *incoming) {
+    NSString *current = [host valueForKey:field];
+    if (current.length == 0
+        && (current != nil
+            || [host.gpClearedAddressFields containsObject:field])) {
+        if (current != nil) {
+            NSMutableSet<NSString*> *cleared = [NSMutableSet
+                setWithSet:host.gpClearedAddressFields ?: [NSSet set]];
+            [cleared addObject:field];
+            host.gpClearedAddressFields = [cleared copy];
+            [host setValue:nil forKey:field];
+        }
+        return;
+    }
+    [host setValue:GPMergedAddressValue(current, field, incoming)
+            forKey:field];
+}
+
 // Exact-remove matcher for a UUID-less host: every identity
 // field both sides carry must agree (no conflicting cert/
 // MAC/name), and at least one strong field must actually
@@ -318,16 +437,30 @@ static NSInteger GPExactLegacyMatchScore(Host *record,
             parent = [[Host alloc] initWithEntity:entity insertIntoManagedObjectContext:self->_managedObjectContext];
         }
         
+        // Fields repopulated since they were cleared lose
+        // their cleared markers before any merge decision.
+        [host gpPruneClearedAddressFieldsForRepopulatedFields];
+        // Paired-state upgrade authority (see
+        // GPMergeRecordCertAndPairState): only a host that
+        // arrived certless, or with no pair verdict yet,
+        // may be upgraded by a stored duplicate.
+        BOOL allowPairedUpgrade = host.serverCert.length == 0
+            || host.pairState == PairStateUnknown;
+
         // Review-13 B-L5: delete duplicate records for this
         // UUID — display dedupe left them in the store to
         // resurface (stale cert/addresses) on a later fetch.
         // Review-23 B6: matching UUID-less legacy records
         // other than the adopted one are duplicates of the
-        // same PC and go too. Merge best-first before
-        // deleting: a duplicate may be the only record
-        // carrying the pinned cert, paired state, valid MAC,
-        // addresses or apps, and deleting it unmerged lost
-        // exactly the state adoption exists to preserve.
+        // same PC and go too. Merge strongest-evidence
+        // first, then best-record score, before deleting:
+        // a duplicate may be the only record carrying the
+        // pinned cert, paired state, valid MAC, addresses
+        // or apps, and deleting it unmerged lost exactly
+        // the state adoption exists to preserve. Evidence
+        // outranks score — a name+local match stuffed with
+        // apps must not supply the cert ahead of the
+        // cert-matching record.
         NSMutableArray<Host*> *duplicates = [NSMutableArray array];
         for (Host* record in hostRecords) {
             if (record != parent
@@ -338,6 +471,12 @@ static NSInteger GPExactLegacyMatchScore(Host *record,
         }
         [duplicates sortUsingComparator:
             ^NSComparisonResult(Host *a, Host *b) {
+                NSInteger ea = a.uuid.length > 0 ? 4
+                    : GPLegacyMatchEvidence(a, host);
+                NSInteger eb = b.uuid.length > 0 ? 4
+                    : GPLegacyMatchEvidence(b, host);
+                if (ea != eb) return ea > eb ? NSOrderedAscending
+                                             : NSOrderedDescending;
                 NSInteger sa = GPHostRecordScore(a);
                 NSInteger sb = GPHostRecordScore(b);
                 if (sa != sb) return sa > sb ? NSOrderedAscending
@@ -345,57 +484,83 @@ static NSInteger GPExactLegacyMatchScore(Host *record,
                 return [[[[a objectID] URIRepresentation] absoluteString]
                     compare:[[[b objectID] URIRepresentation] absoluteString]];
             }];
-        for (Host* record in duplicates) {
-            if (host.serverCert.length == 0
-                && record.serverCert.length > 0) {
-                host.serverCert = record.serverCert;
-                if ([record.pairState intValue] == PairStatePaired) {
-                    host.pairState = PairStatePaired;
-                }
-            }
-            if (GPNormalisedMACForAdoption(host.mac) == nil
-                && GPNormalisedMACForAdoption(record.mac) != nil) {
-                host.mac = record.mac;
-            }
-            // Never merge back a field this host explicitly
-            // cleared (pruned junk) from a duplicate.
-            if (host.address.length == 0
-                && ![host.gpClearedAddressFields containsObject:@"address"]) {
-                host.address = record.address;
-            }
-            if (host.localAddress.length == 0
-                && ![host.gpClearedAddressFields containsObject:@"localAddress"]) {
-                host.localAddress = record.localAddress;
-            }
-            if (host.externalAddress.length == 0
-                && ![host.gpClearedAddressFields containsObject:@"externalAddress"]) {
-                host.externalAddress = record.externalAddress;
-            }
-            if (host.ipv6Address.length == 0
-                && ![host.gpClearedAddressFields containsObject:@"ipv6Address"]) {
-                host.ipv6Address = record.ipv6Address;
-            }
-            GPMergeDuplicateApps(record, parent,
-                                 self->_managedObjectContext);
-            [self->_managedObjectContext deleteObject:record];
-        }
         // Adopting/keeping a record preserves what only it
         // knows — the pinned cert and paired state a fresh
         // rediscovery does not carry (its pairState was
         // computed without a cert), and the MAC. Without
         // this, propagateChanges overwrote pairState with
-        // Unpaired (it always writes pairState).
-        if (host.serverCert.length == 0
-            && parent.serverCert.length > 0) {
-            host.serverCert = parent.serverCert;
-            if ([parent.pairState intValue] == PairStatePaired) {
-                host.pairState = PairStatePaired;
-            }
-        }
+        // Unpaired (it always writes pairState). The parent
+        // is the keeper identity, so it merges first: a
+        // legacy duplicate pinned to a different cert than
+        // the parent's is then recognisable as a conflict
+        // below instead of supplying the cert itself.
+        GPMergeRecordCertAndPairState(parent, host,
+                                      allowPairedUpgrade);
         if (GPNormalisedMACForAdoption(host.mac) == nil
             && GPNormalisedMACForAdoption(parent.mac) != nil) {
             host.mac = parent.mac;
         }
+        if (host.name.length == 0 && parent.name.length > 0) {
+            host.name = parent.name;
+        }
+        // Keeper addresses before duplicates', validated
+        // the same way: a duplicate's stale address must
+        // not overwrite the parent's valid one via the
+        // host, and a junk parent address clears/fills
+        // instead of persisting through propagate.
+        GPMergeRecordAddressIntoHost(host, @"address",
+                                     parent.address);
+        GPMergeRecordAddressIntoHost(host, @"localAddress",
+                                     parent.localAddress);
+        GPMergeRecordAddressIntoHost(host, @"externalAddress",
+                                     parent.externalAddress);
+        GPMergeRecordAddressIntoHost(host, @"ipv6Address",
+                                     parent.ipv6Address);
+        for (Host* record in duplicates) {
+            // Identity conflict: a legacy record pinned to
+            // a different cert than the one this host now
+            // carries (from the parent or a stronger-
+            // evidence duplicate) matched only on weaker
+            // evidence against the certless host. It may be
+            // another PC (cloned MAC, reused address) —
+            // neither merge nor delete it; it stays for the
+            // user to remove explicitly. Same-UUID records
+            // are the same identity by definition and still
+            // merge/delete, cert conflict notwithstanding
+            // (reinstall), but their paired state never
+            // lands on a different cert (helper enforces).
+            if (record.uuid.length == 0
+                && record.serverCert.length > 0
+                && host.serverCert.length > 0
+                && ![record.serverCert isEqualToData:host.serverCert]) {
+                continue;
+            }
+            GPMergeRecordCertAndPairState(record, host,
+                                          allowPairedUpgrade);
+            if (GPNormalisedMACForAdoption(host.mac) == nil
+                && GPNormalisedMACForAdoption(record.mac) != nil) {
+                host.mac = record.mac;
+            }
+            if (host.name.length == 0 && record.name.length > 0) {
+                host.name = record.name;
+            }
+            // Validated merge only, and never merge back a
+            // field this host explicitly cleared.
+            GPMergeRecordAddressIntoHost(host, @"address",
+                                         record.address);
+            GPMergeRecordAddressIntoHost(host, @"localAddress",
+                                         record.localAddress);
+            GPMergeRecordAddressIntoHost(host, @"externalAddress",
+                                         record.externalAddress);
+            GPMergeRecordAddressIntoHost(host, @"ipv6Address",
+                                         record.ipv6Address);
+            GPMergeDuplicateApps(record, parent,
+                                 self->_managedObjectContext);
+            [self->_managedObjectContext deleteObject:record];
+        }
+        // Merged addresses repopulate fields; any marker
+        // that survived beside a now-valid value is stale.
+        [host gpPruneClearedAddressFieldsForRepopulatedFields];
         // Push changes from the temp host to the persistent one
         [host propagateChangesToParent:parent];
 
@@ -613,42 +778,81 @@ static NSInteger GPExactLegacyMatchScore(Host *record,
                 keeperByUUID[host.uuid] = host;
             }
         }
-        BOOL deletedDuplicate = NO;
+        BOOL storeChanged = NO;
+        // Two passes: merge/delete duplicates first, then
+        // snapshot keepers. One pass created the keeper's
+        // TemporaryHost before later duplicates merged
+        // into it whenever the keeper sorted first, so the
+        // merged cert/paired state/addresses/apps never
+        // reached the displayed host that launch.
         for (Host* host in hosts) {
             if (host.uuid.length > 0
                 && keeperByUUID[host.uuid] != host) {
                 Host *keeper = keeperByUUID[host.uuid];
-                if (keeper.serverCert.length == 0
-                    && host.serverCert.length > 0) {
-                    keeper.serverCert = host.serverCert;
-                    if ([host.pairState intValue] == PairStatePaired) {
-                        keeper.pairState = @(PairStatePaired);
-                    }
-                }
+                // Every duplicate is offered: paired state
+                // under the keeper's cert may sit on a
+                // duplicate that did not supply the cert.
+                GPMergeDuplicateCertAndPairState(host, keeper);
                 if (GPNormalisedMACForAdoption(keeper.mac) == nil
                     && GPNormalisedMACForAdoption(host.mac) != nil) {
                     keeper.mac = host.mac;
                 }
-                if (keeper.address.length == 0) keeper.address = host.address;
-                if (keeper.localAddress.length == 0) {
-                    keeper.localAddress = host.localAddress;
-                }
-                if (keeper.externalAddress.length == 0) {
-                    keeper.externalAddress = host.externalAddress;
-                }
-                if (keeper.ipv6Address.length == 0) {
-                    keeper.ipv6Address = host.ipv6Address;
-                }
+                // Validated merge: junk/wrong-scope keeper
+                // values are replaced or cleared, junk
+                // duplicate values never merge.
+                keeper.address = GPMergedAddressValue(
+                    keeper.address, @"address", host.address);
+                keeper.localAddress = GPMergedAddressValue(
+                    keeper.localAddress, @"localAddress",
+                    host.localAddress);
+                keeper.externalAddress = GPMergedAddressValue(
+                    keeper.externalAddress, @"externalAddress",
+                    host.externalAddress);
+                keeper.ipv6Address = GPMergedAddressValue(
+                    keeper.ipv6Address, @"ipv6Address",
+                    host.ipv6Address);
                 if (keeper.name.length == 0) keeper.name = host.name;
                 GPMergeDuplicateApps(host, keeper,
                                      self->_managedObjectContext);
                 [self->_managedObjectContext deleteObject:host];
-                deletedDuplicate = YES;
-                continue;
+                storeChanged = YES;
+            }
+        }
+        for (Host* host in hosts) {
+            if (host.uuid.length > 0
+                && keeperByUUID[host.uuid] != host) {
+                continue; // merged + deleted above
+            }
+            // Repair the kept record itself in the store:
+            // junk/wrong-scope stored addresses (a private
+            // externalAddress above all) clear here instead
+            // of resurrecting through every later merge,
+            // and bare-IPv6/zoned forms persist repaired.
+            NSString *repairedAddress = GPMergedAddressValue(
+                host.address, @"address", nil);
+            NSString *repairedLocal = GPMergedAddressValue(
+                host.localAddress, @"localAddress", nil);
+            NSString *repairedExternal = GPMergedAddressValue(
+                host.externalAddress, @"externalAddress", nil);
+            NSString *repairedIPv6 = GPMergedAddressValue(
+                host.ipv6Address, @"ipv6Address", nil);
+            if ((repairedAddress != host.address
+                    && ![repairedAddress isEqual:host.address])
+                || (repairedLocal != host.localAddress
+                    && ![repairedLocal isEqual:host.localAddress])
+                || (repairedExternal != host.externalAddress
+                    && ![repairedExternal isEqual:host.externalAddress])
+                || (repairedIPv6 != host.ipv6Address
+                    && ![repairedIPv6 isEqual:host.ipv6Address])) {
+                host.address = repairedAddress;
+                host.localAddress = repairedLocal;
+                host.externalAddress = repairedExternal;
+                host.ipv6Address = repairedIPv6;
+                storeChanged = YES;
             }
             [tempHosts addObject:[[TemporaryHost alloc] initFromHost:host]];
         }
-        if (deletedDuplicate) {
+        if (storeChanged) {
             [self saveData];
         }
     }];
@@ -678,12 +882,21 @@ static NSInteger GPExactLegacyMatchScore(Host *record,
     }
     // Review-23 B6: no UUID record — adopt a matching
     // UUID-less legacy record instead of creating a second
-    // record beside it (see GPLegacyRecordMatchesHost).
+    // record beside it (see GPLegacyMatchEvidence).
+    // Strongest evidence wins over best-record score: a
+    // name+local record stuffed with apps must not be
+    // adopted (and given this UUID) ahead of the record
+    // carrying the same pinned cert.
+    NSInteger bestEvidence = 0;
     for (Host* host in hosts) {
-        if (GPLegacyRecordMatchesHost(host, tempHost)
-            && (best == nil
-                || GPHostRecordScore(host) > GPHostRecordScore(best))) {
+        NSInteger evidence = GPLegacyMatchEvidence(host, tempHost);
+        if (evidence > 0
+            && (best == nil || evidence > bestEvidence
+                || (evidence == bestEvidence
+                    && GPHostRecordScore(host)
+                           > GPHostRecordScore(best)))) {
             best = host;
+            bestEvidence = evidence;
         }
     }
     return best;

@@ -64,7 +64,10 @@ static NSUInteger gpRelativeCursorMoveGeneration;
 // Review-24: key sources whose release is parked until
 // every mouse button is up (see
 // gpReleaseKeySourceWhenMouseIdle: in the header).
-static NSMutableSet<NSString *> *gpPendingKeyReleaseSources;
+// Review-25: source -> snapshot of the key identities held
+// when parked (per-key, not per-source).
+static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
+    *gpPendingKeyReleasesBySource;
 
 + (void)gpEnsureStorage {
     if (gpMouseMasksBySource == nil) {
@@ -74,7 +77,7 @@ static NSMutableSet<NSString *> *gpPendingKeyReleaseSources;
         gpSentKeys = [NSMutableSet set];
         gpKeyOrder = [NSMutableArray array];
         gpToolbarOwnersBySource = [NSMutableDictionary dictionary];
-        gpPendingKeyReleaseSources = [NSMutableSet set];
+        gpPendingKeyReleasesBySource = [NSMutableDictionary dictionary];
     }
 }
 // Review-24: drop one key source's held keys without
@@ -83,7 +86,7 @@ static NSMutableSet<NSString *> *gpPendingKeyReleaseSources;
 // holds keeps its spec/order — only this source's hold goes.
 // Caller holds the gate lock.
 + (void)gpDropKeySourceLocked:(NSString *)source {
-    [gpPendingKeyReleaseSources removeObject:source];
+    [gpPendingKeyReleasesBySource removeObjectForKey:source];
     NSSet<NSNumber *> *held = [gpKeysBySource[source] copy];
     [gpKeysBySource removeObjectForKey:source];
     for (NSNumber *identity in held) {
@@ -91,6 +94,18 @@ static NSMutableSet<NSString *> *gpPendingKeyReleaseSources;
             [gpKeySpecs removeObjectForKey:identity];
             [gpSentKeys removeObject:identity];
             [gpKeyOrder removeObject:identity];
+        }
+    }
+}
+// Review-25: momentary typed/paste/textfield pairs belong
+// to the session that queued them and must never replay
+// into a later one. Caller holds the gate lock.
++ (void)gpDropMomentaryKeySourcesLocked {
+    [self gpDropKeySourceLocked:@"typed"];
+    [self gpDropKeySourceLocked:@"typed-modifier"];
+    for (NSString *source in [gpKeysBySource allKeys]) {
+        if ([source hasPrefix:@"textfield:"]) {
+            [self gpDropKeySourceLocked:source];
         }
     }
 }
@@ -114,6 +129,15 @@ static NSMutableSet<NSString *> *gpPendingKeyReleaseSources;
                 [self gpDropKeySourceLocked:source];
             }
         }
+        // Review-25: typed/paste keystrokes are momentary
+        // pairs belonging to the superseded session, unlike
+        // the device-stable held sources above. One in
+        // flight across the swap (down sent, 50 ms sleep,
+        // up pending) used to stay recorded as held and
+        // replay into the new session at establishment.
+        // Drop them between sessions; the in-flight up
+        // then no-ops (Review-15 A5).
+        [self gpDropMomentaryKeySourcesLocked];
         gpGateOwner = owner;
         gpGateEstablished = NO;
         gpGateGeneration += 1;
@@ -152,6 +176,16 @@ static NSMutableSet<NSString *> *gpPendingKeyReleaseSources;
             [self gpEnsureStorage];
             gpSentMouseMask = 0;
             [gpSentKeys removeAllObjects];
+            if (established) {
+                // Review-25: a typed/paste pair that recorded
+                // its down between the claim and establishment
+                // (in flight across the swap) must not replay
+                // below — momentary keystrokes never replay.
+                // Transition only: a repeat established:YES in
+                // the same period must not drop a live pair
+                // whose down this host was already sent.
+                [self gpDropMomentaryKeySourcesLocked];
+            }
         }
         if (established) {
             [self gpReplayHeldInputLocked]; // idempotent (A2)
@@ -173,13 +207,28 @@ static NSMutableSet<NSString *> *gpPendingKeyReleaseSources;
 // (@synchronized is recursive) exactly as the sends above.
 + (void)gpFlushPendingKeyReleasesLocked {
     if ([self gpAnyMouseHeldLocked]
-        || gpPendingKeyReleaseSources.count == 0) {
+        || gpPendingKeyReleasesBySource.count == 0) {
         return;
     }
-    NSArray<NSString *> *sources = [gpPendingKeyReleaseSources allObjects];
-    [gpPendingKeyReleaseSources removeAllObjects];
-    for (NSString *source in sources) {
-        [self gpReleaseKeySource:source];
+    // Review-25: release only the parked snapshot, in
+    // global reverse press order. Releasing the whole
+    // source also dropped a toggle pressed after parking
+    // (its visible button still on); keys pressed after
+    // parking are not in the snapshot and stay held.
+    NSDictionary<NSString *, NSSet<NSNumber *> *> *parked =
+        [gpPendingKeyReleasesBySource copy];
+    [gpPendingKeyReleasesBySource removeAllObjects];
+    NSMutableArray<NSArray *> *plan = [NSMutableArray array];
+    for (NSNumber *identity in [gpKeyOrder reverseObjectEnumerator]) {
+        for (NSString *source in parked) {
+            if ([parked[source] containsObject:identity]) {
+                [plan addObject:@[identity, source]];
+            }
+        }
+    }
+    for (NSArray *pair in plan) {
+        [self gpKey:(short)[pair[0] intValue] down:NO modifier:0
+            nonNormalized:NO source:pair[1]];
     }
 }
 + (NSUInteger)gpMouseCountLocked:(int)button {
@@ -299,10 +348,19 @@ static NSMutableSet<NSString *> *gpPendingKeyReleaseSources;
         }
         if (down) {
             // Review-24: pressing again (keyboard reopened,
-            // toggle re-engaged) cancels a parked release of
-            // this source, or the mouse going idle would
-            // drop a key the visible toggle shows held.
-            [gpPendingKeyReleaseSources removeObject:source];
+            // toggle re-engaged) cancels a parked release, or
+            // the mouse going idle would drop a key the
+            // visible toggle shows held.
+            // Review-25: per key — pressing a DIFFERENT
+            // toggle while parked used to cancel the whole
+            // source's park, leaving the parked modifier
+            // held forever with its toggle reset.
+            NSMutableSet<NSNumber *> *parked =
+                gpPendingKeyReleasesBySource[source];
+            [parked removeObject:identity];
+            if (parked.count == 0) {
+                [gpPendingKeyReleasesBySource removeObjectForKey:source];
+            }
             if (before == 0) {
                 [gpKeyOrder addObject:identity]; // Review-22 A4
                 gpKeySpecs[identity] = @{@"keycode": @(keycode),
@@ -324,6 +382,14 @@ static NSMutableSet<NSString *> *gpPendingKeyReleaseSources;
             [keys removeObject:identity];
             if (keys.count == 0) {
                 [gpKeysBySource removeObjectForKey:source];
+            }
+            // Review-25: a manual release retires this key's
+            // parked snapshot entry too.
+            NSMutableSet<NSNumber *> *parked =
+                gpPendingKeyReleasesBySource[source];
+            [parked removeObject:identity];
+            if (parked.count == 0) {
+                [gpPendingKeyReleasesBySource removeObjectForKey:source];
             }
         }
         NSUInteger after = [self gpKeyCountLocked:identity];
@@ -350,11 +416,36 @@ static NSMutableSet<NSString *> *gpPendingKeyReleaseSources;
         }
     }
 }
++ (BOOL)gpKey:(short)keycode down:(BOOL)down modifier:(char)modifier
+    nonNormalized:(BOOL)nonNormalized source:(NSString *)source
+    onlyIfGeneration:(NSUInteger)generation {
+    // Review-25: see the header. The check and the send are
+    // one locked step, so a claim/close cannot slip between
+    // them; releases always go through (cleanup).
+    @synchronized ([GPInputGate class]) {
+        if (down && generation != gpGateGeneration) {
+            return NO;
+        }
+        [self gpKey:keycode down:down modifier:modifier
+            nonNormalized:nonNormalized source:source];
+        return YES;
+    }
+}
++ (BOOL)gpSendUtf8Text:(NSData *)utf8 onlyIfGeneration:(NSUInteger)generation {
+    @synchronized ([GPInputGate class]) {
+        if (!gpGateEstablished || generation != gpGateGeneration
+            || utf8.length == 0) {
+            return NO;
+        }
+        LiSendUtf8TextEvent([utf8 bytes], (int)utf8.length);
+        return YES;
+    }
+}
 + (void)gpReleaseKeySource:(NSString *)source {
     NSArray<NSNumber *> *keys;
     @synchronized ([GPInputGate class]) {
         [self gpEnsureStorage];
-        [gpPendingKeyReleaseSources removeObject:source ?: @""];
+        [gpPendingKeyReleasesBySource removeObjectForKey:source ?: @""];
         // Review-22 A4: unwind in reverse press order (main
         // key up before its modifiers), not set order.
         NSSet<NSNumber *> *held = gpKeysBySource[source ?: @""];
@@ -382,7 +473,7 @@ static NSMutableSet<NSString *> *gpPendingKeyReleaseSources;
         [self gpEnsureStorage];
         NSSet<NSString *> *wanted = [NSSet setWithArray:sources ?: @[]];
         for (NSString *source in wanted) {
-            [gpPendingKeyReleaseSources removeObject:source];
+            [gpPendingKeyReleasesBySource removeObjectForKey:source];
         }
         NSMutableArray<NSArray *> *pairs = [NSMutableArray array];
         for (NSNumber *identity in [gpKeyOrder reverseObjectEnumerator]) {
@@ -413,14 +504,25 @@ static NSMutableSet<NSString *> *gpPendingKeyReleaseSources;
         // the last button lifts. The keys stay held (and
         // replayable) until then, exactly like a toggle
         // the user has not switched off yet.
-        [gpPendingKeyReleaseSources addObject:source];
+        // Review-25: snapshot the keys held NOW (union with
+        // any earlier park of this source still pending).
+        NSSet<NSNumber *> *held = gpKeysBySource[source];
+        if (held.count > 0) {
+            NSMutableSet<NSNumber *> *parked =
+                gpPendingKeyReleasesBySource[source];
+            if (parked == nil) {
+                parked = [NSMutableSet set];
+                gpPendingKeyReleasesBySource[source] = parked;
+            }
+            [parked unionSet:held];
+        }
     }
 }
 + (void)gpClearPendingKeyReleasesForOwner:(id)owner {
     @synchronized ([GPInputGate class]) {
         [self gpEnsureStorage];
         if (owner != nil && gpGateOwner == owner) {
-            [gpPendingKeyReleaseSources removeAllObjects];
+            [gpPendingKeyReleasesBySource removeAllObjects];
         }
     }
 }
@@ -1882,7 +1984,17 @@ static NSMutableSet<NSString *> *gpPendingKeyReleaseSources;
             return assigned;
         }
     }
-    for (int i = 0; i < 4; i++) {
+    // Review-25: single-controller mode has exactly one
+    // player slot. Extra pads used to take slots 1-3 while
+    // the active mask stayed 0x1 and updateFinished: mapped
+    // every pad to player 0 — arrival/touch/battery went
+    // out under slots outside the mask, and each pad's
+    // full-state event overwrote the other's held input on
+    // player 0. Unassigned pads register no callbacks and
+    // are promoted when the slot frees (disconnect path),
+    // exactly like a fifth pad in multi-controller mode.
+    int gpSlotLimit = _multiController ? 4 : 1;
+    for (int i = 0; i < gpSlotLimit; i++) {
         if (!(_controllerNumbers & (1 << i))) {
             _controllerNumbers |= (1 << i);
             controller.playerIndex = i;
@@ -2307,6 +2419,15 @@ static NSMutableSet<NSString *> *gpPendingKeyReleaseSources;
 
 -(void) connectionEstablished
 {
+    // Review-25: a superseded stream's late establishment
+    // must not run against the new session — the gate's
+    // own set was owner-guarded, but the arrival resets /
+    // re-reports and held-state sends below were not, so
+    // the old instance re-announced its pads (and OSC)
+    // into the new host session.
+    if (![GPInputGate gpIsOwner:self]) {
+        return;
+    }
     _gpConnectionEstablished = YES;
     [GPInputGate gpSetEstablished:YES owner:self]; // Review-14 A-F1: replays held mouse/keys
     // Review-9 A-M2: this connection is a new host session
@@ -2480,6 +2601,18 @@ static NSMutableSet<NSString *> *gpPendingKeyReleaseSources;
     }
     [gpKeySources addObjectsFromArray:
         [GPInputGate gpToolbarKeySourcesForOwner:self]];
+    // Review-25: a typed/paste keystroke in flight at
+    // cleanup (down sent, up sleeping on the key queue)
+    // unwinds here too, in press order — otherwise it
+    // stayed recorded as held and replayed into the next
+    // session. Owner only: a superseded stream's cleanup
+    // must not release the new stream's live keystroke
+    // under the shared typed sources (its own were dropped
+    // at the new claim).
+    if ([GPInputGate gpIsOwner:self]) {
+        [gpKeySources addObject:@"typed"];
+        [gpKeySources addObject:@"typed-modifier"];
+    }
     [GPInputGate gpReleaseKeySources:gpKeySources];
 
     // Review-17 A1: close the gate last, after the touchpad

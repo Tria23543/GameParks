@@ -264,6 +264,22 @@ class GPBaseViewController: UIViewController, UIScrollViewDelegate {
                 let zoneAllowed = Set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
                 guard !zoneName.isEmpty, zoneName.count <= 16,
                       zoneName.allSatisfy({ zoneAllowed.contains($0) }) else { return false }
+                // Align with Utils' GPIsValidZoneName: an
+                // all-digit zone is a uint32 interface
+                // index, 1...UINT_MAX — "%0" names no
+                // interface and an overflowing numeric
+                // zone ("%4294967297") must not alias
+                // scope 1 downstream. (Address is already
+                // ASCII-only, so isNumber means 0-9 here;
+                // at most 16 digits fold into UInt64
+                // without overflowing.)
+                if zoneName.allSatisfy({ $0.isNumber }) {
+                    var scopeId: UInt64 = 0
+                    for digit in zoneName {
+                        scopeId = scopeId * 10 + UInt64(digit.wholeNumberValue ?? 0)
+                    }
+                    guard scopeId >= 1, scopeId <= UInt64(UInt32.max) else { return false }
+                }
                 literal = String(literal[..<zone])
             }
             var addr = in6_addr()

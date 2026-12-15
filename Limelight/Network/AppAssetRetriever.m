@@ -13,6 +13,7 @@
 #import "HttpRequest.h"
 #import "IdManager.h"
 #import <UIKit/UIKit.h>
+#import <ImageIO/ImageIO.h>
 
 @implementation AppAssetRetriever
 static const double RETRY_DELAY = 2; // seconds
@@ -60,7 +61,7 @@ static const int MAX_ATTEMPTS = 5;
         // data != nil test let a 0-byte 200 response be written as a
         // "cover" that no existence check would ever re-fetch.
         // Review-12 B-L10: bound the body — an unbounded 200
-        // was probed, rendered and written to disk as-is.
+        // was probed, validated and written to disk as-is.
         NSData *data = (appAssetResp.data.length > 0
                         && appAssetResp.data.length <= 16 * 1024 * 1024)
             ? appAssetResp.data : nil;
@@ -74,107 +75,123 @@ static const int MAX_ATTEMPTS = 5;
             // bytes that actually decode as an image may be
             // written as box art. A 200 HTML/XML error page or a
             // truncated body must never reach the disk cache.
-            UIImage *probe = [UIImage imageWithData:data];
-            // GP v2.7 (C-04): UIImage decoding is lazy and -size
-            // comes from the header, so the old probe let a
-            // header-valid truncated body pass. Force a real decode
-            // by rendering the probe into a bitmap context; a failed
-            // render means the body does not decode and must not be
-            // written.
-            // GP v2.8 (D-02): the render is capped like the display
-            // side (GPCatalog's B-11 cap, ~10 MP), so a hostile or
-            // corrupt header cannot force a huge allocation.
-            // GP v2.9 (E-02): the cap is applied by SCALING the
-            // render (below), not by rejecting the probe — v2.8
-            // rejected over-cap probes outright, but the display
-            // side downscales and shows the same art, so a large
-            // valid cover was refused here and re-downloaded on
-            // every trigger forever. Only zero/negative dimensions
-            // are still rejected (nothing can be drawn at all), as
-            // a transient OtherFailure, never DefinitiveNoArt.
-            // GP v2.8 (D-03): the probe draws into a raw CGContext
-            // over a zero-filled buffer (premultipliedLast, mirroring
-            // the display side) and scans the bytes afterwards:
-            // "decodable" means at least one non-zero byte appeared.
-            // The old UIGraphics probe could not detect a raster
-            // that decoded nothing — its opaque, pre-filled context
-            // always yielded an image. Composition: an opaque image
-            // always sets alpha bytes 0xFF, so all-black opaque art
-            // still passes; a fully transparent image scans all-zero
-            // and fails (accepted — it is invisible art, and the
-            // display side no longer deletes for an all-zero raster,
-            // D-04). The C-04 limit is unchanged: a truncated body
-            // rasterising partial non-blank pixels still passes.
+            // Validation is by ImageIO thumbnail, not by
+            // drawing the image itself: decoding is lazy and
+            // header dimensions alone would let a
+            // header-valid truncated body pass (GP v2.7
+            // C-04), but drawing a UIImage first forces a
+            // full-size raster — host-controlled
+            // dimensions, so even the old ~10 MP-capped
+            // draw (D-02/E-02/F-02) allocated ~40 MB and
+            // rasterised at that size just to prove the
+            // bytes decode, four retrievers at a time. A
+            // thumbnail capped at 512 px on its long side
+            // is downsampled as it decodes and never
+            // materialises the full raster (the same
+            // downsample-in-the-decoder route the display
+            // side takes in GPCatalog); the original bytes
+            // are still what is written below, at their
+            // original size, so a large valid cover is not
+            // refused for size. FromImageAlways ignores any
+            // embedded thumbnail (a valid embedded preview
+            // must not bless a corrupt main image) and
+            // ShouldCacheImmediately forces the decode here.
+            // GP v2.8 (D-03) semantics are kept on the
+            // thumbnail: it is drawn into a raw CGContext
+            // over a zero-filled buffer (premultipliedLast,
+            // mirroring the display side) and the bytes are
+            // scanned — "decodable" means at least one
+            // non-zero byte appeared. An opaque image always
+            // sets alpha bytes 0xFF, so all-black opaque art
+            // still passes; a fully transparent image scans
+            // all-zero and fails (accepted — it is
+            // invisible art, and the display side no longer
+            // deletes for an all-zero raster, D-04). The
+            // C-04 limit is unchanged: a truncated body
+            // rasterising partial non-blank pixels still
+            // passes. Only zero/negative dimensions are
+            // probeRejected (nothing can be drawn at all),
+            // as a transient OtherFailure, never
+            // DefinitiveNoArt (E-02).
             BOOL decodable = NO;
             BOOL probeRejected = NO;
-            if (probe != nil) {
-                double pixelCount = (double)probe.size.width * (double)probe.size.height;
-                if (probe.size.width <= 0 || probe.size.height <= 0) {
-                    probeRejected = YES;
-                } else {
-                    // GP v2.9 (E-02): draw at the B-11-capped size —
-                    // the same scaling GPCatalog's display side
-                    // applies — so the context allocation stays
-                    // bounded by the cap (D-02) while a large valid
-                    // cover still proves decodable and is written
-                    // below at its original size.
-                    double drawScale = 1.0;
-                    if (pixelCount > 10000000) {
-                        drawScale = sqrt(10000000.0 / pixelCount);
-                    }
-                    NSUInteger probeWidth = (NSUInteger)llround(probe.size.width * drawScale);
-                    NSUInteger probeHeight = (NSUInteger)llround(probe.size.height * drawScale);
-                    if (probeWidth == 0) { probeWidth = 1; }
-                    if (probeHeight == 0) { probeHeight = 1; }
-                    // GP v2.10 (F-02): flooring the short dimension
-                    // at 1 above breaks the cap at extreme aspect
-                    // ratios — the scaled long dimension runs to
-                    // ~sqrt(cap x aspect), so a 100,000,000x1 probe
-                    // would allocate 31,622,777 px (~126 MB), 3.16x
-                    // the cap D-02 exists to enforce. Clamp the
-                    // long dimension so width x height <= cap at
-                    // any aspect ratio; GPCatalog's display side
-                    // applies the same clamp, so both sides share
-                    // one effective bound. (The clamp also absorbs
-                    // the +/-1 px rounding residue at ordinary
-                    // shapes: the product can no longer exceed the
-                    // cap by rounding either.) The short dimension
-                    // here is at most ~3163 (the scaled short side
-                    // of any over-cap image), so the division
-                    // cannot yield 0.
-                    if (probeWidth * probeHeight > 10000000) {
-                        if (probeWidth >= probeHeight) {
-                            probeWidth = 10000000 / probeHeight;
-                        } else {
-                            probeHeight = 10000000 / probeWidth;
+            CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
+            if (source != NULL) {
+                if (CGImageSourceGetCount(source) > 0) {
+                    // Header dimensions, read without
+                    // decoding: an explicitly zero/negative
+                    // size is probeRejected; a header
+                    // carrying no dimensions at all is left
+                    // for the thumbnail to decide, as on the
+                    // display side (GPCatalog's
+                    // boxArtSourceSize fallback).
+                    CFDictionaryRef properties = CGImageSourceCopyPropertiesAtIndex(source, 0, NULL);
+                    if (properties != NULL) {
+                        CFTypeRef widthValue = CFDictionaryGetValue(properties, kCGImagePropertyPixelWidth);
+                        CFTypeRef heightValue = CFDictionaryGetValue(properties, kCGImagePropertyPixelHeight);
+                        double headerWidth = 0;
+                        double headerHeight = 0;
+                        BOOL hasHeaderWidth = widthValue != NULL
+                            && CFGetTypeID(widthValue) == CFNumberGetTypeID()
+                            && CFNumberGetValue((CFNumberRef)widthValue, kCFNumberDoubleType, &headerWidth);
+                        BOOL hasHeaderHeight = heightValue != NULL
+                            && CFGetTypeID(heightValue) == CFNumberGetTypeID()
+                            && CFNumberGetValue((CFNumberRef)heightValue, kCFNumberDoubleType, &headerHeight);
+                        if ((hasHeaderWidth && headerWidth <= 0)
+                            || (hasHeaderHeight && headerHeight <= 0)) {
+                            probeRejected = YES;
                         }
+                        CFRelease(properties);
                     }
-                    CGImageRef cgImage = probe.CGImage;
-                    if (cgImage != NULL && probeWidth > 0 && probeHeight > 0) {
-                        size_t bytesPerRow = probeWidth * 4;
-                        // calloc: the buffer starts zero-filled, so
-                        // any non-zero byte after the draw was put
-                        // there by the raster.
-                        unsigned char *buffer = calloc(probeHeight, bytesPerRow);
-                        if (buffer != NULL) {
-                            CGColorSpaceRef colorSpace = CGColorSpaceCreateDeviceRGB();
-                            CGContextRef context = CGBitmapContextCreate(buffer, probeWidth, probeHeight, 8, bytesPerRow, colorSpace, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
-                            CGColorSpaceRelease(colorSpace);
-                            if (context != NULL) {
-                                CGContextDrawImage(context, CGRectMake(0, 0, probeWidth, probeHeight), cgImage);
-                                size_t byteCount = bytesPerRow * probeHeight;
-                                for (size_t index = 0; index < byteCount; index++) {
-                                    if (buffer[index] != 0) {
-                                        decodable = YES;
-                                        break;
+                    if (!probeRejected) {
+                        NSDictionary *thumbnailOptions = @{
+                            (__bridge NSString *)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+                            // Apply EXIF orientation in the
+                            // decoder, as the display side does.
+                            (__bridge NSString *)kCGImageSourceCreateThumbnailWithTransform: @YES,
+                            (__bridge NSString *)kCGImageSourceThumbnailMaxPixelSize: @512,
+                            (__bridge NSString *)kCGImageSourceShouldCacheImmediately: @YES,
+                        };
+                        CGImageRef thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, (__bridge CFDictionaryRef)thumbnailOptions);
+                        if (thumbnail != NULL) {
+                            size_t probeWidth = CGImageGetWidth(thumbnail);
+                            size_t probeHeight = CGImageGetHeight(thumbnail);
+                            if (probeWidth == 0 || probeHeight == 0) {
+                                probeRejected = YES;
+                            } else {
+                                size_t bytesPerRow = probeWidth * 4;
+                                // calloc: the buffer starts
+                                // zero-filled, so any non-zero
+                                // byte after the draw was put
+                                // there by the raster.
+                                unsigned char *buffer = calloc(probeHeight, bytesPerRow);
+                                if (buffer != NULL) {
+                                    CGColorSpaceRef colorSpace = CGColorSpaceCreateDeviceRGB();
+                                    CGContextRef context = colorSpace != NULL
+                                        ? CGBitmapContextCreate(buffer, probeWidth, probeHeight, 8, bytesPerRow, colorSpace, (CGBitmapInfo)kCGImageAlphaPremultipliedLast)
+                                        : NULL;
+                                    if (colorSpace != NULL) {
+                                        CGColorSpaceRelease(colorSpace);
                                     }
+                                    if (context != NULL) {
+                                        CGContextDrawImage(context, CGRectMake(0, 0, probeWidth, probeHeight), thumbnail);
+                                        size_t byteCount = bytesPerRow * probeHeight;
+                                        for (size_t index = 0; index < byteCount; index++) {
+                                            if (buffer[index] != 0) {
+                                                decodable = YES;
+                                                break;
+                                            }
+                                        }
+                                        CGContextRelease(context);
+                                    }
+                                    free(buffer);
                                 }
-                                CGContextRelease(context);
                             }
-                            free(buffer);
+                            CGImageRelease(thumbnail);
                         }
                     }
                 }
+                CFRelease(source);
             }
             if (decodable) {
                 // GP v2.5 (A-64): a cancelled retriever must not write.

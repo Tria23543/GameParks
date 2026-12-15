@@ -14,37 +14,129 @@
 // usable form, or nil with *junkOut=YES when a non-empty
 // stored value is unusable (so the caller marks the field
 // cleared and the repair persists on the next save instead
-// of the junk resurrecting every launch). Bare IPv6 gains
-// brackets+default port (older clients); a zone on a
-// non-link-local address is stripped.
-static NSString *GPRepairedStoredAddress(NSString *value, BOOL *junkOut) {
+// of the junk resurrecting every launch). Scope is part
+// of usable: a private/CGNAT/link-local/ULA address in
+// externalAddress (or a loopback/special-range address in
+// any field, an IPv4/hostname in ipv6Address) parses fine
+// but can never be dialled as that field, so it clears
+// here instead of being polled forever.
+static NSString *GPRepairedStoredAddress(NSString *value,
+                                         NSString *field,
+                                         BOOL *junkOut) {
     *junkOut = NO;
     if (value.length == 0) {
         return nil;
     }
+    NSString *repaired =
+        [TemporaryHost gpValidatedAddress:value forField:field];
+    if (repaired == nil) {
+        *junkOut = YES;
+    }
+    return repaired;
+}
+
+// One address field's propagate rule: a validated
+// non-empty value overwrites; empty-string or an
+// explicitly cleared field persists the clear; plain nil
+// is unknown and preserves stored. A non-empty value that
+// fails validation (junk, wrong scope for the field)
+// never overwrites a stored valid address, and clears a
+// stored value that is itself junk/wrong-scope so the
+// repair persists instead of resurrecting next launch.
+static NSString *GPPropagatedAddress(NSString *value,
+                                     NSString *field,
+                                     NSSet<NSString*> *clearedFields,
+                                     NSString *parentValue) {
+    NSString *parentValidated =
+        [TemporaryHost gpValidatedAddress:parentValue forField:field];
+    if (value.length > 0) {
+        NSString *validated =
+            [TemporaryHost gpValidatedAddress:value forField:field];
+        return validated != nil ? validated : parentValidated;
+    }
+    if (value != nil || [clearedFields containsObject:field]) {
+        return nil;
+    }
+    // Unknown preserves a valid stored address (in its
+    // repaired form); a junk/wrong-scope stored value
+    // clears rather than resurrecting on the next launch.
+    return parentValidated;
+}
+
+@implementation TemporaryHost
+
++ (nullable NSString*) gpValidatedAddress:(nullable NSString*)value
+                                forField:(NSString*)field {
     NSString *trimmed = [value stringByTrimmingCharactersInSet:
         [NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if (trimmed.length == 0
         || [trimmed isEqualToString:@"(null):47989"]
         || [trimmed isEqualToString:@":47989"]
         || [trimmed isEqualToString:@"(null)"]) {
-        *junkOut = YES;
         return nil;
     }
-    if ([Utils addressPortStringToAddress:trimmed] != nil) {
-        return [Utils gpAddressPortStringByStrippingNonLinkLocalZone:trimmed];
+    NSString *candidate = trimmed;
+    if ([Utils addressPortStringToAddress:candidate] == nil) {
+        // Bare IPv6 literal (no brackets/port), possibly
+        // zoned (older clients).
+        NSString *rebuilt =
+            [Utils addressAndPortToAddressPortString:trimmed port:47989];
+        if (rebuilt == nil || ![trimmed containsString:@":"]) {
+            return nil;
+        }
+        candidate = rebuilt;
     }
-    // Bare IPv6 literal (no brackets/port), possibly zoned.
-    NSString *rebuilt =
-        [Utils addressAndPortToAddressPortString:trimmed port:47989];
-    if (rebuilt != nil && [trimmed containsString:@":"]) {
-        return rebuilt;
+    candidate =
+        [Utils gpAddressPortStringByStrippingNonLinkLocalZone:candidate];
+    NSString *address = [Utils addressPortStringToAddress:candidate];
+    if (address.length == 0) {
+        return nil;
     }
-    *junkOut = YES;
-    return nil;
+    NSInteger rank =
+        [Utils gpLocalRankForAddressPortString:candidate];
+    // An IP literal has a canonical key even when its scope
+    // is unusable (rank -1: loopback/special/mapped); a
+    // hostname has none and keeps the benefit of the doubt
+    // except in ipv6Address, where only a literal belongs.
+    BOOL isIPLiteral = rank >= 0
+        || [Utils gpCanonicalAddressKeyForAddressPortString:candidate] != nil;
+    if ([field isEqualToString:@"externalAddress"]) {
+        // Public/global only (rank 3 IPv4, 7 IPv6): a
+        // private/CGNAT/link-local/ULA external address is
+        // unreachable from outside and only poisons polls.
+        if (isIPLiteral && rank != 3 && rank != 7) {
+            return nil;
+        }
+    } else if ([field isEqualToString:@"ipv6Address"]) {
+        if (!isIPLiteral || rank < 0
+            || ![address containsString:@":"]) {
+            return nil;
+        }
+    } else if (isIPLiteral && rank < 0) {
+        return nil; // address/localAddress: usable IP or hostname
+    }
+    return candidate;
 }
 
-@implementation TemporaryHost
+- (void) gpPruneClearedAddressFieldsForRepopulatedFields {
+    if (self.gpClearedAddressFields.count == 0) {
+        return;
+    }
+    NSMutableSet<NSString*> *kept =
+        [NSMutableSet setWithSet:self.gpClearedAddressFields];
+    if (self.address.length > 0) [kept removeObject:@"address"];
+    if (self.externalAddress.length > 0) {
+        [kept removeObject:@"externalAddress"];
+    }
+    if (self.localAddress.length > 0) {
+        [kept removeObject:@"localAddress"];
+    }
+    if (self.ipv6Address.length > 0) {
+        [kept removeObject:@"ipv6Address"];
+    }
+    self.gpClearedAddressFields =
+        kept.count > 0 ? [kept copy] : nil;
+}
 
 - (id) init {
     self = [super init];
@@ -65,13 +157,13 @@ static NSString *GPRepairedStoredAddress(NSString *value, BOOL *junkOut) {
     // nil as unknown), so they resurrected each launch.
     NSMutableSet<NSString*> *cleared = [NSMutableSet set];
     BOOL junk = NO;
-    self.address = GPRepairedStoredAddress(host.address, &junk);
+    self.address = GPRepairedStoredAddress(host.address, @"address", &junk);
     if (junk) [cleared addObject:@"address"];
-    self.externalAddress = GPRepairedStoredAddress(host.externalAddress, &junk);
+    self.externalAddress = GPRepairedStoredAddress(host.externalAddress, @"externalAddress", &junk);
     if (junk) [cleared addObject:@"externalAddress"];
-    self.localAddress = GPRepairedStoredAddress(host.localAddress, &junk);
+    self.localAddress = GPRepairedStoredAddress(host.localAddress, @"localAddress", &junk);
     if (junk) [cleared addObject:@"localAddress"];
-    self.ipv6Address = GPRepairedStoredAddress(host.ipv6Address, &junk);
+    self.ipv6Address = GPRepairedStoredAddress(host.ipv6Address, @"ipv6Address", &junk);
     if (junk) [cleared addObject:@"ipv6Address"];
     self.gpClearedAddressFields = cleared.count > 0 ? [cleared copy] : nil;
     self.mac = host.mac;
@@ -121,37 +213,21 @@ static NSString *GPRepairedStoredAddress(NSString *value, BOOL *junkOut) {
     // Avoid overwriting existing data with nil if
     // we don't have everything populated in the temporary
     // host.
-    // Non-empty overwrites (zone-stripped for non-link-local);
-    // empty-string or an explicitly cleared field persists
-    // the clear; plain nil is unknown and preserves stored.
-    if (self.address.length > 0) {
-        parentHost.address =
-            [Utils gpAddressPortStringByStrippingNonLinkLocalZone:self.address];
-    } else if (self.address != nil
-               || [self.gpClearedAddressFields containsObject:@"address"]) {
-        parentHost.address = nil;
-    }
-    if (self.externalAddress.length > 0) {
-        parentHost.externalAddress =
-            [Utils gpAddressPortStringByStrippingNonLinkLocalZone:self.externalAddress];
-    } else if (self.externalAddress != nil
-               || [self.gpClearedAddressFields containsObject:@"externalAddress"]) {
-        parentHost.externalAddress = nil;
-    }
-    if (self.localAddress.length > 0) {
-        parentHost.localAddress =
-            [Utils gpAddressPortStringByStrippingNonLinkLocalZone:self.localAddress];
-    } else if (self.localAddress != nil
-               || [self.gpClearedAddressFields containsObject:@"localAddress"]) {
-        parentHost.localAddress = nil;
-    }
-    if (self.ipv6Address.length > 0) {
-        parentHost.ipv6Address =
-            [Utils gpAddressPortStringByStrippingNonLinkLocalZone:self.ipv6Address];
-    } else if (self.ipv6Address != nil
-               || [self.gpClearedAddressFields containsObject:@"ipv6Address"]) {
-        parentHost.ipv6Address = nil;
-    }
+    // A field repopulated since it was cleared no longer
+    // carries its cleared marker into this save.
+    [self gpPruneClearedAddressFieldsForRepopulatedFields];
+    parentHost.address = GPPropagatedAddress(
+        self.address, @"address",
+        self.gpClearedAddressFields, parentHost.address);
+    parentHost.externalAddress = GPPropagatedAddress(
+        self.externalAddress, @"externalAddress",
+        self.gpClearedAddressFields, parentHost.externalAddress);
+    parentHost.localAddress = GPPropagatedAddress(
+        self.localAddress, @"localAddress",
+        self.gpClearedAddressFields, parentHost.localAddress);
+    parentHost.ipv6Address = GPPropagatedAddress(
+        self.ipv6Address, @"ipv6Address",
+        self.gpClearedAddressFields, parentHost.ipv6Address);
     if (self.mac != nil) {
         parentHost.mac = self.mac;
     }

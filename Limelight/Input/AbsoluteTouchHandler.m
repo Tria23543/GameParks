@@ -35,6 +35,9 @@
     // supported pencils/indirect touches are partitioned out
     // by StreamView and never enter this set.
     NSMutableSet* _gpActiveTouches;
+    // Review-25: the long-press already fired (right button
+    // down) — returning to one finger must not rearm it.
+    BOOL _gpLongPressFired;
     UITouch* lastTouchDown;
     CGPoint lastTouchDownLocation;
     UITouch* lastTouchUp;
@@ -57,6 +60,7 @@
 - (void)gpInvalidateTimers {
     [longPressTimer invalidate];
     longPressTimer = nil;
+    _gpLongPressFired = NO;
     if ([_gpActiveTouches count] > 0) {
         [self gpMouseButton:BUTTON_LEFT pressed:NO];
         [self gpMouseButton:BUTTON_RIGHT pressed:NO];
@@ -64,7 +68,26 @@
     [_gpActiveTouches removeAllObjects];
 }
 
+// Review-25: one arming path for touch-down and for the
+// return to a single finger (below).
+- (void)gpArmLongPressTimer {
+    [longPressTimer invalidate];
+    longPressTimer = [NSTimer scheduledTimerWithTimeInterval:LONG_PRESS_ACTIVATION_DELAY
+                                                      target:self
+                                                    selector:@selector(onLongPressStart:)
+                                                    userInfo:nil
+                                                     repeats:NO];
+}
+
 - (void)onLongPressStart:(NSTimer*)timer {
+    // Review-25: a timer that raced a second finger down
+    // must not fire under two fingers; the return to one
+    // finger rearms it.
+    if ([_gpActiveTouches count] != 1) {
+        longPressTimer = nil;
+        return;
+    }
+    _gpLongPressFired = YES;
     // Raise the left click and start a right click
     [self gpMouseButton:BUTTON_LEFT pressed:NO];
     [self gpMouseButton:BUTTON_RIGHT pressed:YES];
@@ -96,14 +119,11 @@
     }
     
     // Press the left button down
+    _gpLongPressFired = NO;
     [self gpMouseButton:BUTTON_LEFT pressed:YES];
-    
+
     // Start the long press timer
-    longPressTimer = [NSTimer scheduledTimerWithTimeInterval:LONG_PRESS_ACTIVATION_DELAY
-                                                      target:self
-                                                    selector:@selector(onLongPressStart:)
-                                                    userInfo:nil
-                                                     repeats:NO];
+    [self gpArmLongPressTimer];
     
     lastTouchDown = touch;
     lastTouchDownLocation = touchLocation;
@@ -133,10 +153,26 @@
     // touches have all ended (cancelled forwards here too).
     BOOL ownedTouchEnded = [_gpActiveTouches intersectsSet:touches];
     [_gpActiveTouches minusSet:touches];
+    if (ownedTouchEnded && [_gpActiveTouches count] == 1
+        && !_gpLongPressFired) {
+        // Review-25: back to one finger — the second finger
+        // cancelled the long-press timer (Review-5), and the
+        // remaining finger holding still never got its
+        // right-click. Rearm from the remaining finger's
+        // current position (the move-delta origin follows
+        // it, not the lifted finger). Left stays down, as
+        // it has throughout. If the long-press already
+        // fired, right is down and there is nothing to arm.
+        UITouch* remaining = [_gpActiveTouches anyObject];
+        lastTouchDown = remaining;
+        lastTouchDownLocation = [remaining locationInView:view];
+        [self gpArmLongPressTimer];
+    }
     if (ownedTouchEnded && [_gpActiveTouches count] == 0) {
         // Cancel the long press timer
         [longPressTimer invalidate];
         longPressTimer = nil;
+        _gpLongPressFired = NO;
 
         // Left button up on finger up
         [self gpMouseButton:BUTTON_LEFT pressed:NO];

@@ -330,8 +330,11 @@ static __weak id gpHeldKeysOwner;
                 keyCode = 0x1B; // This value corresponds to "Escape", which is missing from most Apple branded iPad keyboards.
                 break;
             default:
+                // Review-25: an unhandled usage (media /
+                // vendor keys on a physical keyboard) is
+                // routine input, not a programming error —
+                // log and drop it instead of asserting.
                 NSLog(@"Unhandled HID usage: %lu", (unsigned long)key.keyCode);
-                assert(0);
                 return false;
         }
     }

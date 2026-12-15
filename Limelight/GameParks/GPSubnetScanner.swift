@@ -226,13 +226,20 @@ import Foundation
         guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return nil }
         defer { freeifaddrs(ifaddr) }
 
-        // Private-only: consider only RFC1918 IPv4 entries
-        // on en0. Ranking public/link-local/CGNAT entries as
-        // fallbacks swept whatever subnet the phone happened
-        // to be on — probing strangers on a public-address
-        // Wi-Fi, or a 169.254 DHCP-failure subnet. No private
+        // Private-only: consider only RFC1918 or CGNAT
+        // (100.64.0.0/10) IPv4 entries on en0. The en0-only
+        // rule is what makes CGNAT safe to sweep: a CGNAT
+        // address on en0 is the Wi-Fi LAN itself (some
+        // routers/ISP CPEs number their LAN from the shared
+        // range, and the PC sits on it), while carrier CGNAT
+        // lives on pdp_ip0 and Tailscale-style CGNAT on a
+        // utun — neither is ever considered here. Ranking
+        // public/link-local entries as fallbacks swept
+        // whatever subnet the phone happened to be on —
+        // probing strangers on a public-address Wi-Fi, or a
+        // 169.254 DHCP-failure subnet. No private/shared
         // address means no sweep.
-        var best: (addr: UInt32, mask: UInt32)?
+        var best: (addr: UInt32, mask: UInt32, rank: Int)?
         var cursor: UnsafeMutablePointer<ifaddrs>? = first
         while let current = cursor {
             cursor = current.pointee.ifa_next
@@ -251,12 +258,16 @@ import Foundation
                     $0.pointee.sin_addr.s_addr
                 })
             }
-            guard isRFC1918(addr) else { continue }
+            guard isSweepableLANAddress(addr) else { continue }
             // Deterministic pick if en0 somehow carries
-            // several private addresses: lowest address wins,
-            // not getifaddrs enumeration order.
-            if best == nil || addr < best!.addr {
-                best = (addr, mask)
+            // several private addresses: RFC1918 before
+            // CGNAT (the same ranking the mDNS/WoL paths
+            // use), then lowest address — never getifaddrs
+            // enumeration order.
+            let rank = isRFC1918(addr) ? 0 : 1
+            if best == nil || rank < best!.rank
+                || (rank == best!.rank && addr < best!.addr) {
+                best = (addr, mask, rank)
             }
         }
         guard let chosen = best, chosen.addr != 0 else { return nil }
@@ -277,9 +288,11 @@ import Foundation
         var result: [String] = []
         var candidate = network + 1
         while candidate < broadcast {
-            // Belt-and-braces: never probe outside RFC1918,
-            // even if a weird mask straddles the boundary.
-            if candidate != chosen.addr && isRFC1918(candidate) {
+            // Belt-and-braces: never probe outside
+            // RFC1918/CGNAT, even if a weird mask straddles
+            // the boundary. (The /24 cap means candidates
+            // share the phone's own range in practice.)
+            if candidate != chosen.addr && isSweepableLANAddress(candidate) {
                 result.append(ipString(candidate))
             }
             candidate += 1
@@ -291,6 +304,15 @@ import Foundation
         return (addr & 0xFF000000) == 0x0A000000        // 10.0.0.0/8
             || (addr & 0xFFF00000) == 0xAC100000        // 172.16.0.0/12
             || (addr & 0xFFFF0000) == 0xC0A80000        // 192.168.0.0/16
+    }
+
+    /// RFC1918, plus CGNAT shared address space — sweepable
+    /// only because the caller restricts entries to en0
+    /// (Wi-Fi), so a 100.64/10 address here is the LAN, not
+    /// the carrier's or a VPN's.
+    private static func isSweepableLANAddress(_ addr: UInt32) -> Bool {
+        return isRFC1918(addr)
+            || (addr & 0xFFC00000) == 0x64400000        // 100.64.0.0/10
     }
 
     private static func ipString(_ value: UInt32) -> String {

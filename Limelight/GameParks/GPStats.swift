@@ -66,6 +66,15 @@ final class GPStats {
         return key.hasPrefix("v2|") ? key : "v2|" + key + "|" + appName
     }
 
+    /// Keys are stored truncated to 256 characters (a long
+    /// app name pushes the full v2 key past that), so a
+    /// lookup must truncate the same way — looking up the
+    /// full key missed every such game and reported
+    /// 0 / "Never" for playtime that was recorded.
+    static func storedKey(forLookupKey key: String) -> String {
+        return String(key.prefix(256))
+    }
+
     static let shared = GPStats()
 
     private let storageKey = "GPSessionsV2"
@@ -230,6 +239,28 @@ final class GPStats {
             }
             return
         }
+        // Dedupe: an exact repeat (same key, start,
+        // duration, bitrate and session marker) is the
+        // same session recorded twice — e.g. a crash
+        // after the record/aggregates batch persisted
+        // but before the active-session removal did, so
+        // reconcile replays it on next launch. Two real
+        // sessions never share a start instant, and
+        // bitrate segments start where the last ended.
+        // Skipping here keeps the aggregates from
+        // double-counting it too.
+        if records.contains(where: {
+            $0.appKey == record.appKey && $0.start == record.start
+                && $0.duration == record.duration
+                && $0.bitrateKbps == record.bitrateKbps
+                && $0.countsAsSession == record.countsAsSession
+        }) {
+            if clearingActiveSession {
+                UserDefaults.standard.removeObject(forKey: activeSessionKey)
+                UserDefaults.standard.synchronize()
+            }
+            return
+        }
         records.append(record)
         lifetimeSeconds += record.duration
         if record.countsAsSession {
@@ -325,8 +356,8 @@ final class GPStats {
     /// process died mid-stream: credit it up to its last heartbeat.
     private func reconcilePersistedActiveSession() {
         guard let dict = UserDefaults.standard.dictionary(forKey: activeSessionKey) else { return }
-        guard let key = dict["key"] as? String, !key.isEmpty,
-              let name = dict["name"] as? String,
+        guard let key = dict["key"] as? String, !key.isEmpty, key.count <= 1024,
+              let name = dict["name"] as? String, name.count <= 1024,
               let rawStartTs = dict["start"] as? Double,
               let startTs = Self.clampTimestamp(rawStartTs),
               let heartbeatTs = dict["heartbeat"] as? Double,
@@ -378,12 +409,13 @@ final class GPStats {
     /// A-46: per-game playtime reads the lifetime per-game
     /// aggregates, not the pruned record list.
     func seconds(forAppKey key: String) -> TimeInterval {
-        return lifetimePerGame[key]?.seconds ?? 0
+        return lifetimePerGame[Self.storedKey(forLookupKey: key)]?.seconds ?? 0
     }
 
     func lastPlayed(forAppKey key: String) -> Date? {
+        let storedKey = Self.storedKey(forLookupKey: key)
         // C-21: read the pruning-proof lifetime aggregate first.
-        if let aggregated = lifetimePerGame[key]?.lastPlayed {
+        if let aggregated = lifetimePerGame[storedKey]?.lastPlayed {
             return aggregated
         }
         // Fall back to the records only for data the aggregates
@@ -391,7 +423,7 @@ final class GPStats {
         // A-45: when the most recent session *ended*, not started.
         // D-27: fold max over session ends directly, matching
         // appendRecord's convention.
-        return records.filter({ $0.appKey == key })
+        return records.filter({ $0.appKey == storedKey })
             .map { $0.start.addingTimeInterval($0.duration) }.max()
     }
 
@@ -453,8 +485,13 @@ final class GPStats {
                 var seededLastPlayed = false
                 var migratedKeys = false
                 for entry in perGame.prefix(500) { // Review-14 B-F15
-                    if let storedKey = entry["key"] as? String,
-                       let name = entry["name"] as? String,
+                    // Bounded load: a stored key/name far
+                    // past any real one (uuid + id + a
+                    // 256-capped name) is corrupt — skip it
+                    // instead of concatenating/truncating
+                    // an unbounded string.
+                    if let storedKey = entry["key"] as? String, storedKey.count <= 1024,
+                       let name = entry["name"] as? String, name.count <= 1024,
                        let gameSeconds = entry["seconds"] as? Double {
                         // Migrate the per-game key to the
                         // name-bearing format using the name
@@ -558,6 +595,18 @@ final class GPStats {
         guard var raw = UserDefaults.standard.array(forKey: "GPSessionsV2") as? [[String: Any]] else {
             return []
         }
+        // Bounded load: cap the stored list BEFORE the
+        // migration pass — it previously walked (and, on
+        // any legacy key, rewrote and re-persisted) the
+        // whole unbounded array, then kept the OLDEST
+        // 500. Keep the most recent 500, matching
+        // appendRecord's pruning, and persist the
+        // shrink so the store itself is bounded again.
+        var bounded = false
+        if raw.count > 500 {
+            raw = Array(raw.suffix(500))
+            bounded = true
+        }
         // Migrate legacy (nameless) app keys in place,
         // using each record's stored app name, and persist
         // the rewrite so the stored records themselves
@@ -565,8 +614,8 @@ final class GPStats {
         // malformed to parse are left exactly as found.
         var migrated = false
         for index in raw.indices {
-            if let key = raw[index]["key"] as? String, !key.isEmpty,
-               let name = raw[index]["name"] as? String {
+            if let key = raw[index]["key"] as? String, !key.isEmpty, key.count <= 1024,
+               let name = raw[index]["name"] as? String, name.count <= 1024 {
                 let migratedKey = migratedAppKey(key, appName: name)
                 if migratedKey != key {
                     raw[index]["key"] = migratedKey
@@ -574,13 +623,13 @@ final class GPStats {
                 }
             }
         }
-        if migrated {
+        if migrated || bounded {
             UserDefaults.standard.set(raw, forKey: "GPSessionsV2")
             UserDefaults.standard.synchronize()
         }
-        return Array(raw.prefix(500)).compactMap { dict in // Review-14 B-F15
-            guard let key = dict["key"] as? String,
-                  let name = dict["name"] as? String,
+        let parsed: [GPSessionRecord] = raw.compactMap { dict in
+            guard let key = dict["key"] as? String, key.count <= 1024,
+                  let name = dict["name"] as? String, name.count <= 1024,
                   let start = dict["start"] as? Double,
                   let duration = dict["duration"] as? Double,
                   let bitrate = dict["bitrate"] as? Int else {
@@ -596,6 +645,27 @@ final class GPStats {
                                    bitrateKbps: clampBitrate(bitrate),
                                    // Legacy records predate the marker: each is a session.
                                    countsAsSession: dict["session"] as? Bool ?? true)
+        }
+        // Dedupe exact repeats already on disk (see
+        // appendRecord): first wins, order preserved.
+        // Without this a duplicated record double-counts
+        // in thisWeek and in aggregate seeding. (Lifetime
+        // aggregates already persisted inflated by a past
+        // duplicate cannot be un-counted here.)
+        struct DedupeKey: Hashable {
+            let appKey: String
+            let start: Double
+            let duration: Double
+            let bitrateKbps: Int
+            let countsAsSession: Bool
+        }
+        var seen = Set<DedupeKey>()
+        return parsed.filter {
+            seen.insert(DedupeKey(appKey: $0.appKey,
+                                  start: $0.start.timeIntervalSince1970,
+                                  duration: $0.duration,
+                                  bitrateKbps: $0.bitrateKbps,
+                                  countsAsSession: $0.countsAsSession)).inserted
         }
     }
 

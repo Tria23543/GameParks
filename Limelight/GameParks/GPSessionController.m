@@ -48,6 +48,7 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
 /// the A-55 generation bump is never bypassed.
 @property (nonatomic, readwrite, nullable) TemporaryHost *selectedHost;
 - (void)armPairingWatchdogForGeneration:(NSUInteger)generation;
+- (void)armPairingWatchdogForGeneration:(NSUInteger)generation delay:(NSTimeInterval)delay;
 - (void)startPairing:(NSString *)PIN generation:(NSUInteger)generation;
 - (void)pairSuccessful:(NSData *)serverCert generation:(NSUInteger)generation;
 - (void)pairFailed:(NSString *)message generation:(NSUInteger)generation;
@@ -127,6 +128,15 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
     // session watchdog defers to this deadline (+ grace) instead
     // of firing first and making the sheet's Try again unreachable.
     NSDate *_pairingPINWindowEnd;
+    // When the current attempt claimed pairing. A retry
+    // operation does not start until its cancelled
+    // predecessor finishes (B-L5 dependency), and that
+    // predecessor can be parked in the /pair request for
+    // its full 180 s timeout (+ 5 s HTTP deadline) — the
+    // watchdog must not spend the retry's whole budget
+    // waiting for a PIN that cannot be delivered yet.
+    // Main-queue confined, like the rest of pairing state.
+    NSDate *_pairingClaimDate;
 
     // GP v2.5 (A-60): scan generation, so a cancelled sweep's late
     // completion cannot clear a newer sweep's in-progress flag.
@@ -906,6 +916,7 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
         // GP v2.7 (C-15): no PIN exists yet for this attempt, so
         // there is no PIN window for the watchdog to defer to.
         self->_pairingPINWindowEnd = nil;
+        self->_pairingClaimDate = [NSDate date];
         self->_pairingGeneration += 1;
         generation = self->_pairingGeneration;
         claimed = YES;
@@ -1015,7 +1026,10 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
 /// than delivering a terminal failure. Timeline in the dead-PIN
 /// case: claim → PIN delivered at T1 → sheet's PIN timeout fires
 /// at T1+120 s and reveals Try again → only if nothing recovers
-/// does this watchdog deliver the failure, at T1+150 s.
+/// does this watchdog deliver the failure, at T1+150 s. A retry
+/// still queued behind its cancelled predecessor (no PIN yet,
+/// operation unfinished) likewise defers, bounded by the
+/// predecessor's own request deadline — see the wake block.
 - (void)armPairingWatchdogForGeneration:(NSUInteger)generation {
     // GP v2.8 (D-08): the caller runs on a background queue, but
     // A-54 confines _pairingPINWindowEnd to the main queue — read
@@ -1035,6 +1049,10 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
     } else {
         dispatch_sync(dispatch_get_main_queue(), computeDelay);
     }
+    [self armPairingWatchdogForGeneration:generation delay:delay];
+}
+
+- (void)armPairingWatchdogForGeneration:(NSUInteger)generation delay:(NSTimeInterval)delay {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         if (!self->_pairingInProgress || self->_pairingGeneration != generation) {
@@ -1047,12 +1065,40 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
             [self armPairingWatchdogForGeneration:generation];
             return;
         }
+        // No PIN yet and the operation has not finished: it
+        // may still be queued behind its cancelled
+        // predecessor (B-L5 dependency), which can be
+        // parked in the /pair request until that request's
+        // 180 s timeout + 5 s HTTP deadline — all of it
+        // started before this attempt claimed, so the
+        // predecessor is done by claim + 185 s at the
+        // latest. Failing at the plain 120 s mark killed
+        // exactly the retry that was waiting correctly,
+        // before its PIN could ever be delivered. Re-check
+        // in short steps until claim + 210 s (the 185 s
+        // bound plus scheduling margin); a PIN delivered
+        // in the meantime hands over to the PIN-window
+        // deferral above, and an operation that finished
+        // without a callback still fails immediately.
+        if (self->_pairingPINWindowEnd == nil
+            && self->_currentPairManager != nil
+            && !self->_currentPairManager.isFinished
+            && self->_pairingClaimDate != nil) {
+            NSTimeInterval predecessorWaitRemaining =
+                [self->_pairingClaimDate timeIntervalSinceNow] + 210;
+            if (predecessorWaitRemaining > 0) {
+                [self armPairingWatchdogForGeneration:generation
+                                                delay:MIN(15, predecessorWaitRemaining)];
+                return;
+            }
+        }
         self->_pairingGeneration += 1;
         [self->_currentPairManager cancel];
         self->_currentPairManager = nil;
         self->_pairingInProgress = NO;
         self->_pairingHost = nil;
         self->_pairingPINWindowEnd = nil;
+        self->_pairingClaimDate = nil;
         [self restartDiscoveryAfterPairingExit];
         if (self.onPairingResult) {
             self.onPairingResult(NO, @"Pairing timed out. Try again.");

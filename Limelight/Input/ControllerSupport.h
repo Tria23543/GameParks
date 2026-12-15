@@ -41,12 +41,31 @@
 + (void)gpReleaseMouseSourcesWithPrefix:(NSString *)prefix;
 + (void)gpKey:(short)keycode down:(BOOL)down modifier:(char)modifier
     nonNormalized:(BOOL)nonNormalized source:(NSString *)source;
+// Review-25: a typed/paste key-down bound to the gate
+// generation it was queued in. A restart swap (or a
+// close/re-establish) in the queue/in-flight gap bumps the
+// generation, and the stale down is rejected atomically
+// under the gate lock instead of landing in the new
+// session. Releases are unconditional cleanup. Returns NO
+// when the down was rejected as stale.
++ (BOOL)gpKey:(short)keycode down:(BOOL)down modifier:(char)modifier
+    nonNormalized:(BOOL)nonNormalized source:(NSString *)source
+    onlyIfGeneration:(NSUInteger)generation;
+// Review-25: UTF-8 text (typed/paste fallback) under the
+// same generation binding — the direct LiSendUtf8TextEvent
+// bypassed the gate, so a swap in the gap sent the whole
+// string into the new session.
++ (BOOL)gpSendUtf8Text:(NSData *)utf8 onlyIfGeneration:(NSUInteger)generation;
 + (void)gpReleaseKeySource:(NSString *)source;
 // Review-24: release several key sources as one unwind in
 // global reverse press order (cleanup: physical + toolbar),
 // and defer a key-source release until every mouse button
 // is up (toolbar toggles reset on keyboard close must not
 // drop Ctrl before the mouse-up it is modifying).
+// Review-25: the deferral snapshots the keys held at park
+// time, per key — a different toggle pressed while parked
+// neither cancels the parked keys nor is dropped by their
+// flush, and re-pressing a parked key cancels only it.
 + (void)gpReleaseKeySources:(NSArray<NSString *> *)sources;
 + (void)gpReleaseKeySourceWhenMouseIdle:(NSString *)source;
 // Review-24: teardown takes over a parked release (cleanup

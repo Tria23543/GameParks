@@ -579,29 +579,88 @@
         // Update address of existing host. Review-13 B-L12:
         // only non-empty values overwrite — an mDNS sighting
         // with empty fields used to blank the known addresses,
-        // the active address and the online state.
-        if (host.address.length > 0) {
-            existingHost.address =
-                [Utils gpAddressPortStringByStrippingNonLinkLocalZone:host.address];
+        // the active address and the online state. Values
+        // are validated for their field's scope before
+        // merging: a sighting carrying a private
+        // externalAddress or junk local/ipv6 value must not
+        // overwrite (or resurrect over) the known address.
+        NSString *mergedAddress = [TemporaryHost
+            gpValidatedAddress:host.address forField:@"address"];
+        if (mergedAddress != nil) {
+            existingHost.address = mergedAddress;
         }
-        if (host.localAddress.length > 0) {
-            existingHost.localAddress =
-                [Utils gpAddressPortStringByStrippingNonLinkLocalZone:host.localAddress];
+        NSString *mergedLocal = [TemporaryHost
+            gpValidatedAddress:host.localAddress
+                      forField:@"localAddress"];
+        if (mergedLocal != nil) {
+            existingHost.localAddress = mergedLocal;
         }
-        if (host.ipv6Address.length > 0) {
-            existingHost.ipv6Address =
-                [Utils gpAddressPortStringByStrippingNonLinkLocalZone:host.ipv6Address];
+        NSString *mergedIPv6 = [TemporaryHost
+            gpValidatedAddress:host.ipv6Address
+                      forField:@"ipv6Address"];
+        if (mergedIPv6 != nil) {
+            existingHost.ipv6Address = mergedIPv6;
         }
-        if (host.externalAddress.length > 0) {
-            existingHost.externalAddress =
-                [Utils gpAddressPortStringByStrippingNonLinkLocalZone:host.externalAddress];
+        NSString *mergedExternal = [TemporaryHost
+            gpValidatedAddress:host.externalAddress
+                      forField:@"externalAddress"];
+        if (mergedExternal != nil) {
+            existingHost.externalAddress = mergedExternal;
         }
-        if (host.activeAddress.length > 0) {
-            existingHost.activeAddress =
-                [Utils gpAddressPortStringByStrippingNonLinkLocalZone:host.activeAddress];
+        NSString *mergedActive = [TemporaryHost
+            gpValidatedAddress:host.activeAddress forField:@"address"];
+        if (mergedActive != nil) {
+            existingHost.activeAddress = mergedActive;
+        }
+        // An explicitly cleared sighting field clears the
+        // existing value only when that value is itself
+        // junk/wrong-scope; a valid existing address (e.g.
+        // STUN-learned external) survives a sighting that
+        // merely pruned its own junk copy, and its marker
+        // is pruned below as repopulated.
+        if (host.address.length == 0
+            && [host.gpClearedAddressFields containsObject:@"address"]
+            && [TemporaryHost gpValidatedAddress:existingHost.address
+                                        forField:@"address"] == nil) {
+            existingHost.address = nil;
+        }
+        if (host.localAddress.length == 0
+            && [host.gpClearedAddressFields containsObject:@"localAddress"]
+            && [TemporaryHost gpValidatedAddress:existingHost.localAddress
+                                        forField:@"localAddress"] == nil) {
+            existingHost.localAddress = nil;
+        }
+        if (host.externalAddress.length == 0
+            && [host.gpClearedAddressFields containsObject:@"externalAddress"]
+            && [TemporaryHost gpValidatedAddress:existingHost.externalAddress
+                                        forField:@"externalAddress"] == nil) {
+            existingHost.externalAddress = nil;
+        }
+        if (host.ipv6Address.length == 0
+            && [host.gpClearedAddressFields containsObject:@"ipv6Address"]
+            && [TemporaryHost gpValidatedAddress:existingHost.ipv6Address
+                                        forField:@"ipv6Address"] == nil) {
+            existingHost.ipv6Address = nil;
         }
         if (host.gpLocalAddressCandidates.count > 0) {
-            existingHost.gpLocalAddressCandidates = host.gpLocalAddressCandidates; // Review-20 B1
+            // Review-20 B1, validated: only usable ranked
+            // candidates merge, capped like every producer.
+            NSMutableArray<NSString*> *candidates =
+                [NSMutableArray array];
+            for (NSString *candidate in host.gpLocalAddressCandidates) {
+                NSString *validated = [TemporaryHost
+                    gpValidatedAddress:candidate
+                              forField:@"localAddress"];
+                if (validated != nil
+                    && [Utils gpLocalRankForAddressPortString:validated] >= 0) {
+                    [candidates addObject:validated];
+                    if (candidates.count >= 8) break;
+                }
+            }
+            if (candidates.count > 0) {
+                existingHost.gpLocalAddressCandidates =
+                    [candidates copy];
+            }
         } else if (host.localAddress.length > 0
                    && host.activeAddress.length > 0) {
             // Review-22 B2: a sighting that reached the host
@@ -636,6 +695,11 @@
             [cleared unionSet:host.gpClearedAddressFields];
             existingHost.gpClearedAddressFields = [cleared copy];
         }
+        // Markers for fields this merge (or an earlier
+        // repopulate) filled are stale — prune them so
+        // they cannot block merge-back or persist a clear
+        // over the valid value later.
+        [existingHost gpPruneClearedAddressFieldsForRepopulatedFields];
         if (host.state != StateUnknown) {
             existingHost.state = host.state;
         }

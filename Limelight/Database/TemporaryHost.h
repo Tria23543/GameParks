@@ -44,6 +44,30 @@ NS_ASSUME_NONNULL_BEGIN
 @property (atomic, nullable, retain) NSString *uuid; // Review-10 B-L2: can be nil; Swift must not trap on it
 @property (atomic, retain) NSSet *appList;
 
+// Validate/repair an address value for one of the four
+// address fields (@"address", @"externalAddress",
+// @"localAddress", @"ipv6Address"): returns the usable
+// form (trimmed, bare IPv6 bracketed, non-link-local zone
+// stripped) or nil when the value is empty/junk or an IP
+// literal outside the field's scope — an externalAddress
+// must be a public/global IP (rank 3/7), an ipv6Address a
+// usable IPv6 literal, address/localAddress a usable IP
+// of either scope. Hostnames stay usable for
+// address/local/external (their scope is unknowable
+// without resolving). Shared by stored-record repair,
+// duplicate merge and discovery merge so no path can
+// resurrect an address another path would have pruned.
++ (nullable NSString*) gpValidatedAddress:(nullable NSString*)value
+                                 forField:(NSString*)field;
+// Drop cleared-field markers for fields that have since
+// been repopulated with a non-empty value. A stale marker
+// otherwise outlives the junk it cleared: it blocks
+// duplicate merge-back of a valid address and, once the
+// repopulated value later reads as unknown (nil), makes
+// propagateChangesToParent: persist a clear over the
+// stored valid address.
+- (void) gpPruneClearedAddressFieldsForRepopulatedFields;
+
 - (id) initFromHost:(Host*)host;
 
 - (NSComparisonResult)compareName:(TemporaryHost *)other;

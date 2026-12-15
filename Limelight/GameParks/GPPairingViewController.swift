@@ -205,8 +205,15 @@ final class GPPairingViewController: UIViewController {
     /// activation then waits up to 15 s for the host
     /// state plus the HTTPS/HTTP server-info round trips
     /// (~10 s) before pairing claims and the PIN lands.
-    /// 180 s covers that whole chain with margin for
-    /// main-queue scheduling slip in the retry chain.
+    /// The Try again path is slower still: its activation
+    /// takes the same ~25 s to claim, and the claimed
+    /// attempt can then queue behind the cancelled
+    /// predecessor parked in its /pair request — the
+    /// session watchdog defers its failure to claim
+    /// + 210 s, so the PIN may legitimately arrive
+    /// ~235 s after this timeout is armed. 240 s covers
+    /// that whole chain with margin for main-queue
+    /// scheduling slip in the retry chain.
     /// On timeout the live attempt (if pairing has
     /// claimed by then but no PIN arrived) is cancelled
     /// too — showResult's ordinary failure path only
@@ -223,7 +230,7 @@ final class GPPairingViewController: UIViewController {
                             cancelLiveAttempt: true)
         }
         spinnerTimeoutWorkItem = workItem
-        DispatchQueue.main.asyncAfter(deadline: .now() + 180, execute: workItem)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 240, execute: workItem)
     }
 
     @objc private func hostsChanged() {

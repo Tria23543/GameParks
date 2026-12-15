@@ -113,10 +113,22 @@ static NSMutableArray<NSString*> *GPPrunedLocalCandidates(
     NSString *currentGame = [[self getStringTag:TAG_CURRENT_GAME] trim];
     // Review-13 B-L14: digits only ("0" = none); junk/empty
     // preserves the known value instead of overwriting it.
-    if (currentGame.length > 0
+    // ASCII digits only: decimalDigitCharacterSet also
+    // matches e.g. Arabic-Indic/fullwidth digits, which
+    // can never string-match a canonical app id. Store
+    // the canonical form AppListResponse gives app.id
+    // ("001" -> "1", at most INT_MAX) so the equality
+    // checks against app.id can actually hit, and an
+    // unmatchable huge digit string cannot overwrite a
+    // known value.
+    if (currentGame.length > 0 && currentGame.length <= 10
         && [currentGame rangeOfCharacterFromSet:
-            [[NSCharacterSet decimalDigitCharacterSet] invertedSet]].location == NSNotFound) {
-        host.currentGame = currentGame;
+            [[NSCharacterSet characterSetWithCharactersInString:
+                @"0123456789"] invertedSet]].location == NSNotFound) {
+        long long parsedGame = [currentGame longLongValue];
+        if (parsedGame >= 0 && parsedGame <= INT_MAX) {
+            host.currentGame = [@(parsedGame) stringValue];
+        }
     }
     
     NSInteger httpsPort;
@@ -355,21 +367,29 @@ static NSMutableArray<NSString*> *GPPrunedLocalCandidates(
         host.externalAddress = [Utils addressAndPortToAddressPortString:wanAddr port:externalHttpPort];
     }
     else if (host.externalAddress) {
-        // If we have an external address (via STUN) already, we still need to populate the port
-        // Review-11 B-L4: an unparseable stored address yields
-        // nil here — keep the old value rather than storing
-        // nil/"(null):port" over it.
-        NSString *rebuilt = [Utils addressAndPortToAddressPortString:[Utils addressPortStringToAddress:host.externalAddress] port:(unsigned short)externalHttpPort];
-        if (rebuilt != nil) {
-            host.externalAddress = rebuilt;
-        } else if ([Utils addressPortStringToAddress:host.externalAddress] == nil) {
-            // Junk stored external address: clear and persist
-            // the clear instead of polling it forever.
+        // If we have an external address (via STUN) already, we still need to populate the port.
+        // Scope is part of usable: a stored external
+        // address that is junk OR a private/CGNAT/
+        // link-local/ULA IP parses and rebuilt cleanly
+        // before, so it was kept and polled forever as a
+        // WAN address it can never be. Clear it and
+        // persist the clear. (A reported WAN address in
+        // those ranges is already rejected above and does
+        // not clear a valid stored external address.)
+        NSString *validatedExternal = [TemporaryHost
+            gpValidatedAddress:host.externalAddress
+                      forField:@"externalAddress"];
+        if (validatedExternal == nil) {
             host.externalAddress = nil;
             NSMutableSet<NSString*> *cleared =
                 [NSMutableSet setWithSet:host.gpClearedAddressFields ?: [NSSet set]];
             [cleared addObject:@"externalAddress"];
             host.gpClearedAddressFields = [cleared copy];
+        } else {
+            NSString *rebuilt = [Utils addressAndPortToAddressPortString:[Utils addressPortStringToAddress:validatedExternal] port:(unsigned short)externalHttpPort];
+            if (rebuilt != nil) {
+                host.externalAddress = rebuilt;
+            }
         }
     }
     
@@ -406,6 +426,16 @@ static NSMutableArray<NSString*> *GPPrunedLocalCandidates(
         && codecMode >= 0 && codecMode <= 0xFFFF) {
         host.serverCodecModeSupport = (int)codecMode;
     }
+
+    // This populate may have repopulated a field that was
+    // cleared earlier (junk local pruned, then a usable
+    // LocalIP/candidate arrived; junk external cleared,
+    // then a usable WAN address arrived). Its cleared
+    // marker is stale now: prune it, or it blocks
+    // duplicate merge-back and can persist a clear over
+    // the valid stored address once the value later
+    // reads as unknown.
+    [host gpPruneClearedAddressFieldsForRepopulatedFields];
 }
 
 @end

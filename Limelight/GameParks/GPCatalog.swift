@@ -15,6 +15,7 @@
 //  because of that).
 //
 
+import ImageIO
 import UIKit
 
 struct GPGameInfo {
@@ -302,8 +303,8 @@ enum GPCatalog {
     /// Bounded decode concurrency: a whole library's
     /// tiles rebuilding at once used to queue one decode
     /// per app on an unbounded concurrent queue, each
-    /// holding a probe context plus a rendered copy of
-    /// up to ~10 MP — transient memory scaled with the
+    /// holding a downsampled copy of up to ~10 MP —
+    /// transient memory scaled with the
     /// library size. Four at a time (the same bound the
     /// host-art retrievers run under) caps it; the rest
     /// wait in the queue, still de-duplicated by
@@ -343,6 +344,31 @@ enum GPCatalog {
         boxArtFileDates = boxArtFileDates.filter {
             boxArtCache.object(forKey: $0.key) != nil
         }
+    }
+
+    /// Pixel size of box art's first image, read from its
+    /// header properties — no raster is decoded to learn
+    /// it. EXIF orientations 5-8 transpose the image, so
+    /// width/height swap to match what the thumbnail
+    /// (created with transform) will produce. Falls back
+    /// to UIImage's header-derived size for formats whose
+    /// properties carry no dimensions; nil when neither
+    /// yields a positive size.
+    private static func boxArtSourceSize(source: CGImageSource, data: Data) -> CGSize? {
+        if let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) {
+            let dict = properties as NSDictionary
+            if let width = (dict.object(forKey: kCGImagePropertyPixelWidth) as? NSNumber)?.doubleValue,
+               let height = (dict.object(forKey: kCGImagePropertyPixelHeight) as? NSNumber)?.doubleValue,
+               width > 0, height > 0 {
+                let orientation = (dict.object(forKey: kCGImagePropertyOrientation) as? NSNumber)?.intValue ?? 1
+                return (5...8).contains(orientation)
+                    ? CGSize(width: height, height: width)
+                    : CGSize(width: width, height: height)
+            }
+        }
+        guard let image = UIImage(data: data),
+              image.size.width > 0, image.size.height > 0 else { return nil }
+        return image.size
     }
 
     /// The decoded host box art for an app, or nil if it isn't
@@ -412,34 +438,58 @@ enum GPCatalog {
             var cost = 0
             var decodeFailed = false
             if let data = try? Data(contentsOf: URL(fileURLWithPath: path)), !data.isEmpty {
-                if let image = UIImage(data: data) {
+                // Downsample in the decoder, before any
+                // full-size raster exists. The old path drew a
+                // UIImage(data:) into a B-11-capped context,
+                // but drawing first forces ImageIO to decode
+                // the source at its natural size — host art
+                // dimensions are host-controlled, so a huge
+                // cover (or a crafted one) allocated its whole
+                // raster, four decodes at a time, before the
+                // cap ever applied. A thumbnail capped by
+                // max-pixel-size is scaled down as it decodes
+                // and never materialises the full raster.
+                // ShouldCacheImmediately forces that decode
+                // here (GP v2.7 C-04: a header-valid but
+                // truncated file must not cache as a lazy,
+                // never-decoded image), and a fully
+                // transparent cover still succeeds — success
+                // is a thumbnail produced, never a non-zero
+                // raster scan (GP v2.8 D-04). No thumbnail is
+                // a genuine decode failure, handled below.
+                if let source = CGImageSourceCreateWithData(data as CFData, nil),
+                   CGImageSourceGetCount(source) > 0,
+                   let sourceSize = Self.boxArtSourceSize(source: source, data: data) {
                     // GP v2.6 (B-11): an image whose own cost meets
                     // the whole 48 MB cache limit can never be
                     // retained by NSCache, which looped the same way
                     // the dateless entry did. Downscale oversize
                     // host art before caching (cap ~10 MP, keeping
-                    // the aspect ratio).
-                    var drawSize = image.size
+                    // the aspect ratio). drawSize now only sets
+                    // the thumbnail's max pixel size; the
+                    // thumbnail preserves aspect, so its pixel
+                    // count stays at the cap drawSize computed.
+                    var drawSize = sourceSize
                     let pixels = drawSize.width * drawSize.height
                     if pixels > 10_000_000 {
                         let factor = (10_000_000 / pixels).squareRoot()
                         drawSize = CGSize(width: (drawSize.width * factor).rounded(),
                                           height: (drawSize.height * factor).rounded())
                         // GP v2.10 (F-02): flooring the short
-                        // dimension at 1 (as the probe size below
-                        // does) breaks the cap at extreme aspect
-                        // ratios — the scaled long dimension runs
-                        // to ~sqrt(cap x aspect), so a
-                        // 100,000,000x1 source would allocate
+                        // dimension at 1 breaks the cap at extreme
+                        // aspect ratios — the scaled long dimension
+                        // runs to ~sqrt(cap x aspect), so a
+                        // 100,000,000x1 source would thumbnail to
                         // ~31.6M px (~126 MB), 3.16x the cap.
                         // Floor both dimensions here and clamp the
                         // long one so width x height <= cap at any
-                        // aspect ratio — the same clamp the
-                        // retriever applies (AppAssetRetriever.m),
-                        // so both sides share one effective bound,
-                        // for the probe context below and for the
-                        // renderer that draws at drawSize. The
-                        // short dimension here is at most ~3163
+                        // aspect ratio. This bound is the display
+                        // side's alone: the retriever
+                        // (AppAssetRetriever.m) validates with a
+                        // 512 px thumbnail and writes the
+                        // original bytes, so oversize art still
+                        // arrives here to be capped.
+                        // The short dimension here is at most ~3163
                         // (the scaled short side of any over-cap
                         // image), so the division cannot yield 0.
                         drawSize.width = max(1, drawSize.width)
@@ -452,52 +502,21 @@ enum GPCatalog {
                             }
                         }
                     }
-                    // GP v2.7 (C-04): UIImage(data:) is lazy — a
-                    // header-valid but truncated file returns a
-                    // non-nil image whose raster was never decoded,
-                    // and caching a draw of it can cache blank or
-                    // partial pixels as a permanent cover. Force the
-                    // source's full raster to decode by drawing it
-                    // into a bitmap context at its (B-11-capped)
-                    // natural size.
-                    // GP v2.8 (D-04): the probe no longer scans the
-                    // buffer for a non-zero byte. With
-                    // premultipliedLast, a fully transparent (valid)
-                    // image premultiplies to an all-zero raster, so
-                    // the scan classified it as a decode failure and
-                    // the C-07 deletion below removed it on every
-                    // rebuild — a delete -> refetch loop for art that
-                    // can never pass. Decoded and drawn without error
-                    // is now a decode SUCCESS even when the raster is
-                    // all-zero, and a file is never deleted solely
-                    // for an all-zero raster. Genuine failures are
-                    // unchanged: no image/CGImage, or the probe
-                    // context cannot be created.
-                    var probeSucceeded = false
-                    let probeWidth = max(1, Int(drawSize.width.rounded()))
-                    let probeHeight = max(1, Int(drawSize.height.rounded()))
-                    if image.cgImage != nil, let probe = CGContext(data: nil, width: probeWidth, height: probeHeight,
-                                             bitsPerComponent: 8, bytesPerRow: 0,
-                                             space: CGColorSpaceCreateDeviceRGB(),
-                                             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) {
-                        UIGraphicsPushContext(probe)
-                        image.draw(in: CGRect(x: 0, y: 0, width: probeWidth, height: probeHeight))
-                        UIGraphicsPopContext()
-                        probeSucceeded = true
-                    }
-                    if probeSucceeded {
-                        // Force the decode here, on this queue, by drawing
-                        // the image once (the same trick upstream's
-                        // loadBoxArtForCaching uses against scroll jank) —
-                        // at scale 1, so the cached copy holds the source's
-                        // pixels, not a 2–3× screen-scale rendering of them.
-                        let format = UIGraphicsImageRendererFormat()
-                        format.scale = 1
-                        let renderer = UIGraphicsImageRenderer(size: drawSize, format: format)
-                        decoded = renderer.image { _ in image.draw(in: CGRect(origin: .zero, size: drawSize)) }
-                        if let decoded = decoded {
-                            cost = Int(decoded.size.width * decoded.size.height * 4)
-                        }
+                    let thumbnailOptions: [CFString: Any] = [
+                        kCGImageSourceCreateThumbnailFromImageAlways: true,
+                        // Apply EXIF orientation in the decoder,
+                        // matching the swapped sourceSize the
+                        // header reader reports for orientations
+                        // 5-8; the result is upright (.up below).
+                        kCGImageSourceCreateThumbnailWithTransform: true,
+                        kCGImageSourceThumbnailMaxPixelSize:
+                            max(1, Int(max(drawSize.width, drawSize.height).rounded())),
+                        kCGImageSourceShouldCacheImmediately: true,
+                    ]
+                    if let thumbnail = CGImageSourceCreateThumbnailAtIndex(
+                        source, 0, thumbnailOptions as CFDictionary) {
+                        decoded = UIImage(cgImage: thumbnail, scale: 1, orientation: .up)
+                        cost = thumbnail.width * thumbnail.height * 4
                     } else {
                         decodeFailed = true
                     }

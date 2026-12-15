@@ -97,6 +97,17 @@
     // every live touch (+ L3/R3 latch + pulse) on each change.
     NSMutableDictionary<NSValue *, NSNumber *> *_gpTouchFlags;
     NSMutableDictionary<NSValue *, NSNumber *> *_gpTouchTriggers;
+    // Review-25: fingers displaced from a stick/d-pad slot
+    // by a second finger, per control, most recent last.
+    // They are also in _deadTouches (claimed, inert) while
+    // parked; when the displacing finger lifts, the newest
+    // still-down parked finger resumes the control from
+    // its current position instead of staying dead until
+    // it lifts. Buttons/triggers need no stack — their
+    // per-touch flags already aggregate (Review-14 A-F5).
+    NSMutableArray* _gpParkedLsTouches;
+    NSMutableArray* _gpParkedRsTouches;
+    NSMutableArray* _gpParkedDpadTouches;
     int _gpPulseFlags;
     BOOL _gpClearedSendOwed; // Review-19 A1
 }
@@ -150,6 +161,9 @@ static float L3_Y;
     _deadTouches = [[NSMutableArray alloc] init];
     _gpTouchFlags = [NSMutableDictionary dictionary];
     _gpTouchTriggers = [NSMutableDictionary dictionary];
+    _gpParkedLsTouches = [NSMutableArray array];
+    _gpParkedRsTouches = [NSMutableArray array];
+    _gpParkedDpadTouches = [NSMutableArray array];
     _swapABXY = streamConfig.swapABXYButtons;
     
     _iPad = ([UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPad);
@@ -247,6 +261,11 @@ static float L3_Y;
         [self gpInvalidatePulseTimers];
         [_gpTouchFlags removeAllObjects];
         [_gpTouchTriggers removeAllObjects];
+        // Review-25: no parked-finger resume after disable
+        // (the visible path also clears via updateControls).
+        [_gpParkedLsTouches removeAllObjects];
+        [_gpParkedRsTouches removeAllObjects];
+        [_gpParkedDpadTouches removeAllObjects];
         _gpPulseFlags = 0;
         if (!_visible) {
             [_controllerSupport clearButtonFlag:_controller
@@ -412,6 +431,12 @@ static float L3_Y;
     [_deadTouches addObjectsFromArray:gpStillDown];
     _aTouch = _bTouch = _xTouch = _yTouch = _dpadTouch = nil;
     _lsTouch = _rsTouch = _startTouch = _selectTouch = nil;
+    // Review-25: parked fingers stay dead across a rebuild
+    // (they are in _deadTouches above) — no resume into the
+    // new layout.
+    [_gpParkedLsTouches removeAllObjects];
+    [_gpParkedRsTouches removeAllObjects];
+    [_gpParkedDpadTouches removeAllObjects];
     _r1Touch = _r2Touch = _r3Touch = _l1Touch = _l2Touch = _l3Touch = nil;
     l3TouchStart = nil;
     r3TouchStart = nil;
@@ -1071,6 +1096,11 @@ static float L3_Y;
 }
 
 - (void) gpPulseStickClick:(BOOL)left {
+    // Review-25: a superseded stream's OSC must not pulse
+    // into the new session (see the timer guard below).
+    if (![GPInputGate gpIsOwner:_controllerSupport]) {
+        return;
+    }
     CALayer* stick = left ? _leftStick : _rightStick;
     int flag = left ? LS_CLK_FLAG : RS_CLK_FLAG;
     _gpPulseFlags |= flag;
@@ -1094,7 +1124,14 @@ static float L3_Y;
         }
         self->_gpPulseFlags &= ~flag;
         [self gpRecomputeButtonFlags];
-        [support updateFinished:controller];
+        // Review-25: superseded during the pulse gap —
+        // clear locally (above, and the visual restore
+        // below) but send nothing into the new session;
+        // updateFinished: would re-report this stale
+        // controller's arrival/state to the new host.
+        if ([GPInputGate gpIsOwner:support]) {
+            [support updateFinished:controller];
+        }
         stick.contents = (id) [UIImage imageNamed:(left ? @"GpFrostStickL" : @"GpFrostStickR")].CGImage;
         stick.borderWidth = 0.0f;
         stick.transform = CATransform3DIdentity;
@@ -1136,11 +1173,44 @@ static float L3_Y;
 - (void)gpClaimDpadSlot:(UITouch *)touch {
     if (_dpadTouch != nil && _dpadTouch != touch) {
         [self gpTouchFlag:_dpadTouch flag:0];
+        // Review-25: park it for resume (see the stacks).
+        if (![_gpParkedDpadTouches containsObject:_dpadTouch]) {
+            [_gpParkedDpadTouches addObject:_dpadTouch];
+        }
     }
     // Review-15 A1: claim the slot itself — this called
     // gpClaimDpadSlot: again, recursing until stack overflow
     // on every d-pad touch.
     [self gpClaimSlot:&_dpadTouch touch:touch];
+}
+
+// Review-25: park a stick finger displaced by a second
+// finger on the same stick (gpClaimSlot: also dead-parks
+// it; the stack is what lets it resume).
+- (void)gpParkDisplacedStickTouch:(UITouch *)displaced
+                            stack:(NSMutableArray *)stack {
+    if (displaced != nil && ![stack containsObject:displaced]) {
+        [stack addObject:displaced];
+    }
+}
+
+// Review-25: pop the newest parked finger that is still
+// down. Ended/cancelled entries (lifted while parked, or
+// lifting in the same event as the displacing finger) are
+// discarded. The resumed finger leaves _deadTouches — it
+// is live again.
+- (UITouch *)gpResumeParkedTouch:(NSMutableArray *)stack {
+    while (stack.count > 0) {
+        UITouch *candidate = [stack lastObject];
+        [stack removeLastObject];
+        if (candidate.phase == UITouchPhaseEnded
+            || candidate.phase == UITouchPhaseCancelled) {
+            continue;
+        }
+        [_deadTouches removeObject:candidate];
+        return candidate;
+    }
+    return nil;
 }
 
 - (BOOL) gpHandleFrostedClusterTouch:(UITouch*)touch location:(CGPoint)loc {
@@ -1408,6 +1478,11 @@ static float L3_Y;
                     touchUpdated = true;
                 }
             }
+            // Review-25: park the displaced finger for resume.
+            if (_lsTouch != touch) {
+                [self gpParkDisplacedStickTouch:_lsTouch
+                                          stack:_gpParkedLsTouches];
+            }
             [self gpClaimSlot:&_lsTouch touch:touch];
             touchStick = true;
             // Review-3 A9: send the initial deflection now (same
@@ -1427,6 +1502,11 @@ static float L3_Y;
                     [self gpTouchFlag:touch flag:RS_CLK_FLAG];
                     touchUpdated = true;
                 }
+            }
+            // Review-25: park the displaced finger for resume.
+            if (_rsTouch != touch) {
+                [self gpParkDisplacedStickTouch:_rsTouch
+                                          stack:_gpParkedRsTouches];
             }
             [self gpClaimSlot:&_rsTouch touch:touch];
             touchStick = true;
@@ -1480,6 +1560,14 @@ static float L3_Y;
             [self gpSetPressed:_rightButton pressed:NO];
             [self gpClearTouch:touch];
             _dpadTouch = nil;
+            // Review-25: a parked finger still down resumes
+            // the d-pad from its current position (the moved
+            // path recomputes its direction/flag).
+            UITouch *gpResumed = [self gpResumeParkedTouch:_gpParkedDpadTouches];
+            if (gpResumed != nil) {
+                _dpadTouch = gpResumed;
+                [self handleTouchMovedEvent:[NSSet setWithObject:gpResumed]];
+            }
             updated = true;
         } else if (touch == _startTouch) {
             [self gpSetPressed:_startButton pressed:NO];
@@ -1521,26 +1609,50 @@ static float L3_Y;
             l3TouchStart = cancelled ? nil : [NSDate date];
             // v2.28: quick tap near the stick centre (no drag,
             // under 250 ms) pulses LS; a drag never fires it.
-            if (!cancelled && [self gpFrosted] && !_lsTapDragged && _lsTapStartDate != nil &&
+            BOOL gpPulse = !cancelled && [self gpFrosted] && !_lsTapDragged && _lsTapStartDate != nil &&
                 [_lsTapStartDate timeIntervalSinceNow] * -1000.0 < 250 &&
-                hypotf(_lsTapStartPoint.x - LS_CENTER_X, _lsTapStartPoint.y - LS_CENTER_Y) < STICK_INNER_SIZE * 0.45f) {
-                [self gpPulseStickClick:YES];
-            }
+                hypotf(_lsTapStartPoint.x - LS_CENTER_X, _lsTapStartPoint.y - LS_CENTER_Y) < STICK_INNER_SIZE * 0.45f;
             _lsTapStartDate = nil;
             _lsTouch = nil;
+            // Review-25: a parked finger still down resumes
+            // the stick from its current position instead of
+            // the stick staying zeroed under it. No tap date
+            // and dragged=YES: its eventual lift is not a
+            // centre tap and must not pulse.
+            UITouch *gpResumed = [self gpResumeParkedTouch:_gpParkedLsTouches];
+            if (gpResumed != nil) {
+                _lsTouch = gpResumed;
+                _lsTapStartPoint = [gpResumed locationInView:_view];
+                _lsTapStartDate = nil;
+                _lsTapDragged = YES;
+                [self handleTouchMovedEvent:[NSSet setWithObject:gpResumed]];
+            }
+            if (gpPulse) {
+                [self gpPulseStickClick:YES];
+            }
             updated = true;
         } else if (touch == _rsTouch) {
             _rightStick.frame = CGRectMake(RS_CENTER_X - STICK_INNER_SIZE / 2, RS_CENTER_Y - STICK_INNER_SIZE / 2, STICK_INNER_SIZE, STICK_INNER_SIZE);
             [_controllerSupport updateRightStick:_controller x:0 y:0];
             [self gpClearTouch:touch];
             r3TouchStart = cancelled ? nil : [NSDate date];
-            if (!cancelled && [self gpFrosted] && !_rsTapDragged && _rsTapStartDate != nil &&
+            BOOL gpPulse = !cancelled && [self gpFrosted] && !_rsTapDragged && _rsTapStartDate != nil &&
                 [_rsTapStartDate timeIntervalSinceNow] * -1000.0 < 250 &&
-                hypotf(_rsTapStartPoint.x - RS_CENTER_X, _rsTapStartPoint.y - RS_CENTER_Y) < STICK_INNER_SIZE * 0.45f) {
-                [self gpPulseStickClick:NO];
-            }
+                hypotf(_rsTapStartPoint.x - RS_CENTER_X, _rsTapStartPoint.y - RS_CENTER_Y) < STICK_INNER_SIZE * 0.45f;
             _rsTapStartDate = nil;
             _rsTouch = nil;
+            // Review-25: parked-finger resume, as for LS.
+            UITouch *gpResumed = [self gpResumeParkedTouch:_gpParkedRsTouches];
+            if (gpResumed != nil) {
+                _rsTouch = gpResumed;
+                _rsTapStartPoint = [gpResumed locationInView:_view];
+                _rsTapStartDate = nil;
+                _rsTapDragged = YES;
+                [self handleTouchMovedEvent:[NSSet setWithObject:gpResumed]];
+            }
+            if (gpPulse) {
+                [self gpPulseStickClick:NO];
+            }
             updated = true;
         }
         else if (touch == _l3Touch) {
@@ -1553,6 +1665,11 @@ static float L3_Y;
         }
         if ([_deadTouches containsObject:touch]) {
             [_deadTouches removeObject:touch];
+            // Review-25: a parked finger lifting while parked
+            // leaves its resume stack too.
+            [_gpParkedLsTouches removeObject:touch];
+            [_gpParkedRsTouches removeObject:touch];
+            [_gpParkedDpadTouches removeObject:touch];
             [self gpClearTouch:touch]; // Review-14 A-F7 parked finger
             updated = true;
         }
