@@ -83,7 +83,7 @@ final class GPHomeViewController: GPBaseViewController {
         // finishes; a newer pull supersedes this one.
         refreshGeneration += 1
         let generation = refreshGeneration
-        GPSessionController.shared().rescanLocalNetwork(withCompletion: { [weak self] in
+        GPSessionController.shared().rescanLocalNetwork(completion: { [weak self] in
             guard let self = self,
                   self.refreshGeneration == generation else { return }
             self.refreshControl.endRefreshing()

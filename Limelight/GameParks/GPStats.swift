@@ -887,17 +887,18 @@ struct GPSessionRecord {
             }
             entries[owner] = entry
         }
-        return entries
-            .map { (key: $0.key, name: $0.value.name, seconds: $0.value.seconds) }
-            .filter { $0.seconds > 0 }
-            .sorted {
-                $0.seconds != $1.seconds
-                    ? $0.seconds > $1.seconds
-                    : $0.name.localizedCaseInsensitiveCompare($1.name)
-                        == .orderedAscending
-            }
-            .prefix(max(limit, 0)) // Review-14 B-F15
-            .map { $0 }
+        typealias MostPlayedEntry = (key: String, name: String,
+                                     seconds: TimeInterval)
+        var ranked: [MostPlayedEntry] = entries.map {
+            (key: $0.key, name: $0.value.name, seconds: $0.value.seconds)
+        }
+        ranked = ranked.filter { $0.seconds > 0 }
+        ranked.sort { (a: MostPlayedEntry, b: MostPlayedEntry) -> Bool in
+            if a.seconds != b.seconds { return a.seconds > b.seconds }
+            return a.name.localizedCaseInsensitiveCompare(b.name)
+                == .orderedAscending
+        }
+        return Array(ranked.prefix(max(limit, 0))) // Review-14 B-F15
     }
 
     /// Session counts for the current week, Monday first, plus the
