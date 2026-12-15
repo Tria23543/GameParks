@@ -595,6 +595,11 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
 // second — pairing with no sheet up is invisible (PIN nowhere,
 // discovery stopped until the watchdog).
 - (void)activateHost:(TemporaryHost *)host userInitiated:(BOOL)userInitiated skipFastPath:(BOOL)skipFastPath mayPair:(BOOL)mayPair {
+    [self activateHost:host userInitiated:userInitiated skipFastPath:skipFastPath
+               mayPair:mayPair pairRetryAttempts:0];
+}
+
+- (void)activateHost:(TemporaryHost *)host userInitiated:(BOOL)userInitiated skipFastPath:(BOOL)skipFastPath mayPair:(BOOL)mayPair pairRetryAttempts:(NSUInteger)pairRetryAttempts {
     [self setSelectedHostInternal:host];
 
     // Upstream fast path: online, paired, and a cached app list —
@@ -613,11 +618,41 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
     // registration (see endActivationForKey:generation:).
     NSString *hostKey = [self hostKeyForHost:host];
     NSUInteger generation = [self generationForHostKey:hostKey];
+    BOOL coalesced = NO;
     @synchronized (_activationInFlight) {
         if (_activationInFlight[hostKey] != nil) {
-            return;
+            coalesced = YES;
+        } else {
+            _activationInFlight[hostKey] = @(generation);
         }
-        _activationInFlight[hostKey] = @(generation);
+    }
+    if (coalesced) {
+        // Review-7: a pairing activation must not be coalesced
+        // away. Tapping Pair while the host page's own activation
+        // was still in flight dropped the mayPair request, the
+        // in-flight activation (mayPair NO) completed without
+        // pairing, and the pairing sheet spun forever with no PIN
+        // and no error. Retry until the in-flight activation ends
+        // (bounded; the claim guard in startPairingWithHost: and
+        // the selection check below keep a stale retry from
+        // pairing a host the user has moved away from).
+        if (mayPair && pairRetryAttempts < 40) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                if (self->_pairingInProgress || host.pairState == PairStatePaired) {
+                    return;
+                }
+                TemporaryHost *selected = self->_selectedHost;
+                if (selected != host
+                    && !(host.uuid.length > 0 && [selected.uuid isEqualToString:host.uuid])) {
+                    return;
+                }
+                [self activateHost:host userInitiated:userInitiated
+                    skipFastPath:skipFastPath mayPair:mayPair
+               pairRetryAttempts:pairRetryAttempts + 1];
+            });
+        }
+        return;
     }
 
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{

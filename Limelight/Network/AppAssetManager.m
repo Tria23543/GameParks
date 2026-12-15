@@ -63,6 +63,28 @@ static const int MAX_REQUEST_COUNT = 4;
     return hash;
 }
 
+// Review-7: the host UUID and app ID come from the server and
+// were used verbatim as path components — a UUID or ID
+// containing "/" or ".." could write/delete box art outside the
+// cache directory. Keep only path-safe characters; real UUIDs
+// (hex + dashes) and numeric app IDs pass through unchanged, so
+// existing caches are not invalidated.
++ (NSString*) safePathComponent:(NSString*)component {
+    NSMutableString *safe = [NSMutableString stringWithCapacity:component.length];
+    NSCharacterSet *allowed = [NSCharacterSet characterSetWithCharactersInString:
+        @"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"];
+    for (NSUInteger i = 0; i < component.length; i++) {
+        unichar c = [component characterAtIndex:i];
+        [safe appendString:[allowed characterIsMember:c]
+            ? [NSString stringWithCharacters:&c length:1] : @"_"];
+    }
+    if (safe.length == 0) {
+        return [NSString stringWithFormat:@"%08lx",
+                (unsigned long)[AppAssetManager stableHashOfString:component ?: @""]];
+    }
+    return safe;
+}
+
 + (NSString*) boxArtPathForApp:(TemporaryApp*)app {
     return [AppAssetManager boxArtPathForApp:app host:app.host];
 }
@@ -85,12 +107,14 @@ static const int MAX_REQUEST_COUNT = 4;
     filePath = [filePath stringByAppendingPathComponent:@"v29"];
 
     // Keep app assets separate by host UUID (A-67: the explicit host).
-    filePath = [filePath stringByAppendingPathComponent:host.uuid ?: @""];
+    filePath = [filePath stringByAppendingPathComponent:
+        [AppAssetManager safePathComponent:host.uuid ?: @""]];
 
     // GP v2.5 (A-06): the file name is the app ID plus a stable hash
     // of the app name, so if Sunshine reassigns an ID to a different
     // game the old file is a cache miss, not the wrong game's art.
-    NSString *fileName = [NSString stringWithFormat:@"%@-%08lx", app.id ?: @"",
+    NSString *fileName = [NSString stringWithFormat:@"%@-%08lx",
+                          [AppAssetManager safePathComponent:app.id ?: @""],
                           (unsigned long)[AppAssetManager stableHashOfString:app.name ?: @""]];
     filePath = [filePath stringByAppendingPathComponent:fileName];
 
@@ -106,7 +130,8 @@ static const int MAX_REQUEST_COUNT = 4;
     NSArray *paths = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
     NSString *dirPath = [paths objectAtIndex:0];
     dirPath = [dirPath stringByAppendingPathComponent:@"v29"];
-    dirPath = [dirPath stringByAppendingPathComponent:hostKey];
+    dirPath = [dirPath stringByAppendingPathComponent:
+        [AppAssetManager safePathComponent:hostKey]];
     return dirPath;
 }
 

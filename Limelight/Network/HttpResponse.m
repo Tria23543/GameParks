@@ -88,7 +88,13 @@
             value = [[NSString alloc] initWithCString:(const char*)nodeVal encoding:NSUTF8StringEncoding];
         }
         NSString* key = [[NSString alloc] initWithCString:(const char*)node->name encoding:NSUTF8StringEncoding];
-        [_elements setObject:value forKey:key];
+        // Review-7: invalid UTF-8 from the server makes
+        // initWithCString:encoding: return nil, and
+        // setObject:nil (or a nil key) raises. Skip the element
+        // instead — callers already treat a missing tag as absent.
+        if (value != nil && key != nil) {
+            [_elements setObject:value forKey:key];
+        }
         xmlFree(nodeVal);
         node = node->next;
     }

@@ -29,6 +29,12 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
     
     NSLock *_controllerStreamLock;
     NSMutableDictionary *_controllers;
+    // Review-7: pads/mice this instance registered handlers on,
+    // so cleanup unregisters only its own (see cleanup). Pads
+    // are tracked separately from _controllers because init
+    // registers callbacks even when no player slot was free.
+    NSMutableSet *_registeredGamepads;
+    NSMutableSet *_registeredMice;
     // Review-3 A1: the delegate (stream VC) retains this object.
     __weak id<ControllerSupportDelegate> _delegate;
     
@@ -383,6 +389,7 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
 -(void) unregisterControllerCallbacks:(GCController*) controller
 {
     if (controller != NULL) {
+        [_registeredGamepads removeObject:controller];
         controller.controllerPausedHandler = NULL;
         
         if (controller.extendedGamepad != NULL) {
@@ -692,6 +699,10 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
 -(void) registerControllerCallbacks:(GCController*) controller
 {
     if (controller != NULL) {
+        if (_registeredGamepads == nil) {
+            _registeredGamepads = [NSMutableSet set];
+        }
+        [_registeredGamepads addObject:controller];
         // iOS 13 allows the Start button to behave like a normal button, however
         // older MFi controllers can send an instant down+up event for the start button
         // which means the button will not be down long enough to register on the PC.
@@ -843,6 +854,7 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
 }
 
 -(void) unregisterMouseCallbacks:(GCMouse*)mouse API_AVAILABLE(ios(14.0)) {
+    [_registeredMice removeObject:mouse];
     mouse.mouseInput.mouseMovedHandler = nil;
     
     mouse.mouseInput.leftButton.pressedChangedHandler = nil;
@@ -860,6 +872,10 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
 }
 
 -(void) registerMouseCallbacks:(GCMouse*) mouse API_AVAILABLE(ios(14.0)) {
+    if (_registeredMice == nil) {
+        _registeredMice = [NSMutableSet set];
+    }
+    [_registeredMice addObject:mouse];
     mouse.mouseInput.mouseMovedHandler = ^(GCMouseInput * _Nonnull mouse, float deltaX, float deltaY) {
         self->accumulatedDeltaX += deltaX / MOUSE_SPEED_DIVISOR;
         self->accumulatedDeltaY += -deltaY / MOUSE_SPEED_DIVISOR;
@@ -1380,16 +1396,20 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
         controller.mergedWithController = nil;
     }
     _oscController.mergedWithController = nil;
+    // Review-7: unregister only the pads/mice THIS instance
+    // registered. The old cleanup walked every GCController and
+    // GCMouse in the system; during a stream-restart swap the old
+    // and new stream screens (and their ControllerSupports)
+    // coexist briefly, so a late old cleanup could wipe the new
+    // stream's physical pad/mouse handlers.
     [_controllers removeAllObjects];
-    
-    for (GCController* controller in [GCController controllers]) {
-        if ([ControllerSupport isSupportedGamepad:controller]) {
-            [self unregisterControllerCallbacks:controller];
-        }
+
+    for (GCController* controller in [_registeredGamepads copy]) {
+        [self unregisterControllerCallbacks:controller];
     }
-    
+
     if (@available(iOS 14.0, tvOS 14.0, *)) {
-        for (GCMouse* mouse in [GCMouse mice]) {
+        for (GCMouse* mouse in [_registeredMice copy]) {
             [self unregisterMouseCallbacks:mouse];
         }
     }

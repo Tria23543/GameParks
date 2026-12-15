@@ -31,7 +31,10 @@ NSString *const deviceName = @"roth";
     
     const char *chars = [hex UTF8String];
     int i = 0;
-    while (i < len) {
+    // Review-7: an odd-length hex string (server-controlled in
+    // pairing) read one byte past the end of the buffer. Ignore
+    // a trailing unpaired nibble.
+    while (i + 1 < (int)len) {
         byteChars[0] = chars[i++];
         byteChars[1] = chars[i++];
         wholeByte = strtoul(byteChars, NULL, 16);

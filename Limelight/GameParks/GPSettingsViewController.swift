@@ -1001,6 +1001,9 @@ final class GPStreamPanelViewController: UIViewController {
     @objc private func applyTapped() {
         GPSettingsStore.save(width: stagedWidth, height: stagedHeight,
                              bitrateKbps: stagedBitrateKbps)
+        // Review-7: keep the stats session's bitrate in step
+        // with the restarted stream (segment split inside).
+        GPStats.shared.updateActiveBitrate(stagedBitrateKbps)
         savedWidth = stagedWidth
         savedHeight = stagedHeight
         savedBitrateKbps = stagedBitrateKbps

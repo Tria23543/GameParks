@@ -18,9 +18,22 @@
 }
 
 - (void) populateHost:(TemporaryHost*)host {
-    host.name = [[self getStringTag:TAG_HOSTNAME] trim];
-    host.uuid = [[self getStringTag:TAG_UNIQUE_ID] trim];
-    host.mac = [[self getStringTag:TAG_MAC_ADDRESS] trim];
+    // Review-7: a response missing these tags used to overwrite
+    // known identity fields with nil (a nil UUID breaks host
+    // identity/pairing matching). Keep the existing value when
+    // the tag is absent or empty.
+    NSString *name = [[self getStringTag:TAG_HOSTNAME] trim];
+    if (name.length > 0) {
+        host.name = name;
+    }
+    NSString *uuid = [[self getStringTag:TAG_UNIQUE_ID] trim];
+    if (uuid.length > 0) {
+        host.uuid = uuid;
+    }
+    NSString *mac = [[self getStringTag:TAG_MAC_ADDRESS] trim];
+    if (mac.length > 0) {
+        host.mac = mac;
+    }
     host.currentGame = [[self getStringTag:TAG_CURRENT_GAME] trim];
     
     NSInteger httpsPort;
@@ -34,7 +47,10 @@
     
     // We might get an IPv4 loopback address if we're using GS IPv6 Forwarder
     NSString *lanAddr = [[self getStringTag:TAG_LOCAL_IP] trim];
-    if (![lanAddr hasPrefix:@"127."]) {
+    // Review-7: a missing/empty LocalIP fell into this branch
+    // (nil hasPrefix: is NO) and stored "(null):47989" / ":47989"
+    // as the local address, which every later poll then tried.
+    if (lanAddr.length > 0 && ![lanAddr hasPrefix:@"127."]) {
         unsigned short localPort;
         
         // If we reached this host through this port, store our port there
@@ -69,7 +85,7 @@
     // Modern GFE versions don't actually give us a WAN address anymore
     // so we leave the one that we populated from mDNS discovery via STUN.
     NSString *wanAddr = [[self getStringTag:TAG_EXTERNAL_IP] trim];
-    if (wanAddr) {
+    if (wanAddr.length > 0) {
         host.externalAddress = [Utils addressAndPortToAddressPortString:wanAddr port:externalHttpPort];
     }
     else if (host.externalAddress) {

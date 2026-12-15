@@ -198,6 +198,15 @@
 
 - (NSURLRequest*) createRequestFromString:(NSString*) urlString timeout:(int)timeout {
     NSURL* url = [[NSURL alloc] initWithString:urlString];
+    // Review-7: a user-typed address with a space (or a host field
+    // the server filled with one) makes the URL nil, and
+    // requestWithURL:nil raises. Return nil instead —
+    // executeRequestSynchronously: already turns a nil request
+    // into a "Host is unreachable" response.
+    if (url == nil) {
+        Log(LOG_W, @"Invalid request URL: %@", urlString);
+        return nil;
+    }
     NSMutableURLRequest* request = [NSMutableURLRequest requestWithURL:url];
     [request setTimeoutInterval:timeout];
     return request;

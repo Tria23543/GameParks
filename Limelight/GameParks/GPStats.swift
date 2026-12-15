@@ -89,6 +89,31 @@ final class GPStats {
 
     var hasActiveSession: Bool { activeStart != nil }
 
+    /// Review-7: a stream-panel Apply & restart can change the
+    /// bitrate mid-session; the session previously kept the
+    /// launch bitrate for its whole duration, so the data
+    /// estimate was wrong after any bitrate change. Close the
+    /// elapsed stretch as a segment at the old bitrate (not a
+    /// new session) and continue at the new one.
+    func updateActiveBitrate(_ bitrateKbps: Int) {
+        let newBitrate = max(bitrateKbps, 1)
+        guard let key = activeKey, let name = activeName, let start = activeStart,
+              newBitrate != activeBitrateKbps else {
+            return
+        }
+        let duration = currentAccumulatedDuration()
+        if duration >= 1 {
+            appendRecord(GPSessionRecord(appKey: key, appName: name, start: start,
+                                         duration: duration, bitrateKbps: activeBitrateKbps),
+                         countAsSession: false)
+        }
+        activeStart = Date()
+        activeBitrateKbps = newBitrate
+        activeAccumulated = 0
+        activeStretchStartUptime = ProcessInfo.processInfo.systemUptime
+        persistActiveSession()
+    }
+
     func endSession() {
         guard let key = activeKey, let name = activeName, let start = activeStart else {
             return
@@ -115,10 +140,12 @@ final class GPStats {
         return total
     }
 
-    private func appendRecord(_ record: GPSessionRecord) {
+    private func appendRecord(_ record: GPSessionRecord, countAsSession: Bool = true) {
         records.append(record)
         lifetimeSeconds += record.duration
-        lifetimeSessions += 1
+        if countAsSession {
+            lifetimeSessions += 1
+        }
         lifetimeStreamedBits += record.duration * Double(record.bitrateKbps) * 1000.0
         var gameEntry = lifetimePerGame[record.appKey] ?? (name: record.appName, seconds: 0, lastPlayed: nil)
         gameEntry.seconds += record.duration

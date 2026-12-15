@@ -40,7 +40,9 @@
     if ([serverInfoResp isStatusOk]) {
         if (![[serverInfoResp getStringTag:@"PairStatus"] isEqual:@"1"]) {
             NSString* appversion = [serverInfoResp getStringTag:@"appversion"];
-            if (appversion == nil) {
+            // Review-7: an empty <appversion/> element parses as
+            // @"" (not nil) and substringToIndex:1 below raised.
+            if (appversion.length == 0) {
                 [_callback pairFailed:@"Missing XML element"];
                 return;
             }            
@@ -143,7 +145,13 @@
     
     NSData* encServerChallengeResp = [Utils hexToBytes:[challengeResp getStringTag:@"challengeresponse"]];
     NSData* decServerChallengeResp = [cryptoMan aesDecrypt:encServerChallengeResp withKey:aesKey];
-    
+    // Review-7: a short/malformed challenge response must fail
+    // the stage, not raise in subdataWithRange: below.
+    if (decServerChallengeResp.length < (NSUInteger)(hashLength + 16)) {
+        [self finishPairing:bgId forResponse:challengeResp withFallbackError:@"Pairing stage #2 failed"];
+        return;
+    }
+
     NSData* serverResponse = [decServerChallengeResp subdataWithRange:NSMakeRange(0, hashLength)];
     NSData* serverChallenge = [decServerChallengeResp subdataWithRange:NSMakeRange(hashLength, 16)];
     
@@ -171,6 +179,12 @@
     }
     
     NSData* serverSecretResp = [Utils hexToBytes:[secretResp getStringTag:@"pairingsecret"]];
+    // Review-7: same guard as stage #2 — a short pairingsecret
+    // must fail the stage, not raise in subdataWithRange:.
+    if (serverSecretResp.length < 16) {
+        [self finishPairing:bgId forResponse:secretResp withFallbackError:@"Pairing stage #3 failed"];
+        return;
+    }
     NSData* serverSecret = [serverSecretResp subdataWithRange:NSMakeRange(0, 16)];
     NSData* serverSignature = [serverSecretResp subdataWithRange:NSMakeRange(16, serverSecretResp.length - 16)];
     
