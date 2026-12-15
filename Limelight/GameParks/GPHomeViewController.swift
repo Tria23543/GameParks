@@ -23,8 +23,10 @@ final class GPHomeViewController: GPBaseViewController {
     /// A-20: the app key the hero card displays; resolved at tap
     /// time, never recomputed.
     private var heroAppKey: String?
-    /// A-113: a pull is waiting for its first notification.
-    private var refreshAwaitingNotification = false
+    /// Round-32: generation of the current pull-to-refresh;
+    /// the spinner ends only when THAT refresh's chain
+    /// (scan + probe + app-list fetch) completes.
+    private var refreshGeneration = 0
     private var railScrollViews: [UIScrollView] = []
     /// Round-30: hosts shown in the switcher, by chip tag.
     private var switcherHosts: [TemporaryHost] = []
@@ -68,25 +70,25 @@ final class GPHomeViewController: GPBaseViewController {
     }
 
     @objc private func stateChanged() {
-        // A-113: the first notification after a pull ends the spinner.
-        if refreshAwaitingNotification {
-            refreshAwaitingNotification = false
-            refreshControl.endRefreshing()
-        }
         requestContentRebuild()
     }
 
     @objc private func pulledToRefresh() {
-        GPSessionController.shared().rescanLocalNetwork()
-        // A-113: the spinner ends on the first hosts/app-list
-        // notification after the pull (see stateChanged); this timer
-        // is only a backstop if no notification ever arrives.
-        refreshAwaitingNotification = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
-            guard let self = self, self.refreshAwaitingNotification else { return }
-            self.refreshAwaitingNotification = false
+        // Round-32: the spinner is tied to this refresh —
+        // it used to end on the first unrelated hosts/app-
+        // list notification (a discovery poll, box art
+        // landing) or a 2 s timer, while the forced probe/
+        // fetch it started was still running. The session
+        // now completes exactly once when the refresh chain
+        // finishes; a newer pull supersedes this one.
+        refreshGeneration += 1
+        let generation = refreshGeneration
+        GPSessionController.shared().rescanLocalNetwork(withCompletion: { [weak self] in
+            guard let self = self,
+                  self.refreshGeneration == generation else { return }
             self.refreshControl.endRefreshing()
-        }
+            self.requestContentRebuild()
+        })
     }
 
     // MARK: - Rendering
@@ -183,6 +185,19 @@ final class GPHomeViewController: GPBaseViewController {
             message.actionButton.addTarget(self, action: #selector(retryAppList), for: .touchUpInside)
             dynamicStack.addArrangedSubview(message)
             return
+        }
+
+        // Round-32: an app-list failure with a cached list
+        // showed no error at all — the stale list rendered
+        // as if fresh. Say so above it, with a retry.
+        if let error = session.appListError(for: host) {
+            let message = GPMessageView()
+            message.configure(
+                title: "Couldn't refresh your games",
+                message: "\(error) Showing the last list GameParks loaded.",
+                actionTitle: "Try again")
+            message.actionButton.addTarget(self, action: #selector(retryAppList), for: .touchUpInside)
+            dynamicStack.addArrangedSubview(message)
         }
 
         // Continue playing: the most recently played game that's

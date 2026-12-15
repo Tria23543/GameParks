@@ -225,7 +225,25 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
 // never drops the queue.
 - (void)gpEnqueueStreamAlert:(UIAlertController *)alert
                      failure:(BOOL)failure {
-    if (_gpTornDown) {
+    if (_gpTornDown || alert == nil) {
+        return;
+    }
+    // Review-32: coalesce on _gpStreamFailed. Failure
+    // callbacks are not mutually exclusive — stageFailed,
+    // connectionTerminated and launchFailed can all fire
+    // for one dead session — and the bound below never
+    // drops a failure alert, so each extra failure grew
+    // the queue past its cap without limit, every queued
+    // alert's OK handler retaining this screen through
+    // the queue (a retain cycle until teardown happened
+    // to clear it). The session is already dead and the
+    // first failure alert's OK is the exit; later failure
+    // alerts say nothing new, and non-failure alerts
+    // (clipboard/restart) are moot over a dead stream and
+    // would only present after that exit. Drop both once
+    // failed — with at most one failure ever queued, the
+    // cap below is a hard bound again.
+    if (_gpStreamFailed) {
         return;
     }
     if (failure) {
@@ -1433,8 +1451,15 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
                                                                               message:message
                                                                        preferredStyle:UIAlertControllerStyleAlert];
         [Utils addHelpOptionToDialog:conTermAlert];
+        // Review-32: weak capture — the pending-alert queue
+        // (an ivar of this screen) retains the alert, so a
+        // handler retaining self closed a retain cycle for
+        // as long as the alert sat queued. If this screen
+        // is already gone when OK is tapped there is
+        // nothing left to return from.
+        __weak typeof(self) weakSelf = self;
         [conTermAlert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(UIAlertAction* action){
-            [self returnToMainFrame];
+            [weakSelf returnToMainFrame];
         }]];
         [self gpPresentFailureAlert:conTermAlert];
     });
@@ -1465,8 +1490,15 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
 }
 
 - (void) stageFailed:(const char*)stageName withError:(int)errorCode portTestFlags:(int)portTestFlags {
-    Log(LOG_I, @"Stage %s failed: %d", stageName, errorCode);
-    
+    Log(LOG_I, @"Stage %s failed: %d", stageName != NULL ? stageName : "", errorCode);
+    // Review-32: copy the name now, as stageStarting
+    // already does — the caller's buffer is not
+    // guaranteed to outlive the async block below, which
+    // read stageName after the hop (use-after-free if
+    // the connection machinery freed/reused it meanwhile).
+    NSString *stage = stageName != NULL
+        ? [NSString stringWithUTF8String:stageName] : @"";
+
     unsigned int portTestResults = LiTestClientConnectivity(CONN_TEST_SERVER, 443, portTestFlags);
 
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -1482,7 +1514,7 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
         // only if this screen still owns the chrome).
         [self gpReleaseIdleTimer];
 
-        NSString* message = [NSString stringWithFormat:@"%s failed with error %d", stageName, errorCode];
+        NSString* message = [NSString stringWithFormat:@"%@ failed with error %d", stage, errorCode];
         if (portTestFlags != 0) {
             char failingPorts[256];
             LiStringifyPortFlags(portTestFlags, "\n", failingPorts, sizeof(failingPorts));
@@ -1496,8 +1528,9 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
                                                                        message:message
                                                                 preferredStyle:UIAlertControllerStyleAlert];
         [Utils addHelpOptionToDialog:alert];
+        __weak typeof(self) weakSelf = self; // Review-32: see connectionTerminated:
         [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(UIAlertAction* action){
-            [self returnToMainFrame];
+            [weakSelf returnToMainFrame];
         }]];
         [self gpPresentFailureAlert:alert];
     });
@@ -1523,8 +1556,9 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
                                                                        message:message
                                                                 preferredStyle:UIAlertControllerStyleAlert];
         [Utils addHelpOptionToDialog:alert];
+        __weak typeof(self) weakSelf = self; // Review-32: see connectionTerminated:
         [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(UIAlertAction* action){
-            [self returnToMainFrame];
+            [weakSelf returnToMainFrame];
         }]];
         [self gpPresentFailureAlert:alert];
     });

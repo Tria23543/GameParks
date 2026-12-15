@@ -216,6 +216,17 @@ static const int MAX_REQUEST_COUNT = 4;
                 options:0
                 errorHandler:nil];
         NSMutableArray<NSURL*> *files = [NSMutableArray array];
+        // Review-32: the size each file contributed to
+        // totalBytes, kept for the eviction accounting
+        // below. Subtracting a size re-read at eviction
+        // time from a total built at enumeration time
+        // mixed two snapshots: a file replaced/grown
+        // between them subtracted more than it ever
+        // added, and the unsigned total underflowed to
+        // ~2^64 — the loop then evicted every tier file
+        // and still reported exabytes remaining.
+        NSMutableDictionary<NSURL*, NSNumber*> *enumeratedSizes =
+            [NSMutableDictionary dictionary];
         unsigned long long totalBytes = 0;
         for (NSURL *fileURL in enumerator) {
             NSNumber *isRegularFile = nil;
@@ -228,6 +239,8 @@ static const int MAX_REQUEST_COUNT = 4;
             [fileURL getResourceValue:&fileSize
                                forKey:NSURLFileSizeKey error:nil];
             totalBytes += fileSize.unsignedLongLongValue;
+            enumeratedSizes[fileURL] =
+                @(fileSize.unsignedLongLongValue);
             [files addObject:fileURL];
         }
         if (totalBytes <= GPBoxArtCacheBudgetBytes) {
@@ -277,18 +290,62 @@ static const int MAX_REQUEST_COUNT = 4;
                 [unprotectedFiles addObject:fileURL];
             }
         }
+        // Saturating subtraction for every totalBytes
+        // adjustment below: whatever the filesystem did
+        // between enumeration and eviction, the unsigned
+        // total must never wrap (Review-32, above).
+        unsigned long long (^saturatingSubtract)(
+            unsigned long long, unsigned long long) =
+            ^unsigned long long(unsigned long long total,
+                                unsigned long long amount) {
+                return amount >= total ? 0 : total - amount;
+            };
         for (NSArray<NSURL*> *tier in
              @[unprotectedFiles, directoryProtectedFiles]) {
             for (NSURL *fileURL in tier) {
                 if (totalBytes <= GPBoxArtCacheBudgetBytes) {
                     break;
                 }
-                NSNumber *fileSize = nil;
-                [fileURL getResourceValue:&fileSize
+                unsigned long long enumeratedSize =
+                    enumeratedSizes[fileURL].unsignedLongLongValue;
+                // Recheck the size before evicting (dropping
+                // NSURL's cached value first, or the recheck
+                // just re-reads the enumeration snapshot).
+                [fileURL removeCachedResourceValueForKey:
+                    NSURLFileSizeKey];
+                NSNumber *currentSize = nil;
+                [fileURL getResourceValue:&currentSize
                                    forKey:NSURLFileSizeKey error:nil];
+                if (currentSize == nil) {
+                    if (![[NSFileManager defaultManager]
+                            fileExistsAtPath:fileURL.path]) {
+                        // Already gone (another pass, a stale
+                        // delete): its enumerated bytes no
+                        // longer count against the budget.
+                        totalBytes = saturatingSubtract(
+                            totalBytes, enumeratedSize);
+                    }
+                    continue;
+                }
+                if (currentSize.unsignedLongLongValue
+                        != enumeratedSize) {
+                    // Changed since enumeration — most
+                    // likely a retriever just rewrote this
+                    // cover, so it is current art, not the
+                    // stale file that was ranked. Skip it
+                    // this pass (the next pass re-ranks it
+                    // by its new mtime) and charge the
+                    // total its current size, not the
+                    // enumerated one.
+                    totalBytes = saturatingSubtract(
+                        totalBytes, enumeratedSize)
+                        + currentSize.unsignedLongLongValue;
+                    continue;
+                }
                 if ([[NSFileManager defaultManager] removeItemAtURL:fileURL
                                                               error:nil]) {
-                    totalBytes -= fileSize.unsignedLongLongValue;
+                    totalBytes = saturatingSubtract(
+                        totalBytes, enumeratedSize);
                 }
             }
             if (totalBytes <= GPBoxArtCacheBudgetBytes) {

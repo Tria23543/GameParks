@@ -349,6 +349,17 @@ import GameController
                 message.actionButton.addTarget(self, action: #selector(retryAppList), for: .touchUpInside)
                 dynamicStack.addArrangedSubview(message)
             } else {
+                // Round-32: failure with a cached list must
+                // be visible, not silently stale (see Home).
+                if let error = session.appListError(for: host) {
+                    let message = GPMessageView()
+                    message.configure(
+                        title: "Couldn't refresh your games",
+                        message: "\(error) Showing the last list GameParks loaded.",
+                        actionTitle: "Try again")
+                    message.actionButton.addTarget(self, action: #selector(retryAppList), for: .touchUpInside)
+                    dynamicStack.addArrangedSubview(message)
+                }
                 dynamicStack.addArrangedSubview(gpSectionHeader("Games on this host"))
                 for app in apps {
                     let row = GPAppRow()

@@ -456,9 +456,24 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
     
     // Referenced the VP9 code in Chrome that performs a similar function
     // https://source.chromium.org/chromium/chromium/src/+/main:media/gpu/mac/vt_config_util.mm;drc=977dc02c431b4979e34c7792bc3d646f649dacb4;l=155
+    // Review-32: getAv1CodecConfigurationBox: returns nil
+    // when ff_isom_write_av1c fails (malformed/truncated
+    // IDR) — embedding that nil in the dictionary literal
+    // raised NSInvalidArgumentException and crashed the
+    // stream instead of failing this frame. No av1C, no
+    // format description: return nil and the caller
+    // answers DR_NEED_IDR, so a fresh IDR gets another
+    // chance to build one.
+    NSData* av1CodecConfigurationBox = [self getAv1CodecConfigurationBox:frameData];
+    if (av1CodecConfigurationBox.length == 0) {
+        Log(LOG_E, @"AV1 codec configuration box unavailable for IDR frame");
+        ff_cbs_fragment_free(&cbsFrag);
+        ff_cbs_close(&cbsCtx);
+        return nil;
+    }
     extensions[(__bridge NSString*)kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms] =
     @{
-        @"av1C" : [self getAv1CodecConfigurationBox:frameData],
+        @"av1C" : av1CodecConfigurationBox,
     };
     extensions[@"BitsPerComponent"] = @(bitstreamCtx->bit_depth);
     

@@ -35,6 +35,7 @@
 
 #include <Limelight.h>
 #include <unistd.h>
+#include <arpa/inet.h> // Round-32 address canonicalisation
 
 NSNotificationName const GPHostsChangedNotification = @"GPHostsChanged";
 NSNotificationName const GPAppListChangedNotification = @"GPAppListChanged";
@@ -59,6 +60,31 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
 - (void)gpPersistSelectedHost;
 - (void)gpPersistFallbackSelection;
 - (TemporaryHost *)hostWithUUID:(NSString *)uuid;
+- (NSString *)hostKeyForHost:(TemporaryHost *)host;
+- (NSArray<NSString *> *)gpAliasKeysForHost:(TemporaryHost *)host;
+- (void)gpMigrateHostKeyAliasesForHost:(TemporaryHost *)host;
+- (void)setSelectedHostInternal:(TemporaryHost *)host
+               fallbackAware:(BOOL)fallbackAware;
+- (void)activateHost:(TemporaryHost *)host
+       userInitiated:(BOOL)userInitiated
+        skipFastPath:(BOOL)skipFastPath
+             mayPair:(BOOL)mayPair
+   pairRetryAttempts:(NSUInteger)pairRetryAttempts
+          forceProbe:(BOOL)forceProbe
+          completion:(void (^)(void))completion;
+- (void)fetchAppListForHost:(TemporaryHost *)host
+                 completion:(void (^)(void))completion;
+- (void)scanLocalNetworkForce:(BOOL)force
+                   completion:(void (^)(void))completion;
+- (void)gpFinishActivationForKey:(NSString *)key
+                      completion:(void (^)(void))completion;
+- (void)gpFinishFetchForKey:(NSString *)key
+                 completion:(void (^)(void))completion;
+- (void)gpDrainScanCompletions;
+- (TemporaryApp *)gpAppForConfig:(StreamConfiguration *)config
+                          onHost:(TemporaryHost *)host;
+- (TemporaryHost *)knownHostForHost:(TemporaryHost *)host;
+- (void)retrieveMissingAssetsForHost:(TemporaryHost *)host;
 @end
 
 // GP v2.5 (A-13): PairManager's callbacks carry no sender, so each
@@ -122,6 +148,12 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
     // a remove + re-add cycle re-registered the same key.
     NSMutableDictionary<NSString *, NSNumber *> *_activationInFlight;
     NSMutableDictionary<NSString *, NSNumber *> *_fetchInFlight;
+    // Round-32: completions joined onto a coalesced
+    // activation/fetch/scan, drained exactly once when
+    // that operation's chain finishes (forced refresh).
+    NSMutableDictionary<NSString *, NSMutableArray *> *_activationCompletions;
+    NSMutableDictionary<NSString *, NSMutableArray *> *_fetchCompletions;
+    NSMutableArray *_scanCompletions;
     // GP v2.5 (A-55/A-10): per-host generation, bumped when a host is
     // removed so stale waits/failures can recognise themselves.
     NSMutableDictionary<NSString *, NSNumber *> *_hostGenerations;
@@ -190,6 +222,9 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
         _lastOnlineProofAt = [NSMutableDictionary dictionary];
         _activationInFlight = [NSMutableDictionary dictionary];
         _fetchInFlight = [NSMutableDictionary dictionary];
+        _activationCompletions = [NSMutableDictionary dictionary];
+        _fetchCompletions = [NSMutableDictionary dictionary];
+        _scanCompletions = [NSMutableArray array];
         _hostGenerations = [NSMutableDictionary dictionary];
     }
     return self;
@@ -281,6 +316,22 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
         stringForKey:@"GPSelectedHostUUIDV1"];
     TemporaryHost *restored = storedUUID.length > 0
         ? [self hostWithUUID:storedUUID] : nil;
+    if (restored == nil) {
+        // Round-32: a UUID-less selection persists by its
+        // stable key (canonical MAC / name+address).
+        NSString *storedKey = [[NSUserDefaults standardUserDefaults]
+            stringForKey:@"GPSelectedHostKeyV1"];
+        if (storedKey.length > 0) {
+            for (TemporaryHost *host in _hosts) {
+                if ([[self hostKeyForHost:host] isEqualToString:storedKey]
+                    || [[self gpAliasKeysForHost:host]
+                        containsObject:storedKey]) {
+                    restored = host;
+                    break;
+                }
+            }
+        }
+    }
     _selectedHost = restored ?: _hosts.firstObject;
     if (_selectedHost != nil) {
         // Round-31: a fallback selection (stored PC absent
@@ -295,12 +346,387 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
 
 #pragma mark - GP v2.5 coalescing / generation helpers
 
+/// Round-32: canonical MAC (12 lowercase hex digits) from
+/// any spelling — colon, hyphen, Cisco dotted, contiguous,
+/// any case — or nil for a fragment/junk/all-zero/
+/// broadcast/multicast address. Mirrors gpCanonicalMAC in
+/// GPComponents.swift.
+- (NSString *)gpCanonicalMAC:(NSString *)mac {
+    NSString *raw = [mac stringByTrimmingCharactersInSet:
+        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (raw.length == 0) {
+        return nil;
+    }
+    NSString *digits = nil;
+    NSCharacterSet *hex = [NSCharacterSet
+        characterSetWithCharactersInString:@"0123456789abcdefABCDEF"];
+    BOOL (^allHex)(NSString *) = ^BOOL(NSString *value) {
+        return value.length > 0
+            && [value rangeOfCharacterFromSet:[hex invertedSet]].location
+                == NSNotFound;
+    };
+    if ([raw containsString:@":"] || [raw containsString:@"-"]) {
+        NSString *separator = [raw containsString:@":"] ? @":" : @"-";
+        NSArray<NSString *> *groups =
+            [raw componentsSeparatedByString:separator];
+        if (groups.count != 6) {
+            return nil;
+        }
+        for (NSString *group in groups) {
+            if (group.length != 2 || !allHex(group)) {
+                return nil;
+            }
+        }
+        digits = [[groups componentsJoinedByString:@""] lowercaseString];
+    } else if ([raw containsString:@"."]) {
+        NSArray<NSString *> *groups =
+            [raw componentsSeparatedByString:@"."];
+        if (groups.count != 3) {
+            return nil;
+        }
+        for (NSString *group in groups) {
+            if (group.length != 4 || !allHex(group)) {
+                return nil;
+            }
+        }
+        digits = [[groups componentsJoinedByString:@""] lowercaseString];
+    } else {
+        if (raw.length != 12 || !allHex(raw)) {
+            return nil;
+        }
+        digits = [raw lowercaseString];
+    }
+    if ([digits isEqualToString:@"000000000000"]
+        || [digits isEqualToString:@"ffffffffffff"]) {
+        return nil;
+    }
+    unsigned int firstByte = 0;
+    [[NSScanner scannerWithString:[digits substringToIndex:2]]
+        scanHexInt:&firstByte];
+    if (firstByte & 1) {
+        return nil; // multicast: no single PC's identity
+    }
+    return digits;
+}
+
+/// Round-32: canonical address for identity comparison —
+/// port/brackets stripped, hostname lowercased with the
+/// trailing root dot removed, IPv4 octets normalised,
+/// IPv6 rendered via inet_ntop. Nil for junk. Mirrors
+/// gpCanonicalAddress in GPComponents.swift.
+- (NSString *)gpCanonicalAddress:(NSString *)address {
+    NSString *raw = [address stringByTrimmingCharactersInSet:
+        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (raw.length == 0) {
+        return nil;
+    }
+    if ([raw hasPrefix:@"["]) {
+        NSRange closing = [raw rangeOfString:@"]"];
+        if (closing.location == NSNotFound) {
+            return nil;
+        }
+        NSString *rest = [raw substringFromIndex:closing.location + 1];
+        if (rest.length > 0) {
+            if (![rest hasPrefix:@":"]) {
+                return nil;
+            }
+            NSString *port = [rest substringFromIndex:1];
+            if (port.length == 0
+                || [port rangeOfCharacterFromSet:
+                        [[NSCharacterSet decimalDigitCharacterSet]
+                            invertedSet]].location != NSNotFound) {
+                return nil;
+            }
+        }
+        raw = [raw substringWithRange:
+            NSMakeRange(1, closing.location - 1)];
+    } else if ([[raw componentsSeparatedByString:@":"]
+                   count] == 2) {
+        NSRange colon = [raw rangeOfString:@":"
+                                   options:NSBackwardsSearch];
+        NSString *port = [raw substringFromIndex:colon.location + 1];
+        if (port.length == 0
+            || [port rangeOfCharacterFromSet:
+                    [[NSCharacterSet decimalDigitCharacterSet]
+                        invertedSet]].location != NSNotFound) {
+            return nil;
+        }
+        raw = [raw substringToIndex:colon.location];
+    }
+    if ([raw hasSuffix:@"."]) {
+        raw = [raw substringToIndex:raw.length - 1];
+    }
+    if (raw.length == 0
+        || [raw rangeOfCharacterFromSet:
+                [NSCharacterSet whitespaceAndNewlineCharacterSet]].location
+            != NSNotFound
+        || [raw rangeOfCharacterFromSet:
+                [NSCharacterSet characterSetWithCharactersInString:
+                    @"/?#@\\"]].location != NSNotFound) {
+        return nil;
+    }
+    NSString *lowered = [raw lowercaseString];
+    if ([lowered containsString:@":"]) {
+        NSString *literal = lowered;
+        NSString *zone = nil;
+        NSRange percent = [literal rangeOfString:@"%"];
+        if (percent.location != NSNotFound) {
+            zone = [literal substringFromIndex:percent.location + 1];
+            literal = [literal substringToIndex:percent.location];
+            if (zone.length == 0) {
+                return nil;
+            }
+        }
+        struct in6_addr addr;
+        if (inet_pton(AF_INET6, [literal UTF8String], &addr) != 1) {
+            return nil;
+        }
+        char buffer[INET6_ADDRSTRLEN];
+        if (inet_ntop(AF_INET6, &addr, buffer, sizeof(buffer)) == NULL) {
+            return nil;
+        }
+        NSString *canonical = [NSString stringWithUTF8String:buffer];
+        return zone != nil
+            ? [NSString stringWithFormat:@"%@%%%@", canonical, zone]
+            : canonical;
+    }
+    NSArray<NSString *> *parts =
+        [lowered componentsSeparatedByString:@"."];
+    BOOL allNumeric = YES;
+    for (NSString *part in parts) {
+        if (part.length == 0
+            || [part rangeOfCharacterFromSet:
+                    [[NSCharacterSet decimalDigitCharacterSet]
+                        invertedSet]].location != NSNotFound) {
+            allNumeric = NO;
+            break;
+        }
+    }
+    if (allNumeric) {
+        if (parts.count != 4) {
+            return nil;
+        }
+        NSMutableArray<NSString *> *octets = [NSMutableArray array];
+        for (NSString *part in parts) {
+            if (part.length > 3) {
+                return nil;
+            }
+            NSInteger value = [part integerValue];
+            if (value < 0 || value > 255) {
+                return nil;
+            }
+            [octets addObject:[NSString stringWithFormat:@"%ld",
+                                (long)value]];
+        }
+        return [octets componentsJoinedByString:@"."];
+    }
+    if (lowered.length > 253) {
+        return nil;
+    }
+    for (NSString *label in parts) {
+        if (label.length == 0 || label.length > 63
+            || [label hasPrefix:@"-"] || [label hasSuffix:@"-"]) {
+            return nil;
+        }
+    }
+    return lowered;
+}
+
+- (NSString *)gpCanonicalHostName:(NSString *)name {
+    NSArray<NSString *> *words = [[name lowercaseString]
+        componentsSeparatedByCharactersInSet:
+            [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSMutableArray<NSString *> *kept = [NSMutableArray array];
+    for (NSString *word in words) {
+        if (word.length > 0) {
+            [kept addObject:word];
+        }
+    }
+    return [kept componentsJoinedByString:@" "];
+}
+
+/// Round-32: the UUID-less identity keys this host may
+/// already have state stored under (canonical MAC key and
+/// name+address key), for alias migration when it gains a
+/// UUID or a field is re-spelled.
+- (NSArray<NSString *> *)gpAliasKeysForHost:(TemporaryHost *)host {
+    NSMutableArray<NSString *> *keys = [NSMutableArray array];
+    NSString *mac = [self gpCanonicalMAC:host.mac];
+    if (mac != nil) {
+        [keys addObject:[@"mac:" stringByAppendingString:mac]];
+    }
+    // Stability order, activeAddress last (it is
+    // route-derived and flips); an alias per address field
+    // so a route flip migrates instead of orphaning.
+    NSString *name = [self gpCanonicalHostName:host.name];
+    BOOL addedAddressKey = NO;
+    for (NSString *candidate in @[host.address ?: @"",
+                                  host.localAddress ?: @"",
+                                  host.externalAddress ?: @"",
+                                  host.ipv6Address ?: @"",
+                                  host.activeAddress ?: @""]) {
+        NSString *address = [self gpCanonicalAddress:candidate];
+        if (address == nil) {
+            continue;
+        }
+        NSString *key = [NSString stringWithFormat:@"nouuid:%@|%@",
+                         name, address];
+        if (![keys containsObject:key]) {
+            [keys addObject:key];
+        }
+        addedAddressKey = YES;
+    }
+    if (!addedAddressKey && name.length > 0) {
+        [keys addObject:[NSString stringWithFormat:@"nouuid:%@|",
+                          name]];
+    }
+    return keys;
+}
+
 - (NSString *)hostKeyForHost:(TemporaryHost *)host {
-    // Review-12 B-L3: an empty UUID is as unmatchable as nil —
-    // keying on @"" merged every UUID-less host's generations
-    // and in-flight state into one.
-    return host.uuid.length > 0 ? host.uuid
-        : [NSString stringWithFormat:@"%p", host];
+    // Review-12 B-L3: an empty UUID is as unmatchable as nil.
+    // Round-32: a UUID-less host keys by its stable
+    // identity (canonical MAC, else canonical
+    // name+address), not its pointer — a replacement
+    // instance of the same PC keeps its generation,
+    // in-flight state, online proof, ping and app-list
+    // error instead of orphaning them. The pointer is
+    // only for a host with no identity at all.
+    if (host.uuid.length > 0) {
+        return host.uuid;
+    }
+    NSArray<NSString *> *aliases = [self gpAliasKeysForHost:host];
+    if (aliases.count > 0) {
+        return aliases.firstObject;
+    }
+    return [NSString stringWithFormat:@"%p", host];
+}
+
+/// Round-32: move any state stored under this host's
+/// alias keys (UUID-less forms, re-spellings) onto its
+/// current key — the migration that lets a host gain a
+/// UUID without losing generation/in-flight/proof/ping/
+/// error state. Call on the main queue at operation
+/// entry points; the dictionaries are individually
+/// synchronised where they already were.
+- (void)gpMigrateHostKeyAliasesForHost:(TemporaryHost *)host {
+    if (host == nil) {
+        return;
+    }
+    NSString *current = [self hostKeyForHost:host];
+    for (NSString *alias in [self gpAliasKeysForHost:host]) {
+        if ([alias isEqualToString:current]) {
+            continue;
+        }
+        @synchronized (_hostGenerations) {
+            NSNumber *old = _hostGenerations[alias];
+            if (old != nil) {
+                NSUInteger merged = MAX(old.unsignedIntegerValue,
+                    [_hostGenerations[current] unsignedIntegerValue]);
+                _hostGenerations[current] = @(merged);
+                [_hostGenerations removeObjectForKey:alias];
+            }
+        }
+        @synchronized (_activationInFlight) {
+            if (_activationInFlight[current] == nil
+                && _activationInFlight[alias] != nil) {
+                _activationInFlight[current] = _activationInFlight[alias];
+            }
+            [_activationInFlight removeObjectForKey:alias];
+        }
+        @synchronized (_fetchInFlight) {
+            if (_fetchInFlight[current] == nil
+                && _fetchInFlight[alias] != nil) {
+                _fetchInFlight[current] = _fetchInFlight[alias];
+            }
+            [_fetchInFlight removeObjectForKey:alias];
+        }
+        @synchronized (_activationCompletions) {
+            NSMutableArray *old = _activationCompletions[alias];
+            if (old.count > 0) {
+                NSMutableArray *merged =
+                    _activationCompletions[current]
+                        ?: [NSMutableArray array];
+                [merged addObjectsFromArray:old];
+                _activationCompletions[current] = merged;
+            }
+            [_activationCompletions removeObjectForKey:alias];
+        }
+        @synchronized (_fetchCompletions) {
+            NSMutableArray *old = _fetchCompletions[alias];
+            if (old.count > 0) {
+                NSMutableArray *merged =
+                    _fetchCompletions[current] ?: [NSMutableArray array];
+                [merged addObjectsFromArray:old];
+                _fetchCompletions[current] = merged;
+            }
+            [_fetchCompletions removeObjectForKey:alias];
+        }
+        if (_appListErrors[current] == nil
+            && _appListErrors[alias] != nil) {
+            _appListErrors[current] = _appListErrors[alias];
+        }
+        [_appListErrors removeObjectForKey:alias];
+        if (_pingSamplesMs[current] == nil
+            && _pingSamplesMs[alias] != nil) {
+            _pingSamplesMs[current] = _pingSamplesMs[alias];
+            _pingSampleDates[current] = _pingSampleDates[alias];
+        }
+        [_pingSamplesMs removeObjectForKey:alias];
+        [_pingSampleDates removeObjectForKey:alias];
+        @synchronized (_lastOnlineProofAt) {
+            NSDate *old = _lastOnlineProofAt[alias];
+            NSDate *kept = _lastOnlineProofAt[current];
+            if (old != nil
+                && (kept == nil
+                    || [old compare:kept] == NSOrderedDescending)) {
+                _lastOnlineProofAt[current] = old;
+            }
+            [_lastOnlineProofAt removeObjectForKey:alias];
+        }
+    }
+}
+
+/// Round-32: drain joined completions exactly once, on
+/// the main queue.
+- (void)gpFinishActivationForKey:(NSString *)key
+                      completion:(void (^)(void))completion {
+    NSMutableArray *pending = nil;
+    @synchronized (_activationCompletions) {
+        pending = _activationCompletions[key];
+        [_activationCompletions removeObjectForKey:key];
+    }
+    if (completion == nil && pending.count == 0) {
+        return;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        for (void (^block)(void) in pending) {
+            block();
+        }
+        if (completion != nil) {
+            completion();
+        }
+    });
+}
+
+- (void)gpFinishFetchForKey:(NSString *)key
+                 completion:(void (^)(void))completion {
+    NSMutableArray *pending = nil;
+    @synchronized (_fetchCompletions) {
+        pending = _fetchCompletions[key];
+        [_fetchCompletions removeObjectForKey:key];
+    }
+    if (completion == nil && pending.count == 0) {
+        return;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        for (void (^block)(void) in pending) {
+            block();
+        }
+        if (completion != nil) {
+            completion();
+        }
+    });
 }
 
 - (NSUInteger)generationForHostKey:(NSString *)key {
@@ -329,7 +755,30 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
     if ([_hosts indexOfObjectIdenticalTo:host] != NSNotFound) {
         return host;
     }
-    return [self hostWithUUID:host.uuid];
+    TemporaryHost *byUUID = [self hostWithUUID:host.uuid];
+    if (byUUID != nil) {
+        return byUUID;
+    }
+    // Round-32: a UUID-less divergent instance resolves by
+    // its stable identity key, but only when exactly one
+    // known host carries it — never a first-in-list guess
+    // between duplicates.
+    NSString *key = [self hostKeyForHost:host];
+    if ([key hasPrefix:@"mac:"] || [key hasPrefix:@"nouuid:"]) {
+        TemporaryHost *match = nil;
+        for (TemporaryHost *candidate in _hosts) {
+            if ([[self hostKeyForHost:candidate] isEqualToString:key]
+                || [[self gpAliasKeysForHost:candidate]
+                    containsObject:key]) {
+                if (match != nil && match != candidate) {
+                    return nil;
+                }
+                match = candidate;
+            }
+        }
+        return match;
+    }
+    return nil;
 }
 
 /// GP v2.7 (C-13): end-of-operation key removal is generation-
@@ -383,8 +832,21 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     if (_selectedHost.uuid.length > 0) {
         [defaults setObject:_selectedHost.uuid forKey:@"GPSelectedHostUUIDV1"];
+        [defaults removeObjectForKey:@"GPSelectedHostKeyV1"];
+    } else if (_selectedHost != nil) {
+        // Round-32: a UUID-less selection persists by its
+        // stable key instead of clearing the stored choice
+        // (which resurrected the previously selected PC).
+        [defaults removeObjectForKey:@"GPSelectedHostUUIDV1"];
+        NSString *key = [self hostKeyForHost:_selectedHost];
+        if ([key hasPrefix:@"mac:"] || [key hasPrefix:@"nouuid:"]) {
+            [defaults setObject:key forKey:@"GPSelectedHostKeyV1"];
+        } else {
+            [defaults removeObjectForKey:@"GPSelectedHostKeyV1"];
+        }
     } else {
         [defaults removeObjectForKey:@"GPSelectedHostUUIDV1"];
+        [defaults removeObjectForKey:@"GPSelectedHostKeyV1"];
     }
 }
 
@@ -393,13 +855,35 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
 /// only when it does not overwrite a stored choice whose
 /// PC is currently absent. An explicit selection always
 /// persists via gpPersistSelectedHost.
+/// Round-32: activation and removal-replacement are
+/// fallback selections too (see setSelectedHostInternal:
+/// fallbackAware:) — they used to persist through the
+/// explicit path and defeat this preservation.
 - (void)gpPersistFallbackSelection {
-    NSString *storedUUID = [[NSUserDefaults standardUserDefaults]
-        stringForKey:@"GPSelectedHostUUIDV1"];
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    NSString *storedUUID = [defaults stringForKey:@"GPSelectedHostUUIDV1"];
     if (storedUUID.length > 0
         && ![storedUUID isEqualToString:_selectedHost.uuid]
         && [self hostWithUUID:storedUUID] == nil) {
         return; // keep the absent PC's stored choice
+    }
+    NSString *storedKey = [defaults stringForKey:@"GPSelectedHostKeyV1"];
+    if (storedKey.length > 0 && _selectedHost != nil
+        && ![[self hostKeyForHost:_selectedHost] isEqualToString:storedKey]
+        && ![[self gpAliasKeysForHost:_selectedHost]
+            containsObject:storedKey]) {
+        BOOL present = NO;
+        for (TemporaryHost *host in _hosts) {
+            if ([[self hostKeyForHost:host] isEqualToString:storedKey]
+                || [[self gpAliasKeysForHost:host]
+                    containsObject:storedKey]) {
+                present = YES;
+                break;
+            }
+        }
+        if (!present) {
+            return; // keep the absent PC's stored choice
+        }
     }
     [self gpPersistSelectedHost];
 }
@@ -431,9 +915,22 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
 /// left. Re-selecting the same host (including a divergent instance
 /// of the same UUID — the key is the UUID) bumps nothing.
 - (void)setSelectedHostInternal:(TemporaryHost *)host {
+    [self setSelectedHostInternal:host fallbackAware:NO];
+}
+
+/// Round-32: fallbackAware selections (activation of a
+/// fallback host, removal replacement) must not persist
+/// over a stored choice whose PC is absent; explicit
+/// selections (selectHost:, add-by-address) always do.
+- (void)setSelectedHostInternal:(TemporaryHost *)host
+               fallbackAware:(BOOL)fallbackAware {
     TemporaryHost *previous = _selectedHost;
     _selectedHost = host;
-    [self gpPersistSelectedHost];
+    if (fallbackAware) {
+        [self gpPersistFallbackSelection];
+    } else {
+        [self gpPersistSelectedHost];
+    }
     if (previous == nil || previous == host) {
         return;
     }
@@ -473,6 +970,26 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
     [_scanner cancel];
     _scanInProgress = NO;
     _lastScanStart = nil;
+    // Round-32: a cancelled sweep still completes any
+    // refresh waiting on it — the spinner must not hang.
+    [self gpDrainScanCompletions];
+}
+
+/// Round-32: invoke joined scan completions exactly once.
+- (void)gpDrainScanCompletions {
+    NSMutableArray *pending = nil;
+    @synchronized (_scanCompletions) {
+        pending = [_scanCompletions mutableCopy];
+        [_scanCompletions removeAllObjects];
+    }
+    if (pending.count == 0) {
+        return;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        for (void (^block)(void) in pending) {
+            block();
+        }
+    });
 }
 
 /// Writes Glenda's settled defaults (1080p, 60 fps, 20 Mb/s, codec
@@ -826,43 +1343,89 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
 #pragma mark - Subnet scan
 
 - (void)rescanLocalNetwork {
+    [self rescanLocalNetworkWithCompletion:nil];
+}
+
+- (void)rescanLocalNetworkWithCompletion:(void (^)(void))completion {
     // Round-30: this is the explicit user refresh (Search
     // again / pull-to-refresh) — it must never silently
     // no-op on the 20 s sweep throttle, and it must also
     // reactivate/refetch the selected host, not just sweep.
+    // Round-32: completion fires exactly once when the
+    // sweep AND the forced probe/fetch chain finish, and
+    // the probe is forced past the StateUnknown wait — a
+    // refresh used to end having probed and fetched
+    // nothing when the state was still unknown.
     if (_pairingInProgress || _streamActive) {
+        if (completion != nil) {
+            dispatch_async(dispatch_get_main_queue(), completion);
+        }
         return;
     }
     [_discMan resetDiscoveryState];
     [_discMan startDiscovery];
-    [self scanLocalNetworkForce:YES];
     if (_selectedHost == nil && _hosts.count > 0) {
         _selectedHost = _hosts.firstObject;
         [self gpPersistFallbackSelection]; // Round-31
     }
     TemporaryHost *selected = _selectedHost;
-    if (selected != nil && [self knownHostForHost:selected] != nil) {
-        // Round-31 ordering: forced refresh used to start
-        // the app-list fetch immediately, in parallel with
-        // the forced server-info activation — the fetch
-        // could fail (host still waking / discovery
-        // paused) and mark the PC offline even as the
-        // activation proved it online. Activation's own
-        // success path fetches the app list, so refresh
-        // starts exactly one chain: server-info first,
-        // app list after it succeeds.
+    BOOL willActivate = selected != nil
+        && [self knownHostForHost:selected] != nil;
+    dispatch_group_t group = dispatch_group_create();
+    dispatch_group_enter(group);
+    [self scanLocalNetworkForce:YES completion:^{
+        dispatch_group_leave(group);
+    }];
+    if (willActivate) {
+        // Round-31 ordering: exactly one chain — server-info
+        // first, app list after it succeeds (see the
+        // activation success path).
+        dispatch_group_enter(group);
         [self activateHost:selected userInitiated:NO
-              skipFastPath:YES mayPair:NO];
+              skipFastPath:YES mayPair:NO pairRetryAttempts:0
+                forceProbe:YES completion:^{
+            dispatch_group_leave(group);
+        }];
+    }
+    if (completion != nil) {
+        dispatch_group_notify(group, dispatch_get_main_queue(),
+                              completion);
     }
 }
 
 - (void)scanLocalNetworkForce:(BOOL)force {
-    if (_discMan == nil || _scanner == nil || _scanInProgress) {
+    [self scanLocalNetworkForce:force completion:nil];
+}
+
+- (void)scanLocalNetworkForce:(BOOL)force
+                   completion:(void (^)(void))completion {
+    if (_discMan == nil || _scanner == nil) {
+        if (completion != nil) {
+            dispatch_async(dispatch_get_main_queue(), completion);
+        }
+        return;
+    }
+    if (_scanInProgress) {
+        // Round-32: join the sweep already running instead
+        // of completing before it (or never).
+        if (completion != nil) {
+            @synchronized (_scanCompletions) {
+                [_scanCompletions addObject:[completion copy]];
+            }
+        }
         return;
     }
     if (!force && _lastScanStart != nil
         && [[NSDate date] timeIntervalSinceDate:_lastScanStart] < 20) {
+        if (completion != nil) {
+            dispatch_async(dispatch_get_main_queue(), completion);
+        }
         return;
+    }
+    if (completion != nil) {
+        @synchronized (_scanCompletions) {
+            [_scanCompletions addObject:[completion copy]];
+        }
     }
     // Review-27: capture host generations before the sweep
     // starts (see adoptScannedHost:generationsAtStart:).
@@ -933,6 +1496,7 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
             // next real attempt for the full interval.
             strongSelf->_lastScanStart = nil;
         }
+        [strongSelf gpDrainScanCompletions]; // Round-32
     }];
 }
 
@@ -952,10 +1516,11 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
 // discovery stopped until the watchdog).
 - (void)activateHost:(TemporaryHost *)host userInitiated:(BOOL)userInitiated skipFastPath:(BOOL)skipFastPath mayPair:(BOOL)mayPair {
     [self activateHost:host userInitiated:userInitiated skipFastPath:skipFastPath
-               mayPair:mayPair pairRetryAttempts:0];
+               mayPair:mayPair pairRetryAttempts:0
+            forceProbe:NO completion:nil];
 }
 
-- (void)activateHost:(TemporaryHost *)host userInitiated:(BOOL)userInitiated skipFastPath:(BOOL)skipFastPath mayPair:(BOOL)mayPair pairRetryAttempts:(NSUInteger)pairRetryAttempts {
+- (void)activateHost:(TemporaryHost *)host userInitiated:(BOOL)userInitiated skipFastPath:(BOOL)skipFastPath mayPair:(BOOL)mayPair pairRetryAttempts:(NSUInteger)pairRetryAttempts forceProbe:(BOOL)forceProbe completion:(void (^)(void))completion {
     // Review-26: membership first. Activating a removed
     // (or never-added) host re-selected it, probed it,
     // and could fetch/pair it back into existence — the
@@ -967,10 +1532,14 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
         Log(LOG_W, @"GameParks: activation for a host that is not known; ignoring");
         dispatch_async(dispatch_get_main_queue(), ^{
             [self postHostsChanged];
+            if (completion != nil) {
+                completion();
+            }
         });
         return;
     }
     host = knownHost;
+    [self gpMigrateHostKeyAliasesForHost:host]; // Round-32
     // Review-8: a FRESH pairing request (sheet shown / Try again)
     // clears any cancelled flag left by an earlier cancel, so the
     // coalesced-retry guard below can use that flag to tell
@@ -978,7 +1547,11 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
     if (mayPair && pairRetryAttempts == 0) {
         _pairingCancelled = NO;
     }
-    [self setSelectedHostInternal:host];
+    // Round-32: activation is not an explicit selection —
+    // activating a fallback host must not persist over a
+    // stored choice whose PC is absent. Explicit taps
+    // select first (selectHost:), which already persisted.
+    [self setSelectedHostInternal:host fallbackAware:YES];
 
     // Upstream fast path: online, paired, and a cached app list —
     // skip straight to the app list fetch.
@@ -987,7 +1560,11 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
         && host.pairState == PairStatePaired
         && host.serverCert.length > 0 // Review-13 B-M1
         && host.appList.count > 0) {
-        [self fetchAppListForHost:host];
+        NSString *fastKey = [self hostKeyForHost:host];
+        [self fetchAppListForHost:host completion:^{
+            [self gpFinishActivationForKey:fastKey
+                                completion:completion];
+        }];
         return;
     }
 
@@ -1001,6 +1578,19 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
     @synchronized (_activationInFlight) {
         if (_activationInFlight[hostKey] != nil) {
             coalesced = YES;
+            // Round-32: a coalesced non-pairing caller joins
+            // the in-flight chain's completion instead of
+            // completing early (or never). Pairing retries
+            // carry their completion themselves below.
+            if (!mayPair && !forceProbe && completion != nil) {
+                @synchronized (_activationCompletions) {
+                    NSMutableArray *pending =
+                        _activationCompletions[hostKey]
+                            ?: [NSMutableArray array];
+                    [pending addObject:[completion copy]];
+                    _activationCompletions[hostKey] = pending;
+                }
+            }
         } else {
             _activationInFlight[hostKey] = @(generation);
         }
@@ -1029,17 +1619,46 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
                 if (self->_pairingInProgress || host.pairState == PairStatePaired
                     || self->_pairingCancelled
                     || self.pairingCallbackOwner == nil) {
+                    if (completion != nil) {
+                        completion();
+                    }
                     return;
                 }
                 TemporaryHost *selected = self->_selectedHost;
                 if (selected != host
                     && !(host.uuid.length > 0 && [selected.uuid isEqualToString:host.uuid])) {
+                    if (completion != nil) {
+                        completion();
+                    }
                     return;
                 }
                 [self activateHost:host userInitiated:userInitiated
                     skipFastPath:skipFastPath mayPair:mayPair
-               pairRetryAttempts:pairRetryAttempts + 1];
+               pairRetryAttempts:pairRetryAttempts + 1
+                      forceProbe:forceProbe completion:completion];
             });
+        } else if (mayPair && completion != nil) {
+            // Retry bound exhausted: complete, never hang.
+            dispatch_async(dispatch_get_main_queue(), completion);
+        }
+        // Round-32: a forced probe must not be coalesced
+        // away by an in-flight activation that may end in
+        // the StateUnknown wait without probing — retry
+        // until this activation can run its own probe.
+        if (forceProbe && !mayPair) {
+            if (pairRetryAttempts < 240) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                    (int64_t)(0.5 * NSEC_PER_SEC)),
+                    dispatch_get_main_queue(), ^{
+                    [self activateHost:host
+                         userInitiated:userInitiated
+                          skipFastPath:skipFastPath mayPair:mayPair
+                     pairRetryAttempts:pairRetryAttempts + 1
+                            forceProbe:YES completion:completion];
+                });
+            } else if (completion != nil) {
+                dispatch_async(dispatch_get_main_queue(), completion);
+            }
         }
         return;
     }
@@ -1049,7 +1668,11 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
         // GP v2.5 (A-10): bounded (max 15 iterations) and abandoned if
         // the host was removed (generation bump) or a stream started.
         int unknownWaits = 0;
-        while (host.state == StateUnknown && unknownWaits++ < 15) {
+        // Round-32: a forced refresh probes immediately —
+        // waiting out StateUnknown and returning probed and
+        // fetched nothing.
+        while (!forceProbe && host.state == StateUnknown
+               && unknownWaits++ < 15) {
             if ([self generationForHostKey:hostKey] != generation || self->_streamActive) {
                 break;
             }
@@ -1062,9 +1685,11 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
         // server-info round trip, fetch, or pairing attempt.
         if ([self generationForHostKey:hostKey] != generation || self->_streamActive) {
             [self endActivationForKey:hostKey generation:generation];
+            [self gpFinishActivationForKey:hostKey
+                                completion:completion];
             return;
         }
-        if (host.state == StateUnknown) {
+        if (!forceProbe && host.state == StateUnknown) {
             [self endActivationForKey:hostKey generation:generation];
             // GP v2.6 (B-44): this exit used to post nothing, so
             // screens waiting on GPHostsChanged never learned the
@@ -1072,6 +1697,8 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
             dispatch_async(dispatch_get_main_queue(), ^{
                 [self postHostsChanged];
             });
+            [self gpFinishActivationForKey:hostKey
+                                completion:completion];
             return;
         }
 
@@ -1111,7 +1738,11 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
         HttpManager *hMan = [[HttpManager alloc] initWithHost:host];
         ServerInfoResponse *serverInfoResp = [[ServerInfoResponse alloc] init];
 
-        NSDate *requestStart = [NSDate date];
+        // Round-32: the ping sample measures only the
+        // successful round trip — reset before the HTTP
+        // fallback so a failed HTTPS attempt's time is not
+        // folded into the sample.
+        NSDate *successfulRequestStart = [NSDate date];
         // Exempt this host from discovery while handling the request.
         [self->_discMan pauseDiscoveryForHost:host];
         NSURLRequest *primaryRequest = [hMan newServerInfoRequest:false];
@@ -1128,11 +1759,16 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
             // unauthenticated HTTP probe, as the old fallback
             // did — but tagged, never mistaken for HTTPS.
             authenticated = NO;
+            successfulRequestStart = [NSDate date];
             serverInfoResp = [[ServerInfoResponse alloc] init];
             [hMan executeRequestSynchronously:[HttpRequest requestForResponse:serverInfoResp
                                                               withUrlRequest:[hMan newHttpServerInfoRequest]]];
         }
         [self->_discMan resumeDiscoveryForHost:host];
+        // Round-32: when this failure actually completed —
+        // online-proof currency is judged against this, not
+        // the request start (see below).
+        NSDate *failureCompletion = [NSDate date];
 
         // Review-26: a status-OK response from a DIFFERENT
         // PC (the address was reassigned; pinned HTTPS
@@ -1153,17 +1789,24 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
                 // same-generation retry cannot register (and then
                 // be failed by this stale block) in between.
                 [self endActivationForKey:hostKey generation:generation];
+                [self gpFinishActivationForKey:hostKey
+                                    completion:completion];
                 // GP v2.5 (A-55): never apply a stale failure.
                 if (![self resultIsCurrentForHost:host generation:generation key:hostKey]) {
                     return;
                 }
-                // Round-31 currency: a successful round trip
-                // that landed after this activation started
-                // proved the PC online — this older failure
-                // must not mark it offline (or error) now.
+                // Round-32 currency: only a successful round
+                // trip that completed AFTER this failure
+                // completed supersedes it. A proof from
+                // before the failure finished is older
+                // evidence than the failure — it used to
+                // suppress the offline mark and the
+                // user-initiated error for a PC that had
+                // just failed to answer.
                 NSDate *proof = [self gpLastOnlineProofForHost:host];
                 if (proof != nil
-                    && [proof compare:requestStart] == NSOrderedDescending) {
+                    && [proof compare:failureCompletion]
+                        == NSOrderedDescending) {
                     [self postHostsChanged];
                     return;
                 }
@@ -1194,6 +1837,8 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
         // mutated), so the identity half reads a stable array.
         if (![self resultIsCurrentForHost:host generation:generation key:hostKey]) {
             [self endActivationForKey:hostKey generation:generation];
+            [self gpFinishActivationForKey:hostKey
+                                completion:completion];
             return;
         }
 
@@ -1231,15 +1876,18 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
         host.state = StateOnline;
         [self gpMarkOnlineProofForHost:host]; // Round-31
 
-        NSInteger elapsedMs = MAX((NSInteger)(-[requestStart timeIntervalSinceNow] * 1000), 1);
+        NSInteger elapsedMs = MAX((NSInteger)(-[successfulRequestStart timeIntervalSinceNow] * 1000), 1);
         dispatch_async(dispatch_get_main_queue(), ^{
             // GP v2.6 (B-05): don't record a ping sample for a
             // host that was superseded while this block queued.
             if (![self resultIsCurrentForHost:host generation:generation key:hostKey]) {
                 return;
             }
-            NSMutableArray<NSNumber *> *samples = [NSMutableArray arrayWithArray:(host.uuid.length > 0 ? self->_pingSamplesMs[host.uuid] : nil) ?: @[]];
-            NSMutableArray<NSDate *> *sampleDates = [NSMutableArray arrayWithArray:(host.uuid.length > 0 ? self->_pingSampleDates[host.uuid] : nil) ?: @[]];
+            // Round-32: keyed by stable host key, so a
+            // UUID-less host has a ping too.
+            NSString *pingKey = [self hostKeyForHost:host];
+            NSMutableArray<NSNumber *> *samples = [NSMutableArray arrayWithArray:self->_pingSamplesMs[pingKey] ?: @[]];
+            NSMutableArray<NSDate *> *sampleDates = [NSMutableArray arrayWithArray:self->_pingSampleDates[pingKey] ?: @[]];
             // Round-31: samples expire — drop anything older
             // than the ping window so the average never
             // mixes a previous network/session into today's.
@@ -1264,29 +1912,35 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
                 [samples removeObjectAtIndex:0];
                 [sampleDates removeObjectAtIndex:0];
             }
-            // GP v2.8 (D-11): a nil key raises on subscript
-            // assignment — skip the write for a UUID-less host.
-            if (host.uuid.length > 0) {
-                self->_pingSamplesMs[host.uuid] = samples;
-                self->_pingSampleDates[host.uuid] = sampleDates;
-            }
+            self->_pingSamplesMs[pingKey] = samples;
+            self->_pingSampleDates[pingKey] = sampleDates;
             [self postHostsChanged];
         });
 
         if (host.pairState == PairStatePaired && host.serverCert.length > 0) {
             Log(LOG_I, @"Already Paired");
-            [self fetchAppListForHost:host];
+            // Round-32: the activation completion transfers
+            // to the fetch — a forced refresh is not done
+            // until the app list lands.
+            [self fetchAppListForHost:host completion:^{
+                [self gpFinishActivationForKey:hostKey
+                                    completion:completion];
+            }];
         }
         // Only pair when this was the result of explicit user action
         // that may pair (the pairing sheet path).
         else if (mayPair) {
             Log(LOG_I, @"Trying to pair");
             [self startPairingWithHost:host httpManager:hMan];
+            [self gpFinishActivationForKey:hostKey
+                                completion:completion];
         }
         else {
             dispatch_async(dispatch_get_main_queue(), ^{
                 [self postHostsChanged];
             });
+            [self gpFinishActivationForKey:hostKey
+                                completion:completion];
         }
         [self endActivationForKey:hostKey generation:generation];
     });
@@ -1785,9 +2439,20 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
 #pragma mark - App list (upstream: alreadyPaired + updateApplist:forHost:)
 
 - (void)fetchAppListForHost:(TemporaryHost *)host {
+    [self fetchAppListForHost:host completion:nil];
+}
+
+- (void)fetchAppListForHost:(TemporaryHost *)host
+                 completion:(void (^)(void))completion {
     if (host == nil || host.serverCert.length == 0) {
-        return; // Review-13 B-M1: applist is pinned HTTPS
+        // Review-13 B-M1: applist is pinned HTTPS. Round-32:
+        // still complete — a refresh chain must not hang.
+        if (completion != nil) {
+            dispatch_async(dispatch_get_main_queue(), completion);
+        }
+        return;
     }
+    [self gpMigrateHostKeyAliasesForHost:host]; // Round-32
     // GP v2.5 (A-11): coalesce concurrent app-list fetches per host.
     // GP v2.6 (B-33): the coalescing check now comes FIRST — in v2.5
     // the cached-list block below ran before it, so every coalesced
@@ -1798,12 +2463,27 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
     // and store it with the key, so this fetch's completions can
     // remove only their own registration.
     NSUInteger generation = [self generationForHostKey:fetchKey];
-    NSDate *fetchStart = [NSDate date]; // Round-31 currency
+    BOOL fetchCoalesced = NO;
     @synchronized (_fetchInFlight) {
         if (_fetchInFlight[fetchKey] != nil) {
-            return;
+            fetchCoalesced = YES;
+            // Round-32: join the in-flight fetch's
+            // completion instead of completing early.
+            if (completion != nil) {
+                @synchronized (_fetchCompletions) {
+                    NSMutableArray *pending =
+                        _fetchCompletions[fetchKey]
+                            ?: [NSMutableArray array];
+                    [pending addObject:[completion copy]];
+                    _fetchCompletions[fetchKey] = pending;
+                }
+            }
+        } else {
+            _fetchInFlight[fetchKey] = @(generation);
         }
-        _fetchInFlight[fetchKey] = @(generation);
+    }
+    if (fetchCoalesced) {
+        return;
     }
 
     // Serve the cached list immediately when we have one (upstream).
@@ -1832,6 +2512,7 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
         [self->_discMan pauseDiscoveryForHost:host];
         AppListResponse *appListResp = [ConnectionHelper getAppListForHost:host];
         [self->_discMan resumeDiscoveryForHost:host];
+        NSDate *fetchCompletion = [NSDate date]; // Round-32
 
         if (![appListResp isStatusOk] || [appListResp getAppList] == nil) {
             Log(LOG_W, @"Failed to get applist: %@", appListResp.statusMessage);
@@ -1839,6 +2520,8 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
                 // GP v2.7 (C-13): remove only this fetch's own
                 // coalescing registration.
                 [self endFetchForKey:fetchKey generation:generation];
+                [self gpFinishFetchForKey:fetchKey
+                               completion:completion];
                 // GP v2.5 (A-55): never apply a stale failure.
                 if (![self resultIsCurrentForHost:host generation:generation key:fetchKey]) {
                     return;
@@ -1846,12 +2529,10 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
                 // GP: the failure is recorded and posted so the
                 // screens show an honest state with Retry, where
                 // upstream shows an alert and drops to host selection.
-                // GP v2.8 (D-11): a nil key raises on subscript
-                // assignment — skip the write for a UUID-less host.
-                if (host.uuid.length > 0) {
-                    self->_appListErrors[host.uuid] =
-                        appListResp.statusMessage ?: @"Could not load the game list.";
-                }
+                // Round-32: stable host key — a UUID-less
+                // host's error is recorded and shown too.
+                self->_appListErrors[[self hostKeyForHost:host]] =
+                    appListResp.statusMessage ?: @"Could not load the game list.";
                 // Round-31: an app-list failure is not proof
                 // the PC is offline — the forced-refresh
                 // race had it marking a PC offline that
@@ -1861,11 +2542,20 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
                 // (and not currently online) is marked
                 // offline here. The error above is recorded
                 // either way, so screens still show it.
+                // Round-32: proof AGE at the failure's
+                // completion decides. A proof that completed
+                // after this failure, or within the last
+                // minute, keeps the PC online (the error
+                // above is still shown with the cached
+                // list); a stale StateOnline with an old or
+                // absent proof no longer suppresses the
+                // offline mark forever.
                 NSDate *proof = [self gpLastOnlineProofForHost:host];
-                BOOL provedOnline = host.state == StateOnline
-                    || (proof != nil
-                        && ([proof compare:fetchStart] == NSOrderedDescending
-                            || [proof timeIntervalSinceNow] > -60));
+                BOOL provedOnline = proof != nil
+                    && ([proof compare:fetchCompletion]
+                            == NSOrderedDescending
+                        || [fetchCompletion timeIntervalSinceDate:proof]
+                            <= 60);
                 if (!provedOnline) {
                     host.state = StateOffline;
                 }
@@ -1879,6 +2569,8 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
             // GP v2.7 (C-13): remove only this fetch's own
             // coalescing registration.
             [self endFetchForKey:fetchKey generation:generation];
+            [self gpFinishFetchForKey:fetchKey
+                           completion:completion];
             // GP v2.6 (B-05): gate successes as well as failures —
             // a list landing after the host was removed (or the
             // selection moved on) must not rewrite its apps in
@@ -1892,9 +2584,8 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
             // proof the PC is online.
             host.state = StateOnline;
             [self gpMarkOnlineProofForHost:host];
-            if (host.uuid.length > 0) {
-                [self->_appListErrors removeObjectForKey:host.uuid];
-            }
+            [self->_appListErrors
+                removeObjectForKey:[self hostKeyForHost:host]];
             [self postAppListChanged:host];
             [self postHostsChanged];
             // GP: with a fresh app list in hand, fetch any box art
@@ -1963,72 +2654,94 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
 }
 
 - (NSString *)appListErrorForHost:(TemporaryHost *)host {
-    // Review-3 B6: a nil key raises on subscript lookup.
-    return host.uuid.length > 0 ? _appListErrors[host.uuid] : nil; // Review-12 B-L3
-}
-
-/// Upstream updateApplist:forHost:, verbatim apart from the name.
-- (void)updateAppList:(NSSet *)newList forHost:(TemporaryHost *)host {
-    DataManager *database = [[DataManager alloc] init];
-    NSMutableSet *newHostAppList = [NSMutableSet setWithSet:host.appList];
-
-    for (TemporaryApp *app in newList) {
-        BOOL appAlreadyInList = NO;
-        for (TemporaryApp *savedApp in newHostAppList) {
-            if ([app.id isEqualToString:savedApp.id]) {
-                // Review-12 B-L6: preserve the known name when
-                // the server sent none.
-                if (app.name.length > 0) {
-                    savedApp.name = app.name;
-                }
-                // GP v2.6 (B-21): also refresh the saved app's host —
-                // a stale/duplicate host object here is what made the
-                // read side look for box art under a different host
-                // directory than the retriever wrote to.
-                savedApp.host = host;
-                savedApp.hdrSupported = app.hdrSupported;
-                // Don't propagate hidden, because we want the local data to prevail
-                appAlreadyInList = YES;
+    if (host == nil) {
+        return nil;
+    }
+    // Round-32: stable host key (UUID-less hosts included),
+    // with alias fallback for a host that gained a UUID
+    // since the error was recorded.
+    NSString *error = _appListErrors[[self hostKeyForHost:host]];
+    if (error == nil) {
+        for (NSString *alias in [self gpAliasKeysForHost:host]) {
+            error = _appListErrors[alias];
+            if (error != nil) {
                 break;
             }
         }
-        if (!appAlreadyInList) {
+    }
+    return error;
+}
+
+/// Upstream updateApplist:forHost:, with the merge built
+/// as a fresh set (Round-32): the old loop mutated
+/// savedApp.host while the app sat in an NSSet — re-keying
+/// it under a changed hash — then removed departed apps
+/// from that same set in a do/while that restarted until
+/// nothing was removed. When a removal missed its bucket
+/// in the corrupted set, removeObject: silently did
+/// nothing and the loop spun forever. Now: iterate copies,
+/// collect kept/removed by identity, and assign a fresh
+/// set built after every host assignment.
+- (void)updateAppList:(NSSet *)newList forHost:(TemporaryHost *)host {
+    DataManager *database = [[DataManager alloc] init];
+    NSArray<TemporaryApp *> *oldApps = [host.appList allObjects];
+    NSArray<TemporaryApp *> *incoming = [newList allObjects];
+    NSMutableArray<TemporaryApp *> *kept = [NSMutableArray array];
+    NSMutableSet<NSString *> *keptIDs = [NSMutableSet set];
+
+    for (TemporaryApp *app in incoming) {
+        if (app.id.length > 0 && [keptIDs containsObject:app.id]) {
+            continue; // duplicate id in one list: first wins
+        }
+        TemporaryApp *savedApp = nil;
+        for (TemporaryApp *candidate in oldApps) {
+            if (candidate == app
+                || (app.id.length > 0
+                    && [app.id isEqualToString:candidate.id])) {
+                savedApp = candidate;
+                break;
+            }
+        }
+        if (savedApp != nil) {
+            // Review-12 B-L6: preserve the known name when
+            // the server sent none.
+            if (app.name.length > 0) {
+                savedApp.name = app.name;
+            }
+            // GP v2.6 (B-21): refresh the saved app's host
+            // (box-art read/write directory agreement).
+            savedApp.host = host;
+            savedApp.hdrSupported = app.hdrSupported;
+            // Don't propagate hidden: local data prevails.
+            if (![kept containsObject:savedApp]) {
+                [kept addObject:savedApp];
+            }
+        } else {
             app.host = host;
-            [newHostAppList addObject:app];
+            [kept addObject:app];
+        }
+        if (app.id.length > 0) {
+            [keptIDs addObject:app.id];
         }
     }
 
-    BOOL appWasRemoved;
-    do {
-        appWasRemoved = NO;
-
-        for (TemporaryApp *app in newHostAppList) {
-            appWasRemoved = YES;
-            for (TemporaryApp *mergedApp in newList) {
-                if ([mergedApp.id isEqualToString:app.id]) {
-                    appWasRemoved = NO;
-                    break;
-                }
-            }
-            if (appWasRemoved) {
-                // Removing the app mutates the list we're iterating (which isn't legal).
-                // We need to jump out of this loop and restart enumeration.
-                [newHostAppList removeObject:app];
-
-                // It's important to remove the app record from the database
-                // since we'll have a constraint violation now that appList
-                // doesn't have this app in it.
-                [database removeApp:app];
-
+    // Departed apps: in the old list, not kept by identity.
+    for (TemporaryApp *app in oldApps) {
+        BOOL stillKept = NO;
+        for (TemporaryApp *keptApp in kept) {
+            if (keptApp == app) {
+                stillKept = YES;
                 break;
             }
         }
+        if (!stillKept) {
+            // Remove the record too, or the database hits a
+            // constraint violation with the app unlisted.
+            [database removeApp:app];
+        }
+    }
 
-        // Keep looping until the list is no longer being mutated
-    } while (appWasRemoved);
-
-    host.appList = newHostAppList;
-
+    host.appList = [NSSet setWithArray:kept];
     [database updateAppsForExistingHost:host];
 }
 
@@ -2078,20 +2791,46 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
         || (host.uuid.length > 0 && [_selectedHost.uuid isEqualToString:host.uuid]);
     if (removedWasSelected) {
         _selectedHost = nil;
-        [self gpPersistSelectedHost]; // Round-30: forget it too
+        // Round-32: forget the stored choice only when the
+        // removed PC IS the stored choice. Removing a
+        // fallback selection used to clear a stored absent
+        // PC's choice (and the replacement then persisted
+        // over it).
+        NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+        NSString *storedUUID = [defaults stringForKey:@"GPSelectedHostUUIDV1"];
+        NSString *storedKey = [defaults stringForKey:@"GPSelectedHostKeyV1"];
+        BOOL removedWasStored =
+            (host.uuid.length > 0
+                && [storedUUID isEqualToString:host.uuid])
+            || (storedKey.length > 0
+                && ([[self hostKeyForHost:host] isEqualToString:storedKey]
+                    || [[self gpAliasKeysForHost:host]
+                        containsObject:storedKey]));
+        if (removedWasStored) {
+            [defaults removeObjectForKey:@"GPSelectedHostUUIDV1"];
+            [defaults removeObjectForKey:@"GPSelectedHostKeyV1"];
+        }
     } else if (host.uuid.length > 0
                && [[[NSUserDefaults standardUserDefaults]
                     stringForKey:@"GPSelectedHostUUIDV1"] isEqualToString:host.uuid]) {
         [[NSUserDefaults standardUserDefaults]
             removeObjectForKey:@"GPSelectedHostUUIDV1"];
     }
+    // Round-32: clear state under the stable key and every
+    // alias form, not only the UUID.
+    NSMutableArray<NSString *> *removedKeys =
+        [NSMutableArray arrayWithObject:[self hostKeyForHost:host]];
+    [removedKeys addObjectsFromArray:[self gpAliasKeysForHost:host]];
     if (host.uuid.length > 0) {
-        [_appListErrors removeObjectForKey:host.uuid];
-        [_pingSamplesMs removeObjectForKey:host.uuid];
-        [_pingSampleDates removeObjectForKey:host.uuid]; // Round-31
+        [removedKeys addObject:host.uuid];
     }
-    @synchronized (_lastOnlineProofAt) {
-        [_lastOnlineProofAt removeObjectForKey:[self hostKeyForHost:host]];
+    for (NSString *key in removedKeys) {
+        [_appListErrors removeObjectForKey:key];
+        [_pingSamplesMs removeObjectForKey:key];
+        [_pingSampleDates removeObjectForKey:key];
+        @synchronized (_lastOnlineProofAt) {
+            [_lastOnlineProofAt removeObjectForKey:key];
+        }
     }
     if (_pairingHost != nil
         && (_pairingHost == host
@@ -2148,7 +2887,9 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
     TemporaryHost *replacement = removedWasSelected
         ? _hosts.firstObject : nil;
     if (replacement != nil) {
-        [self setSelectedHostInternal:replacement];
+        // Round-32: a removal replacement is a fallback —
+        // it must not persist over a stored absent choice.
+        [self setSelectedHostInternal:replacement fallbackAware:YES];
     }
     [self postHostsChanged];
     if (replacement != nil && !_streamActive && !_pairingInProgress) {
@@ -2455,15 +3196,39 @@ launchGeneration:(NSNumber *)launchGeneration
         if (host.serverCert == nil || ![host.serverCert isEqual:config.serverCert]) {
             continue;
         }
-        for (TemporaryApp *app in host.appList) {
-            if (app.id != nil && [app.id isEqualToString:config.appID]) {
-                app.host = host;
-                return [self streamViewControllerForApp:app];
-            }
+        TemporaryApp *app = [self gpAppForConfig:config onHost:host];
+        if (app != nil) {
+            app.host = host;
+            return [self streamViewControllerForApp:app];
         }
         // The cert matched but the app is not in this host's list:
         // no other host can be the right one.
         return nil;
+    }
+    return nil;
+}
+
+/// Round-32: the app a live config names, matched by id
+/// AND name — Sunshine reusing an id for a different game
+/// must not restart (or quit) that game as if it were the
+/// streaming one. Names compare trimmed; an empty config
+/// name only matches an empty app name.
+- (TemporaryApp *)gpAppForConfig:(StreamConfiguration *)config
+                          onHost:(TemporaryHost *)host {
+    NSString *configName = [config.appName
+        stringByTrimmingCharactersInSet:
+            [NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
+    for (TemporaryApp *app in host.appList) {
+        if (app.id.length == 0
+            || ![app.id isEqualToString:config.appID]) {
+            continue;
+        }
+        NSString *appName = [app.name
+            stringByTrimmingCharactersInSet:
+                [NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
+        if ([appName isEqualToString:configName]) {
+            return app;
+        }
     }
     return nil;
 }
@@ -2505,29 +3270,30 @@ launchGeneration:(NSNumber *)launchGeneration
         if (host.serverCert == nil || ![host.serverCert isEqual:config.serverCert]) {
             continue;
         }
-        for (TemporaryApp *app in host.appList) {
-            if (app.id != nil && [app.id isEqualToString:config.appID]) {
-                app.host = host;
-                // Review-4 B-M2: generation travels into the quit
-                // path for the final recheck before the request.
-                [self quitApp:app onHost:host launchGeneration:@(generation) completion:^(BOOL success) {
-                    Log(LOG_I, @"GameParks: end-session request for %@ %@", app.name, success ? @"succeeded" : @"did not complete");
-                    // Poll once more, a few seconds on, when the
-                    // host has finished ending the session — so
-                    // Home's online state is set by a poll that met
-                    // a settled host. Review-16 L4: pauses are
-                    // refcounted, so this unpaired kick must not
-                    // use resumeDiscoveryForHost: — it would
-                    // balance (and end) a pause another operation
-                    // took in the intervening seconds.
-                    TemporaryHost *hostToRepoll = host;
-                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
-                                   dispatch_get_main_queue(), ^{
-                        [self->_discMan repollHostIfNotPaused:hostToRepoll];
-                    });
-                }];
-                return;
-            }
+        TemporaryApp *matchedApp = [self gpAppForConfig:config
+                                                 onHost:host];
+        if (matchedApp != nil) {
+            TemporaryApp *app = matchedApp;
+            app.host = host;
+            // Review-4 B-M2: generation travels into the quit
+            // path for the final recheck before the request.
+            [self quitApp:app onHost:host launchGeneration:@(generation) completion:^(BOOL success) {
+                Log(LOG_I, @"GameParks: end-session request for %@ %@", app.name, success ? @"succeeded" : @"did not complete");
+                // Poll once more, a few seconds on, when the
+                // host has finished ending the session — so
+                // Home's online state is set by a poll that met
+                // a settled host. Review-16 L4: pauses are
+                // refcounted, so this unpaired kick must not
+                // use resumeDiscoveryForHost: — it would
+                // balance (and end) a pause another operation
+                // took in the intervening seconds.
+                TemporaryHost *hostToRepoll = host;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{
+                    [self->_discMan repollHostIfNotPaused:hostToRepoll];
+                });
+            }];
+            return;
         }
         // The cert matched but the app is not in this host's list:
         // no other host can be the right one.
@@ -2705,14 +3471,17 @@ launchGeneration:(NSNumber *)launchGeneration
     // one — the labels are fixed at the call sites). Only
     // an online host with a sample inside the window has
     // a ping to show.
-    if (host == nil || host.state != StateOnline
-        || host.uuid.length == 0) {
+    if (host == nil || host.state != StateOnline) {
         return -1;
     }
+    // Round-32: stable host key — UUID-less hosts have a
+    // ping, and a host that gained a UUID keeps its samples
+    // via alias migration at activation/fetch entry.
+    NSString *pingKey = [self hostKeyForHost:host];
     NSMutableArray<NSNumber *> *samples =
-        [NSMutableArray arrayWithArray:_pingSamplesMs[host.uuid] ?: @[]];
+        [NSMutableArray arrayWithArray:_pingSamplesMs[pingKey] ?: @[]];
     NSMutableArray<NSDate *> *sampleDates =
-        [NSMutableArray arrayWithArray:_pingSampleDates[host.uuid] ?: @[]];
+        [NSMutableArray arrayWithArray:_pingSampleDates[pingKey] ?: @[]];
     if (samples.count == 0 || sampleDates.count != samples.count) {
         return -1;
     }
@@ -2722,8 +3491,8 @@ launchGeneration:(NSNumber *)launchGeneration
         [sampleDates removeObjectAtIndex:0];
         [samples removeObjectAtIndex:0];
     }
-    _pingSamplesMs[host.uuid] = samples;
-    _pingSampleDates[host.uuid] = sampleDates;
+    _pingSamplesMs[pingKey] = samples;
+    _pingSampleDates[pingKey] = sampleDates;
     if (samples.count == 0) {
         return -1;
     }
@@ -2753,11 +3522,15 @@ launchGeneration:(NSNumber *)launchGeneration
 }
 
 - (void)reresolveSelection {
+    // Round-32: re-resolve by UUID or stable identity key
+    // (UUID-less hosts included), via knownHostForHost:.
     if (_selectedHost != nil) {
-        _selectedHost = [self hostWithUUID:_selectedHost.uuid] ?: _selectedHost;
+        _selectedHost = [self knownHostForHost:_selectedHost]
+            ?: _selectedHost;
     }
     if (_pairingHost != nil) {
-        _pairingHost = [self hostWithUUID:_pairingHost.uuid] ?: _pairingHost;
+        _pairingHost = [self knownHostForHost:_pairingHost]
+            ?: _pairingHost;
     }
 }
 
@@ -2857,11 +3630,17 @@ launchGeneration:(NSNumber *)launchGeneration
     NSMutableArray<UIApplicationShortcutItem *> *items = [NSMutableArray array];
     for (TemporaryHost *host in _hosts) {
         if (items.count >= 4) break;
-        if (host.uuid.length == 0 || host.name.length == 0) continue;
+        // Round-32: a whitespace-only name published a
+        // blank shortcut title — trim, skip if empty, and
+        // publish the trimmed name.
+        NSString *title = [host.name
+            stringByTrimmingCharactersInSet:
+                [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (host.uuid.length == 0 || title.length == 0) continue;
         if (host.appList.count == 0 && host.pairState != PairStatePaired) continue;
         [items addObject:[[UIApplicationShortcutItem alloc]
             initWithType:@"PC"
-            localizedTitle:host.name
+            localizedTitle:title
             localizedSubtitle:nil
             icon:[UIApplicationShortcutIcon iconWithType:UIApplicationShortcutIconTypePlay]
             userInfo:@{@"UUID": host.uuid}]];

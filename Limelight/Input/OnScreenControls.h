@@ -49,6 +49,8 @@ typedef NS_ENUM(NSInteger, OnScreenControlsLevel) {
 - (void) setControllerLayout:(NSInteger)layout;
 - (void) show;
 // Review-13 A6: retire pending LS/RS pulse timers (teardown).
+// Review-32: also restores the stick pulse visual
+// (artwork/ring/scale) the retired timer would have.
 - (void) gpInvalidatePulseTimers;
 
 @end

@@ -84,14 +84,20 @@
 // but they run after the resume, so they cannot replace
 // the early call.
 - (void) gpSetTeardownImminent:(BOOL)imminent;
-// Review-31: consume the touch driving an edge-exit
-// swipe so it cannot also move/click the mouse or press
-// an OSC control — whether the exit guard passes (the
-// swipe is leaving, not gameplay) or fails on
-// translation/velocity after the recognizer began.
-// StreamFrame should call this from the edge recognizer
-// action on Began/Changed/Ended/Failed/Cancelled,
-// before/alongside its guard decision.
+// Review-31/32: consume the touch driving a PLAUSIBLE
+// edge-exit swipe so it cannot also move/click the
+// mouse. Only Began/Changed/Ended with a deliberate
+// rightward translation, the swipe touch present near
+// the recognizer location, no other finger, no
+// keyboard/modal, and not OSC-claimed is consumed —
+// guard-fail/OSC/gameplay touches and Failed/Cancelled
+// (swipe touch already lifted; the nearest active
+// touch would be the wrong finger) are left alone.
+// StreamFrame may keep calling this on every recognizer
+// state before/alongside its guard decision; the
+// Failed/Cancelled calls are now no-ops here, so
+// dropping those states at the call site is optional
+// cleanup, not required wiring.
 - (void) gpConsumeEdgeExitSwipeTouch:(id)recognizer;
 // Review-30: left-edge exit-swipe guard for StreamFrame's
 // recognizer (delegate shouldBegin / action state check):

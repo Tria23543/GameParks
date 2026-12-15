@@ -93,7 +93,26 @@ static const int MAX_ATTEMPTS = 5;
     // MAX_ATTEMPTS, an attempt that ran to the deadline
     // is not retried, and no retry starts unless a full
     // deadline attempt still fits the budget.
+    // Review-32: the fit check reserved only the 45 s
+    // transfer deadline. An attempt's real worst case
+    // also includes the HTTPS-port lookup inside
+    // newAppAssetRequestWithAppId: (normal-timeout
+    // serverinfo, 5 s idle + 3 s overall = 8 s; the
+    // manager is rebuilt per attempt, and for a protected
+    // host the looked-up port is never written back, so
+    // the lookup repeats) and the image decode/re-encode
+    // after the transfer, which lastAttemptSeconds did
+    // not even measure (it stopped at the execute call).
+    // A retry starting with 45 s of budget left could
+    // hold its slot well past the budget. The reserve is
+    // now the full attempt — lookup + transfer + decode
+    // allowance — and lastAttemptSeconds is re-measured
+    // at the retry decision so decode time counts
+    // against the deadline-attempt gate too.
     static const NSTimeInterval GPBoxArtRetryBudgetSeconds = 90;
+    static const NSTimeInterval GPBoxArtAttemptWorstSeconds =
+        8 /* HTTPS-port lookup */ + 45 /* transfer deadline */
+        + 10 /* decode/re-encode allowance */;
     NSTimeInterval budgetStart =
         [NSProcessInfo processInfo].systemUptime;
     NSTimeInterval lastAttemptSeconds = 0;
@@ -461,11 +480,18 @@ static const int MAX_ATTEMPTS = 5;
         // a deadline-length attempt, or elapsed time that
         // leaves no room for one, ends the loop here instead
         // of starting a retry that runs past the budget.
+        // Review-32: re-measure the attempt here, not at
+        // the execute call, so the decode/re-encode work
+        // above counts in lastAttemptSeconds; and reserve
+        // the full attempt worst case (lookup + transfer
+        // + decode), not the 45 s transfer alone.
+        lastAttemptSeconds =
+            [NSProcessInfo processInfo].systemUptime - attemptStart;
         NSTimeInterval elapsed =
             [NSProcessInfo processInfo].systemUptime - budgetStart;
         if ([self isCancelled] || attempts >= MAX_ATTEMPTS
             || lastAttemptSeconds >= 40
-            || elapsed + RETRY_DELAY + 45
+            || elapsed + RETRY_DELAY + GPBoxArtAttemptWorstSeconds
                 >= GPBoxArtRetryBudgetSeconds) {
             break;
         }

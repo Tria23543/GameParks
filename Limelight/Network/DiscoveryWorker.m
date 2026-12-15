@@ -43,26 +43,30 @@ static const float POLL_RATE = 2.0f; // Poll every 2 seconds
 // propagateChangesToParent: persists, taken under the
 // removal lock so the save outside the lock cannot observe
 // a half-populated host or race a concurrent merge.
-- (TemporaryHost*) gpSnapshotHost {
+- (TemporaryHost*) gpCopyHost:(TemporaryHost*)source {
     TemporaryHost *snapshot = [[TemporaryHost alloc] init];
-    snapshot.state = _host.state;
-    snapshot.pairState = _host.pairState;
-    snapshot.activeAddress = _host.activeAddress;
-    snapshot.currentGame = _host.currentGame;
-    snapshot.httpsPort = _host.httpsPort;
-    snapshot.isNvidiaServerSoftware = _host.isNvidiaServerSoftware;
-    snapshot.serverCert = _host.serverCert;
-    snapshot.address = _host.address;
-    snapshot.externalAddress = _host.externalAddress;
-    snapshot.localAddress = _host.localAddress;
-    snapshot.ipv6Address = _host.ipv6Address;
-    snapshot.gpLocalAddressCandidates = _host.gpLocalAddressCandidates; // Review-20 B1
-    snapshot.gpClearedAddressFields = _host.gpClearedAddressFields;
-    snapshot.mac = _host.mac;
-    snapshot.serverCodecModeSupport = _host.serverCodecModeSupport;
-    snapshot.name = _host.name;
-    snapshot.uuid = _host.uuid;
+    snapshot.state = source.state;
+    snapshot.pairState = source.pairState;
+    snapshot.activeAddress = source.activeAddress;
+    snapshot.currentGame = source.currentGame;
+    snapshot.httpsPort = source.httpsPort;
+    snapshot.isNvidiaServerSoftware = source.isNvidiaServerSoftware;
+    snapshot.serverCert = source.serverCert;
+    snapshot.address = source.address;
+    snapshot.externalAddress = source.externalAddress;
+    snapshot.localAddress = source.localAddress;
+    snapshot.ipv6Address = source.ipv6Address;
+    snapshot.gpLocalAddressCandidates = source.gpLocalAddressCandidates; // Review-20 B1
+    snapshot.gpClearedAddressFields = source.gpClearedAddressFields;
+    snapshot.mac = source.mac;
+    snapshot.serverCodecModeSupport = source.serverCodecModeSupport;
+    snapshot.name = source.name;
+    snapshot.uuid = source.uuid;
     return snapshot;
+}
+
+- (TemporaryHost*) gpSnapshotHost {
+    return [self gpCopyHost:_host];
 }
 
 // Review-16 H1: if this host was removed while its save
@@ -194,12 +198,39 @@ static BOOL GPFieldEqual(id a, id b) {
 // save has landed, paused/aborted still returns at once:
 // nothing stale was written, and the pausing operation /
 // resume repoll owns persistence.
+// Review-32: that corrective never actually ran. The
+// post-save recheck re-snapshotted the fresh host before
+// looping, so the pre-check's "moved" compared the FRESH
+// snapshot against the live host, read unmoved, and the
+// paused/aborted exit returned with the stale record
+// still stored. The debt is now a persistent flag:
+// correctiveOwed is set by the post-save recheck when
+// the landed save is stale, survives the re-snapshot,
+// and is cleared only by a save whose post-check finds
+// the live host unchanged. The paused/aborted exit
+// consults the flag, not the (already refreshed)
+// snapshot comparison.
+// Review-32: the post-save comparison also used the
+// snapshot DataManager had just mutated. updateHost:
+// merge-fills nil snapshot fields from the stored record
+// (MAC, name, addresses, cert, pair state) and prunes
+// cleared markers, so a live host still nil in such a
+// field never matched its own saved snapshot: every
+// save read "moved", re-snapshotted nil, saved, was
+// merge-filled again, and spun to the attempt cap.
+// The comparison now uses a pre-merge copy taken
+// immediately before the save: merge-filled fields are
+// ignored (the stored value was preserved, not
+// overwritten, so nothing is stale), while a live field
+// that genuinely changed during the save still differs
+// from the pre-merge copy and still owes a corrective.
 - (void) gpSaveSnapshotConditionally:(TemporaryHost*)snapshot
                  removalGeneration:(NSUInteger)removalGeneration
                        dataVersion:(NSUInteger)dataVersion {
     id lock = self.gpRemovalLock ?: self;
-    BOOL didSave = NO;
+    BOOL correctiveOwed = NO;
     for (int attempt = 0; attempt < 8; attempt++) {
+        TemporaryHost *preMergeSnapshot = nil;
         @synchronized (lock) {
             NSUInteger currentVersion = self.gpDataVersionForUUID != nil
                 ? self.gpDataVersionForUUID(snapshot.uuid) : dataVersion;
@@ -207,7 +238,7 @@ static BOOL GPFieldEqual(id a, id b) {
                 || ![self gpSnapshotMatchesCurrentHost:snapshot];
             if ([self gpAborted]
                 || [self gpHostPausedForSave:snapshot.uuid]) {
-                if (!didSave || !moved) {
+                if (!correctiveOwed) {
                     return;
                 }
                 // Corrective re-save of the current host,
@@ -231,25 +262,33 @@ static BOOL GPFieldEqual(id a, id b) {
                         self.gpRemovalGenerationForUUID(snapshot.uuid);
                 }
             }
+            // Pre-merge copy for the post-save comparison
+            // (see above): updateHost: mutates the
+            // snapshot it is handed, this copy it cannot.
+            preMergeSnapshot = [self gpCopyHost:snapshot];
         }
         DataManager *dataManager = [[DataManager alloc] init];
         [dataManager updateHost:snapshot];
-        didSave = YES;
         [self gpRollbackSaveIfRemoved:snapshot
                   removalGeneration:removalGeneration];
         @synchronized (lock) {
             NSUInteger currentVersion = self.gpDataVersionForUUID != nil
                 ? self.gpDataVersionForUUID(snapshot.uuid) : dataVersion;
-            if (currentVersion == dataVersion
-                && [self gpSnapshotMatchesCurrentHost:snapshot]) {
+            if ([self gpSnapshotMatchesCurrentHost:preMergeSnapshot]) {
+                // The live host still equals what this save
+                // set out to persist (merge-filled nils
+                // aside, which preserved the stored
+                // values). A version bump with no field
+                // change — a pause landing, say — leaves
+                // nothing stale either.
                 return; // saved state is still the newest
             }
-            // Moved during the save: loop and persist the
-            // current host instead of leaving the stale
-            // snapshot as the stored record. The loop's
-            // pre-check performs that save as a corrective
-            // even if a pause/abort landed meanwhile
-            // (didSave is YES and fields moved).
+            // Moved during the save: the landed record is
+            // stale and a corrective save is owed. The
+            // flag persists across the re-snapshot below,
+            // so the loop's pre-check performs that save
+            // even if a pause/abort landed meanwhile.
+            correctiveOwed = YES;
             snapshot = [self gpSnapshotHost];
             dataVersion = currentVersion;
             if (self.gpRemovalGenerationForUUID != nil) {
@@ -349,6 +388,17 @@ static BOOL GPFieldEqual(id a, id b) {
     BOOL protectedHost = NO;
     State initialState = StateUnknown;
     unsigned short httpsPort = 0;
+    // Review-32: poll-start identity of the host's mutable
+    // state, for the deferred unauthenticated signal's
+    // apply-time recheck below. The poll can block for
+    // seconds per address; a pairing success, an mDNS
+    // relocation or any manager merge landing meanwhile
+    // makes the remembered signal describe a world that
+    // no longer exists.
+    NSString *initialActiveAddress = nil;
+    PairState initialPairState = PairStateUnknown;
+    NSUInteger initialDataVersion = 0;
+    BOOL hasInitialDataVersion = NO;
     @synchronized (lock) {
         addresses = [self getHostAddressList];
         cert = _host.serverCert;
@@ -361,6 +411,14 @@ static BOOL GPFieldEqual(id a, id b) {
             || _host.pairState == PairStatePaired;
         initialState = _host.state;
         httpsPort = _host.httpsPort;
+        initialActiveAddress = [_host.activeAddress copy];
+        initialPairState = _host.pairState;
+        if (self.gpDataVersionForUUID != nil
+            && knownUUID.length > 0) {
+            initialDataVersion =
+                self.gpDataVersionForUUID(knownUUID);
+            hasInitialDataVersion = YES;
+        }
     }
 
     Log(LOG_D, @"%@ has %d unique addresses", _host.name, [addresses count]);
@@ -524,13 +582,46 @@ static BOOL GPFieldEqual(id a, id b) {
         // memory only, as the pairing target. A later
         // pinned-HTTPS answer repopulates and re-saves the
         // real values.
+        // Review-32: recheck at apply time, atomically
+        // under the lock, that the host is still the one
+        // this poll started on. The signal was deferred
+        // across every remaining address and try, and it
+        // used to apply blind: a pairing that succeeded
+        // during the poll (pairState/cert rewritten by
+        // its owner, no version bump), an mDNS relocation
+        // of activeAddress to a newer address, or any
+        // manager merge/pause/remove (data-version bump)
+        // was overwritten with the stale unpaired signal
+        // and the impersonator's address. Any movement
+        // suppresses the signal — and the state write
+        // below, which is the same stale poll result —
+        // and the next poll re-derives it against the
+        // current host if it still holds.
+        BOOL signalSuppressedAsStale = NO;
         @synchronized (lock) {
             if ([self gpAborted]) {
                 return;
             }
-            _host.activeAddress = unauthenticatedAddress;
-            _host.pairState = PairStateUnpaired;
-            _host.state = StateOnline;
+            BOOL versionMoved = hasInitialDataVersion
+                && self.gpDataVersionForUUID != nil
+                && self.gpDataVersionForUUID(knownUUID)
+                    != initialDataVersion;
+            BOOL activeMoved =
+                !GPFieldEqual(_host.activeAddress,
+                              initialActiveAddress);
+            BOOL pairStateMoved =
+                _host.pairState != initialPairState;
+            if (versionMoved || activeMoved || pairStateMoved) {
+                signalSuppressedAsStale = YES;
+            } else {
+                _host.activeAddress = unauthenticatedAddress;
+                _host.pairState = PairStateUnpaired;
+                _host.state = StateOnline;
+            }
+        }
+        if (signalSuppressedAsStale) {
+            Log(LOG_W, @"Unauthenticated serverinfo for known paired host %@ superseded during poll; not signalling re-pair", knownUUID);
+            return;
         }
         Log(LOG_W, @"Unauthenticated serverinfo for known paired host %@; signalling re-pair only", knownUUID);
         receivedResponse = YES;
@@ -594,9 +685,28 @@ static BOOL GPFieldEqual(id a, id b) {
     // written onto the host unless that authenticated
     // answer populates it. Timeouts do not retry — an
     // offline host must not double every poll.
+    // Review-32: a cert/401 refusal is the same stale-port
+    // shape and must relearn too. Sunshine's HTTPS port
+    // moved and something else now holds the old one — a
+    // different TLS service (pin mismatch) or a Sunshine
+    // instance this client is not paired with (401) — and
+    // the refusal used to skip the lookup entirely and go
+    // straight to the unauthenticated re-pair signal,
+    // every poll, even though the real host was answering
+    // pinned HTTPS on its new port. Lookup first, pinned
+    // verify on the learned port; only if that also
+    // refuses cert/401 does the unauthenticated probe
+    // below run. An impersonator gains nothing: the
+    // learned port is used in memory for this one pinned
+    // attempt and persists only via an authenticated
+    // populate. (knownHttpsPort == 0 already did the
+    // lookup inside the first request, so no repeat.)
     if (knownHttpsPort != 0
         && (response.statusCode == NSURLErrorCannotConnectToHost
-            || response.statusCode == NSURLErrorSecureConnectionFailed)) {
+            || response.statusCode == NSURLErrorSecureConnectionFailed
+            || response.statusCode == 401
+            || response.statusCode
+                == NSURLErrorServerCertificateUntrusted)) {
         HttpManager* lookupMan = [[HttpManager alloc] initWithAddress:address httpsPort:0 serverCert:cert];
         ServerInfoResponse* lookupResponse = [[ServerInfoResponse alloc] init];
         [lookupMan executeRequestSynchronously:[HttpRequest requestForResponse:lookupResponse

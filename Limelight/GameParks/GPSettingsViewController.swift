@@ -66,6 +66,50 @@ enum GPSettingsStore {
         return AVPlayer.availableHDRModes.contains(.hdr10)
     }
 
+    /// Round-32: H.265 is only offered when this device can
+    /// hardware-decode it (the stream config checks the
+    /// same) — copy that promised H.265 unconditionally
+    /// overclaimed on devices without HEVC decode.
+    static var hevcSupported: Bool {
+        return VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)
+    }
+
+    /// The video formats the stream config will actually
+    /// offer for a codec preference, mirroring
+    /// GPSessionController's format assembly exactly:
+    /// AV1 pref offers AV1 (if decodable) + H.265 (if
+    /// decodable) + H.264; Auto/H.265 offer H.265 (if
+    /// decodable) + H.264 — Auto never offers AV1; H.264
+    /// offers H.264 alone. HDR (or a >4K size) adds H.265
+    /// when decodable; Main10 forms are added only when
+    /// HDR is on AND the display can show HDR10. The PC
+    /// then negotiates among the offered formats — no
+    /// preference "forces" a codec except H.264 with HDR
+    /// off at ordinary resolutions.
+    static func offeredFormats(pref: UInt32, hdrEnabled: Bool,
+                               width: Int = 0, height: Int = 0)
+        -> (names: [String], hdr10Offered: Bool) {
+        var names: [String] = []
+        switch pref {
+        case 3:
+            if av1Supported { names.append("AV1") }
+            if hevcSupported { names.append("H.265") }
+            names.append("H.264")
+        case 1:
+            names.append("H.264")
+        default: // Auto, H.265, exotic
+            if hevcSupported { names.append("H.265") }
+            names.append("H.264")
+        }
+        if (hdrEnabled || width > 4096 || height > 4096),
+           hevcSupported, !names.contains("H.265") {
+            names.insert("H.265", at: 0)
+        }
+        let hdr10Offered = hdrEnabled && hdrDisplaySupported
+            && (hevcSupported || (pref == 3 && av1Supported))
+        return (names, hdr10Offered)
+    }
+
     /// Round-30: the fastest frame rate this display can
     /// actually show — the engine clamps to it at launch.
     static var displayMaxFps: Int {
@@ -84,18 +128,39 @@ enum GPSettingsStore {
     /// not stay H.264. Disclose that here instead of
     /// summarising the stored pref as if it were the
     /// negotiated codec.
-    static func codecSummary(pref: UInt32, hdrEnabled: Bool = false) -> String {
-        if pref == 3 && !av1Supported {
-            return hdrEnabled ? "H.265 for HDR (AV1 unsupported)"
-                : "Auto (AV1 unsupported)"
+    static func codecSummary(pref: UInt32, hdrEnabled: Bool = false,
+                             width: Int = 0, height: Int = 0) -> String {
+        // Round-32: negotiation-accurate. The old summary
+        // named one codec as if it would run ("H.265
+        // (HDR)", "AV1 (HDR)") — the config offers a set
+        // and the PC picks, Main10 needs an HDR10 display
+        // and a decodable path, and H.265 needs HEVC
+        // decode. Name what is offered, and say when HDR
+        // cannot actually be offered.
+        let offered = offeredFormats(pref: pref,
+                                     hdrEnabled: hdrEnabled,
+                                     width: width, height: height)
+        var summary = codecName(pref) + ": "
+            + offered.names.joined(separator: "/")
+        if offered.names.count > 1 {
+            summary += " (PC picks)"
         }
-        guard hdrEnabled else { return codecName(pref) }
-        switch pref {
-        case 1: return "H.265 (HDR overrides H.264)"
-        case 2: return "H.265 (HDR)"
-        case 3: return "AV1 (HDR)"
-        default: return "Auto (H.265 for HDR)"
+        if pref == 3, !av1Supported {
+            summary += " · AV1 unsupported"
         }
+        if pref == 2, !hevcSupported {
+            summary += " · H.265 unsupported"
+        }
+        if hdrEnabled {
+            if offered.hdr10Offered {
+                summary += " · HDR10 offered"
+            } else if !hdrDisplaySupported {
+                summary += " · HDR unavailable here"
+            } else {
+                summary += " · HDR unavailable here"
+            }
+        }
+        return summary
     }
 
     /// "120 fps (60 on this display)" when clamped.
@@ -370,7 +435,7 @@ final class GPSettingsViewController: GPBaseViewController {
              resolutionText),
             ("Bitrate", "Higher = sharper picture", gpFormatBitrate(cur?.bitrate?.intValue ?? 20000)),
             ("Codec", "Auto recommended",
-             GPSettingsStore.codecSummary(pref: cur != nil ? GPSettingsStore.codecPref(of: cur!) : 0, hdrEnabled: cur?.enableHdr ?? false)),
+             GPSettingsStore.codecSummary(pref: cur != nil ? GPSettingsStore.codecPref(of: cur!) : 0, hdrEnabled: cur?.enableHdr ?? false, width: cur?.width?.intValue ?? 0, height: cur?.height?.intValue ?? 0)),
             ("Frame rate", nil, GPSettingsStore.fpsSummary(stored: cur?.framerate?.intValue ?? 60)),
         ]
         for (title, subtitle, value) in rows {
@@ -391,9 +456,23 @@ final class GPSettingsViewController: GPBaseViewController {
         hdrRow.titleLabel.text = "HDR"
         // Round-31: disclose the codec override at the switch
         // itself, not only in the Codec summary above.
-        hdrRow.subtitle = GPSettingsStore.hdrDisplaySupported
-            ? "HDR10 picture when the game and PC support it — uses H.265/AV1, overriding a forced H.264 codec"
-            : "This display can't show HDR10 — streams stay SDR, and HDR still adds H.265 over a forced H.264 codec"
+        // Round-32: negotiation-accurate — HDR offers
+        // Main10 formats for the PC/game to pick; it does
+        // not override the codec choice, and on a display
+        // without HDR10 (or without an HDR codec path) no
+        // HDR picture is offered at all.
+        let hdrPref = cur != nil ? GPSettingsStore.codecPref(of: cur!) : 0
+        if !GPSettingsStore.hdrDisplaySupported {
+            hdrRow.subtitle = "This display can't show HDR10, so streams stay SDR"
+                + (GPSettingsStore.hevcSupported
+                    ? " — HDR on still offers H.265 alongside your codec choice"
+                    : "")
+        } else if GPSettingsStore.hevcSupported
+                    || (hdrPref == 3 && GPSettingsStore.av1Supported) {
+            hdrRow.subtitle = "Offers HDR10 when the game and PC support it — the PC negotiates the codec, so a forced H.264 can still be picked in SDR"
+        } else {
+            hdrRow.subtitle = "This phone has no HDR codec path (no H.265/AV1 decode), so streams stay SDR"
+        }
         hdrRow.isOn = cur?.enableHdr ?? false
         hdrRow.onToggle = { [weak self] isOn in
             GPSettingsStore.save(enableHdr: isOn)
@@ -765,21 +844,47 @@ final class GPStreamSettingsViewController: GPBaseViewController {
         codec.addTarget(self, action: #selector(codecChanged(_:)), for: .valueChanged)
         dynamicStack.addArrangedSubview(controlCard(title: "Codec", control: codec))
         if !GPSettingsStore.av1Supported {
+            let offered = GPSettingsStore.offeredFormats(
+                pref: codecPref, hdrEnabled: cur?.enableHdr ?? false,
+                width: storedWidth, height: storedHeight)
             dynamicStack.addArrangedSubview(gpLabel(
                 codecPref == 3
-                    ? "AV1 isn't supported on this phone, so streams use Auto (H.265/H.264) even though AV1 was selected."
+                    ? "AV1 isn't supported on this phone, so \(offered.names.joined(separator: "/")) is offered instead and the PC picks, even though AV1 was selected."
                     : "AV1 isn't supported on this phone.",
+                font: GPFont.body(13), color: GPColor.textSecondary, lines: 0))
+        }
+        if codecPref == 2, !GPSettingsStore.hevcSupported {
+            dynamicStack.addArrangedSubview(gpLabel(
+                "H.265 isn't supported on this phone, so H.264 is offered instead, even though H.265 is selected.",
                 font: GPFont.body(13), color: GPColor.textSecondary, lines: 0))
         }
         // Round-31: HDR adds H.265/Main10 to the stream
         // config whatever codec is forced here — say so at
         // the codec control, especially for forced H.264.
         if cur?.enableHdr ?? false {
+            // Round-32: HDR offers Main10 alongside the
+            // codec set; it neither forces H.265/AV1 nor
+            // overrides H.264, and without an HDR10 display
+            // or codec path nothing HDR is offered.
+            let offered = GPSettingsStore.offeredFormats(
+                pref: codecPref, hdrEnabled: true,
+                width: storedWidth, height: storedHeight)
+            let note: String
+            if offered.hdr10Offered {
+                note = codecPref == 1
+                    ? "HDR is on (Settings → HDR), so HDR10 is offered alongside H.264 and the PC negotiates — H.264 in SDR can still be picked. Turn HDR off to offer H.264 alone."
+                    : "HDR is on (Settings → HDR), so HDR10 is offered and the PC negotiates the codec with the game."
+            } else if !GPSettingsStore.hdrDisplaySupported {
+                note = "HDR is on (Settings → HDR), but this display can't show HDR10, so streams stay SDR"
+                    + (GPSettingsStore.hevcSupported
+                        ? " — H.265 is still offered alongside your codec choice."
+                        : ".")
+            } else {
+                note = "HDR is on (Settings → HDR), but this phone has no HDR codec path, so streams stay SDR."
+            }
             dynamicStack.addArrangedSubview(gpLabel(
-                codecPref == 1
-                    ? "HDR is on (Settings → HDR), so streams use H.265 for HDR even though H.264 is selected here. Turn HDR off to force H.264."
-                    : "HDR is on (Settings → HDR), so streams use H.265/AV1 for HDR.",
-                font: GPFont.body(13), color: GPColor.textSecondary, lines: 0))
+                note, font: GPFont.body(13),
+                color: GPColor.textSecondary, lines: 0))
         }
 
         // Bitrate stepper card
@@ -865,7 +970,7 @@ final class GPStreamSettingsViewController: GPBaseViewController {
         whyCard.layer.cornerRadius = 16
         let whyStack = UIStackView(arrangedSubviews: [
             gpLabel("Why Auto?", font: GPFont.body(16, weight: .semibold), color: GPColor.textPrimary, lines: 1),
-            gpLabel("Forcing H.265 made streams hang. Auto picks the best codec your phone and PC agree on — every time.",
+            gpLabel("Forcing H.265 made streams hang. Auto offers H.265 (when this phone can decode it) and H.264, and the PC picks — it never offers AV1, so choose AV1 above if you want it offered.",
                     font: GPFont.body(13), color: GPColor.textSecondary, lines: 0),
         ])
         whyStack.axis = .vertical

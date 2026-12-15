@@ -940,7 +940,16 @@ static BOOL gpIsTypedSource(NSString *source) {
 }
 + (void)gpSetModalRefreshHandler:(void (^)(void))handler owner:(id)owner {
     @synchronized ([GPInputGate class]) {
-        if (handler != nil && (owner == nil || gpGateOwner != owner)) {
+        if (handler != nil) {
+            if (owner == nil || gpGateOwner != owner) {
+                return;
+            }
+        } else if (owner == nil || gpModalRefreshOwner != owner) {
+            // Review-32: clearing is owner-checked too. A
+            // superseded stream's teardown used to nil the
+            // successor's modal-lag probe, so pad/mouse
+            // input after the swap was classified against
+            // whatever suspension state the timer last saw.
             return;
         }
         gpModalRefreshHandler = [handler copy];
@@ -991,11 +1000,17 @@ static BOOL gpIsTypedSource(NSString *source) {
     // variants) + disarm-until-break latch (modal/establish).
     NSUInteger _gpQuitHoldGeneration;
     Controller *_gpQuitHoldController;
-    // Review-31: disarm latch is per source-pair + variant
-    // (keys from gpQuitDisarmKey:variant:), not one global
-    // BOOL an unrelated controller's updateFinished:
-    // cleared while the disarmed combo was still held.
-    NSMutableSet<NSString *> *_gpQuitDisarmed;
+    // Review-32: disarm latch per player slot, anchored
+    // also to the source identities (GCController / OSC)
+    // that held the combo. Slot -> @{lastCore, sources}.
+    // The latch survives variant changes (classic <->
+    // emulated/split), an extra button joining/leaving,
+    // merge changes and disconnect/promotion/reconnect:
+    // only an observed loss of a core combo bit outside
+    // disconnect handling (a real combo break) clears it.
+    NSMutableDictionary<NSNumber *, NSMutableDictionary *>
+        *_gpQuitDisarmBySlot;
+    BOOL _gpQuitDisconnectInProgress;
     // Review-31: controllers with a synthetic legacy
     // Start currently pressed, so suspension/cleanup can
     // clear exactly that press.
@@ -1143,6 +1158,12 @@ static BOOL gpIsTypedSource(NSString *source) {
                                 [timer invalidate];
                                 return;
                             }
+                            // Review-32: modal-lag refresh —
+                            // motion must not send behind a
+                            // just-presented panel, nor stay
+                            // suppressed after a dismissal
+                            // the timer has not seen yet.
+                            [GPInputGate gpRefreshModalSuspension];
                             // Review-27: gate before recording —
                             // a sample consumed while not
                             // established compared duplicate on
@@ -1183,6 +1204,7 @@ static BOOL gpIsTypedSource(NSString *source) {
                                 [timer invalidate];
                                 return;
                             }
+                            [GPInputGate gpRefreshModalSuspension]; // Review-32: see accel
                             if (![GPInputGate gpIsEstablished] || [GPInputGate gpIsInputSuspended]) return; // Review-27/30: see accel
                             // Don't send duplicate samples
                             GCRotationRate lastGyroSample = controller.lastGyroSample;
@@ -1403,48 +1425,138 @@ static BOOL gpIsTypedSource(NSString *source) {
     controller.emulatingButtonFlags = 0;
 }
 
-// Review-31: disarm key for one source pair + variant.
--(NSString*) gpQuitDisarmKey:(Controller*)controller variant:(int)variant
+// Review-32: quit-disarm latch (see the ivar comment).
+// Core combo bits currently held across the merged pair,
+// regardless of variant or extra buttons: an emulated
+// Select counts as BACK, and a combo held with e.g. A
+// also down is still the combo for disarm purposes —
+// releasing A must not re-arm it.
+-(int) gpQuitCoreFlagsForController:(Controller*)controller
 {
     Controller *merged = controller.mergedWithController;
-    NSUInteger a = (NSUInteger)(__bridge void *)controller;
-    NSUInteger b = (NSUInteger)(__bridge void *)merged;
-    if (b != 0 && b < a) { NSUInteger t = a; a = b; b = t; }
-    return [NSString stringWithFormat:@"%lu:%lu:%d",
-        (unsigned long)a, (unsigned long)b, variant];
-}
--(BOOL) gpQuitIsDisarmed:(Controller*)controller variant:(int)variant
-{
-    return [_gpQuitDisarmed containsObject:
-        [self gpQuitDisarmKey:controller variant:variant]];
-}
--(void) gpQuitRecordDisarm:(Controller*)controller variant:(int)variant
-{
-    if (variant == 0) return;
-    if (_gpQuitDisarmed == nil) _gpQuitDisarmed = [NSMutableSet set];
-    [_gpQuitDisarmed addObject:
-        [self gpQuitDisarmKey:controller variant:variant]];
-}
-// The combo broke for this source pair: clear only its
-// entries (either variant), never another pair's.
--(void) gpQuitClearDisarmForController:(Controller*)controller
-{
-    if (_gpQuitDisarmed.count == 0) return;
-    NSString *prefix1 = [self gpQuitDisarmKey:controller variant:0];
-    // Keys end in :variant; strip it for prefix matching.
-    prefix1 = [prefix1 substringToIndex:prefix1.length - 2];
-    for (NSString *key in [_gpQuitDisarmed copy]) {
-        if ([key hasPrefix:[prefix1 stringByAppendingString:@":"]]) {
-            [_gpQuitDisarmed removeObject:key];
-        }
+    int flags = controller.physicalButtonFlags
+        | controller.lastButtonFlags
+        | (merged ? merged.physicalButtonFlags
+                  | merged.lastButtonFlags : 0);
+    int emulating = controller.emulatingButtonFlags
+        | (merged ? merged.emulatingButtonFlags : 0);
+    int core = flags & (PLAY_FLAG | BACK_FLAG | LB_FLAG | RB_FLAG);
+    if (emulating & EMULATING_SELECT) {
+        core |= BACK_FLAG;
     }
-    Controller *merged = controller.mergedWithController;
-    if (merged != nil) {
-        NSString *prefix2 = [self gpQuitDisarmKey:merged variant:0];
-        prefix2 = [prefix2 substringToIndex:prefix2.length - 2];
-        for (NSString *key in [_gpQuitDisarmed copy]) {
-            if ([key hasPrefix:[prefix2 stringByAppendingString:@":"]]) {
-                [_gpQuitDisarmed removeObject:key];
+    return core;
+}
+// Source identities for latch anchoring: the GCController
+// behind a pad (stable across disconnect/reconnect and
+// slot changes), or the Controller itself for the OSC.
+-(NSSet<NSValue *> *) gpQuitSourceIdentitiesForController:(Controller*)controller
+{
+    NSMutableSet<NSValue *> *identities = [NSMutableSet set];
+    for (Controller *source in @[controller,
+            controller.mergedWithController ?: (id)[NSNull null]]) {
+        if (source == (id)[NSNull null]) continue;
+        id identity = source.gamepad != nil
+            ? (id)source.gamepad : (id)source;
+        [identities addObject:
+            [NSValue valueWithPointer:(__bridge const void *)identity]];
+    }
+    return identities;
+}
+-(BOOL) gpQuitLatch:(NSDictionary *)latch
+    matchesController:(Controller*)controller slot:(NSNumber *)slot
+{
+    if (slot != nil && _gpQuitDisarmBySlot[slot] == latch) {
+        return YES;
+    }
+    NSSet<NSValue *> *identities =
+        [self gpQuitSourceIdentitiesForController:controller];
+    return [latch[@"sources"] intersectsSet:identities];
+}
+-(void) gpQuitRecordDisarm:(Controller*)controller
+{
+    if (controller == nil || controller.playerIndex < 0) return;
+    const int quitCombo = PLAY_FLAG | BACK_FLAG | LB_FLAG | RB_FLAG;
+    if ([self gpQuitCoreFlagsForController:controller] != quitCombo) {
+        return; // only a fully held combo disarms
+    }
+    NSNumber *slot = @(controller.playerIndex);
+    NSSet<NSValue *> *identities =
+        [self gpQuitSourceIdentitiesForController:controller];
+    @synchronized (self) {
+        if (_gpQuitDisarmBySlot == nil) {
+            _gpQuitDisarmBySlot = [NSMutableDictionary dictionary];
+        }
+        NSMutableDictionary *latch = _gpQuitDisarmBySlot[slot];
+        if (latch == nil) {
+            // A latch anchored to one of these sources under
+            // another slot (pad moved slots) is the same
+            // episode — extend it, never fork a second one
+            // a break of one copy would leave behind.
+            for (NSMutableDictionary *candidate
+                    in [_gpQuitDisarmBySlot allValues]) {
+                if ([candidate[@"sources"] intersectsSet:identities]) {
+                    latch = candidate;
+                    break;
+                }
+            }
+        }
+        if (latch == nil) {
+            latch = [NSMutableDictionary dictionary];
+            latch[@"sources"] = [NSMutableSet set];
+            _gpQuitDisarmBySlot[slot] = latch;
+        }
+        [latch[@"sources"] unionSet:identities];
+        latch[@"lastCore"] = @(quitCombo);
+    }
+}
+-(BOOL) gpQuitIsDisarmed:(Controller*)controller
+{
+    if (controller == nil) return NO;
+    NSNumber *slot = controller.playerIndex >= 0
+        ? @(controller.playerIndex) : nil;
+    @synchronized (self) {
+        for (NSMutableDictionary *latch
+                in [_gpQuitDisarmBySlot allValues]) {
+            if ([self gpQuitLatch:latch
+                    matchesController:controller slot:slot]) {
+                return YES;
+            }
+        }
+        return NO;
+    }
+}
+// Observe the current core state against every latch this
+// controller belongs to. A core bit disappearing outside
+// disconnect handling is a real combo break and clears
+// the latch; anything else (variant change, extra button,
+// merge change, core completing again after a disconnect
+// left it partial) keeps it. During disconnect handling
+// the baseline simply resets to what remains held, so a
+// still-held partial combo must still be broken by the
+// user before a re-completed combo can exit.
+-(void) gpQuitEvaluateDisarmBreakForController:(Controller*)controller
+{
+    if (controller == nil || _gpQuitDisarmBySlot.count == 0) return;
+    NSNumber *slot = controller.playerIndex >= 0
+        ? @(controller.playerIndex) : nil;
+    int core = [self gpQuitCoreFlagsForController:controller];
+    NSSet<NSValue *> *identities =
+        [self gpQuitSourceIdentitiesForController:controller];
+    @synchronized (self) {
+        for (NSNumber *key in [_gpQuitDisarmBySlot allKeys]) {
+            NSMutableDictionary *latch = _gpQuitDisarmBySlot[key];
+            if (![self gpQuitLatch:latch
+                    matchesController:controller slot:slot]) {
+                continue;
+            }
+            [latch[@"sources"] unionSet:identities];
+            int lastCore = [latch[@"lastCore"] intValue];
+            if (_gpQuitDisconnectInProgress) {
+                latch[@"lastCore"] = @(core);
+            } else if ((lastCore & ~core) != 0) {
+                [_gpQuitDisarmBySlot removeObjectForKey:key];
+            } else {
+                latch[@"lastCore"] = @(lastCore | core);
             }
         }
     }
@@ -1472,9 +1584,7 @@ static BOOL gpIsTypedSource(NSString *source) {
             || [GPInputGate gpIsInputSuspended]
             || [GPInputGate gpIsTeardownSuppressed] // Review-31
             || [strongSelf gpQuitCandidateVariantForController:controller] == 0
-            || [strongSelf gpQuitIsDisarmed:controller
-                variant:[strongSelf
-                    gpQuitCandidateVariantForController:controller]]) {
+            || [strongSelf gpQuitIsDisarmed:controller]) {
             if (strongSelf != nil
                 && generation == strongSelf->_gpQuitHoldGeneration) {
                 strongSelf->_gpQuitHoldController = nil;
@@ -1529,6 +1639,15 @@ static BOOL gpIsTypedSource(NSString *source) {
 
 -(void) gpSetTeardownImminent:(BOOL)imminent
 {
+    // Review-32: owner only — a superseded stream's late
+    // teardown must not touch the successor's gate state
+    // (the gate set was already owner-checked; the quit
+    // hold cancel below is this instance's, but acting
+    // at all for a dead stream only invites the next
+    // global side effect to leak across the swap).
+    if (![GPInputGate gpIsOwner:self]) {
+        return;
+    }
     [GPInputGate gpSetTeardownSuppressed:imminent owner:self];
     if (imminent) {
         _gpQuitHoldGeneration += 1;
@@ -1552,21 +1671,18 @@ static BOOL gpIsTypedSource(NSString *source) {
         // (or re-land) after the panel closes: retire
         // queued presses and clear one already pressed.
         [self gpRetireAllPausedPresses];
-        for (Controller *controller in [_gpSyntheticStartControllers copy]) {
+        for (Controller *controller in [self gpSyntheticStartTakeAll]) {
             [self clearButtonFlag:controller flags:PLAY_FLAG];
         }
-        [_gpSyntheticStartControllers removeAllObjects];
         // A combo held into/through the panel must break
         // before it can exit — closing the panel is not
         // the exit gesture.
         for (Controller *controller in [_controllers allValues]) {
-            [self gpQuitRecordDisarm:controller
-                variant:[self gpQuitCandidateVariantForController:controller]];
+            [self gpQuitRecordDisarm:controller];
             [self gpReleaseTouchpads:controller];
         }
         if (_oscController != nil) {
-            [self gpQuitRecordDisarm:_oscController
-                variant:[self gpQuitCandidateVariantForController:_oscController]];
+            [self gpQuitRecordDisarm:_oscController];
         }
         [GPInputGate gpSetInputSuspended:YES owner:self];
         if ([GPInputGate gpIsEstablished]) {
@@ -1626,6 +1742,20 @@ static BOOL gpIsTypedSource(NSString *source) {
     if (controller == nil) {
         return;
     }
+    // Review-32: main confinement. Off-main callers (the
+    // synthetic-Start global-queue block, any GC handler
+    // delivered off-main) raced the quit latch, the
+    // synthetic-Start set, _controllers and the arrival
+    // timers against main-thread connect/disconnect/
+    // suspend handling. State flags themselves are
+    // @synchronized(controller); the queued re-entry
+    // sends the then-current state on main.
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self updateFinished:controller];
+        });
+        return;
+    }
     // Review-26: a superseded stream (old OSC touches, a late
     // disconnect/promotion path) must not send its state — or
     // its quit combo — into the new session. Its arrival check
@@ -1639,21 +1769,26 @@ static BOOL gpIsTypedSource(NSString *source) {
     // the quit combo cannot fire. Suspend already zeroed
     // the host; resume resends the live state.
     if ([GPInputGate gpIsInputSuspended]) {
-        [self gpQuitRecordDisarm:controller
-            variant:[self gpQuitCandidateVariantForController:controller]];
+        // Review-32: a break behind the panel clears the
+        // latch; a combo assembled/held behind it (core
+        // complete, extra button or not) records it.
+        [self gpQuitEvaluateDisarmBreakForController:controller];
+        [self gpQuitRecordDisarm:controller];
         return;
     }
+    // Review-32: only a real core-bit loss clears the
+    // disarm latch — candidate==0 from an extra button,
+    // a variant change or a merge change must not.
+    [self gpQuitEvaluateDisarmBreakForController:controller];
     BOOL exitRequested = NO;
     int quitVariant = [self gpQuitCandidateVariantForController:controller];
     if (quitVariant == 0) {
-        // Review-31: only this pair's latch clears.
-        [self gpQuitClearDisarmForController:controller];
         if (_gpQuitHoldController == controller
             || _gpQuitHoldController == controller.mergedWithController) {
             _gpQuitHoldGeneration += 1; // hold broken
             _gpQuitHoldController = nil;
         }
-    } else if ([self gpQuitIsDisarmed:controller variant:quitVariant]) {
+    } else if ([self gpQuitIsDisarmed:controller]) {
         quitVariant = 0; // held through modal/establish: must break first
     } else if (quitVariant == 2) {
         // Emulated/split: Start+LB+RB is also Select+RB /
@@ -2351,6 +2486,34 @@ static BOOL gpIsTypedSource(NSString *source) {
     }
 }
 
+// Review-32: synthetic-Start set under the common lock.
+// The press/release sequence is main-confined (see the
+// paused handler), but suspend/disconnect/cleanup can
+// still interleave with a queued release; every mutation
+// and snapshot of the set goes through here so no two
+// threads ever mutate it concurrently.
+-(void) gpSyntheticStartAdd:(Controller*)controller {
+    @synchronized (self) {
+        if (_gpSyntheticStartControllers == nil) {
+            _gpSyntheticStartControllers = [NSMutableSet set];
+        }
+        [_gpSyntheticStartControllers addObject:controller];
+    }
+}
+-(void) gpSyntheticStartRemove:(Controller*)controller {
+    @synchronized (self) {
+        [_gpSyntheticStartControllers removeObject:controller];
+    }
+}
+-(NSSet<Controller *> *) gpSyntheticStartTakeAll {
+    @synchronized (self) {
+        NSSet<Controller *> *taken =
+            [_gpSyntheticStartControllers copy] ?: [NSSet set];
+        [_gpSyntheticStartControllers removeAllObjects];
+        return taken;
+    }
+}
+
 -(void) registerControllerCallbacks:(GCController*) controller
 {
     if (controller != NULL) {
@@ -2408,35 +2571,32 @@ static BOOL gpIsTypedSource(NSString *source) {
                 NSUInteger generation = [self gpBumpPausedGenerationForPad:controller];
                 GCController *pad = controller;
                 id owner = self;
-                dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
-                    if (![self gpPausedGeneration:generation isCurrentForPad:pad]
-                        || ![GPInputGate gpIsOwner:owner]
-                        || [GPInputGate gpIsInputSuspended] // Review-31
-                        || [GPInputGate gpIsTeardownSuppressed]) {
-                        return; // never lands after the panel
-                    }
-                    @synchronized (self) {
-                        if (self->_gpSyntheticStartControllers == nil) {
-                            self->_gpSyntheticStartControllers =
-                                [NSMutableSet set];
-                        }
-                        [self->_gpSyntheticStartControllers
-                            addObject:limeController];
-                    }
-                    [GPInputGate gpNoteLiveInput]; // Review-31: cancels paste
-                    [self setButtonFlag:limeController flags:PLAY_FLAG];
-                    [self updateFinished:limeController];
-                    usleep(100 * 1000);
+                if (![GPInputGate gpIsOwner:owner]) {
+                    return; // superseded stream's pad handler
+                }
+                // Review-32: main confinement. The press
+                // used to run on a global queue (usleep
+                // hold, updateFinished: off-main), racing
+                // the synthetic-Start set against
+                // suspend/disconnect/cleanup on main and
+                // the quit latch against every main-thread
+                // pad event. Press now, here on main;
+                // release 100 ms later, also on main.
+                [self gpSyntheticStartAdd:limeController];
+                [GPInputGate gpNoteLiveInput]; // Review-31: cancels paste
+                [self setButtonFlag:limeController flags:PLAY_FLAG];
+                [self updateFinished:limeController];
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                             (int64_t)(0.1 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{
                     BOOL gpCurrent =
                         [self gpPausedGeneration:generation isCurrentForPad:pad]
                         && [GPInputGate gpIsOwner:owner];
-                    @synchronized (self) {
-                        [self->_gpSyntheticStartControllers
-                            removeObject:limeController];
-                    }
+                    [self gpSyntheticStartRemove:limeController];
                     if (!gpCurrent) {
-                        // Suspension/cleanup already cleared
-                        // the synthetic press (Review-31).
+                        // Suspension/cleanup/disconnect
+                        // already cleared the synthetic
+                        // press (Review-31).
                         return;
                     }
                     [self clearButtonFlag:limeController flags:PLAY_FLAG];
@@ -3106,7 +3266,15 @@ static BOOL gpIsTypedSource(NSString *source) {
             // Ignore micro gamepads and motion controllers
             return;
         }
-        
+        // Review-32: modal-lag refresh before sampling /
+        // arrival / held-state send — a pad joining with
+        // buttons held must not send them behind a
+        // just-presented panel, nor have its held state
+        // swallowed as suspended after a dismissal the
+        // timer has not seen yet (no valueChanged fires
+        // for a state that simply stays held).
+        [GPInputGate gpRefreshModalSuspension];
+
         Controller* limeController = [self assignController:controller];
         if (limeController) {
             // Register callbacks on the new controller
@@ -3165,8 +3333,14 @@ static BOOL gpIsTypedSource(NSString *source) {
         }
         if (limeController) {
             [self gpBumpPausedGenerationForPad:controller]; // Review-15 A4: this pad only
-            [self gpQuitClearDisarmForController:limeController]; // Review-31
-            [_gpSyntheticStartControllers removeObject:limeController];
+            // Review-32: disconnect is not a combo break.
+            // The disarm latch survives zeroing/unmerge/
+            // promotion/OSC-announce below (its baseline
+            // resets to whatever remains held); clearing
+            // it here let a still-held merged OSC combo
+            // exit on the zeroed event itself.
+            self->_gpQuitDisconnectInProgress = YES;
+            [self gpSyntheticStartRemove:limeController];
             // Stop haptics on this controller
             [self cleanupControllerHaptics:limeController];
             
@@ -3243,12 +3417,13 @@ static BOOL gpIsTypedSource(NSString *source) {
                     [self updateFinished:self->_oscController];
                 }
             }
-            
+            self->_gpQuitDisconnectInProgress = NO;
+
             // Notify the delegate
             [self->_delegate gamepadPresenceChanged];
         }
     }];
-    
+
     if (@available(iOS 14.0, tvOS 14.0, *)) {
         _mouseConnectObserver = [[NSNotificationCenter defaultCenter] addObserverForName:GCMouseDidConnectNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
             Log(LOG_I, @"Mouse connected!");
@@ -3319,6 +3494,13 @@ static BOOL gpIsTypedSource(NSString *source) {
             if (![GPInputGate gpIsOwner:self]) {
                 return;
             }
+            // Review-32: modal-lag refresh before the
+            // held-key reconcile below — keys held on the
+            // joining keyboard must not press behind a
+            // just-presented panel, nor be dropped as
+            // suspended after a dismissal the timer has
+            // not seen yet.
+            [GPInputGate gpRefreshModalSuspension];
             if (note.object != nil) {
                 [self->_gpConnectedKeyboards addObject:note.object];
             }
@@ -3331,6 +3513,11 @@ static BOOL gpIsTypedSource(NSString *source) {
             // keyboard still holds release.
             dispatch_async(dispatch_get_main_queue(), ^{
                 if ([GPInputGate gpIsOwner:self]) {
+                    // Review-32: refresh again in the
+                    // runloop gap — the panel may have
+                    // presented/dismissed since the
+                    // notification itself.
+                    [GPInputGate gpRefreshModalSuspension];
                     [KeyboardSupport gpReconcileHeldKeys];
                     [self updateAutoOnScreenControlMode];
                 }
@@ -3411,12 +3598,10 @@ static BOOL gpIsTypedSource(NSString *source) {
     // the coalesced keyboard so keys held through the
     // connect (no press event) are not lost.
     for (Controller* controller in [_controllers allValues]) {
-        [self gpQuitRecordDisarm:controller
-            variant:[self gpQuitCandidateVariantForController:controller]];
+        [self gpQuitRecordDisarm:controller];
     }
     if (_oscController != nil) {
-        [self gpQuitRecordDisarm:_oscController
-            variant:[self gpQuitCandidateVariantForController:_oscController]];
+        [self gpQuitRecordDisarm:_oscController];
     }
     [GPInputGate gpSetEstablished:YES owner:self]; // Review-14 A-F1: replays held mouse/keys
     [KeyboardSupport gpReconcileHeldKeys]; // Review-30
@@ -3514,11 +3699,12 @@ static BOOL gpIsTypedSource(NSString *source) {
     [GPInputGate gpSetTeardownSuppressed:YES owner:self];
     _gpQuitHoldGeneration += 1; // Review-30: no exit after teardown
     _gpQuitHoldController = nil;
-    [_gpQuitDisarmed removeAllObjects];
-    for (Controller *controller in [_gpSyntheticStartControllers copy]) {
+    @synchronized (self) {
+        [_gpQuitDisarmBySlot removeAllObjects];
+    }
+    for (Controller *controller in [self gpSyntheticStartTakeAll]) {
         [self clearButtonFlag:controller flags:PLAY_FLAG];
     }
-    [_gpSyntheticStartControllers removeAllObjects];
     [self gpRetireAllPausedPresses]; // Review-15 A4: retire every pad
     // Review-22 A4: held keys release AFTER the mouse
     // unregister below — reverse of the establishment replay

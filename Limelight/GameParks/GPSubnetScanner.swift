@@ -386,6 +386,18 @@ import Foundation
                 })
             }
             guard isSweepableLANAddress(addr) else { continue }
+            // Review-32: a non-contiguous netmask has no
+            // prefix length and no subnet span. It used to
+            // flow into the numeric max(mask, /24) below,
+            // where e.g. 255.255.0.255 produced a span of
+            // ~65k candidates — a sweep far wider than the
+            // /24 cap, probing addresses outside the LAN
+            // subnet entirely. Skip such an entry (another
+            // en0 entry may still be usable); a zero mask
+            // (missing netmask) keeps the /24 default
+            // below, which is contiguous by construction.
+            guard mask == 0 || prefixLength(ofContiguousMask: mask) != nil
+            else { continue }
             // Deterministic pick if en0 somehow carries
             // several private addresses: RFC1918 before
             // CGNAT (the same ranking the mDNS/WoL paths
@@ -400,14 +412,21 @@ import Foundation
         guard let chosen = best, chosen.addr != 0 else { return nil }
         NSLog("GPSubnetScanner: sweeping from en0 address %@ mask %@",
               ipString(chosen.addr), ipString(chosen.mask))
-        var mask = chosen.mask
-        if mask == 0 {
-            mask = 0xFFFFFF00
-        }
-        // Assumes a contiguous netmask (universal on home networks).
-        // Narrower-or-equal wins: a /25 stays /25, a /16 is capped to
-        // the /24 around the phone.
-        let effectiveMask = max(mask, 0xFFFFFF00)
+        // Review-32: work in prefix lengths, validated
+        // contiguous above (a missing/zero mask defaults
+        // to /24). The span is capped at /24 by flooring
+        // the prefix length: a /25 stays /25, a /16 is
+        // capped to the /24 around the phone, and no mask
+        // value can widen the sweep past 256 addresses.
+        // A /31 or /32 has no usable host pair and the
+        // span guard below returns nil, as before.
+        let prefix = chosen.mask == 0
+            ? 24
+            : (prefixLength(ofContiguousMask: chosen.mask) ?? 24)
+        let effectivePrefix = max(prefix, 24)
+        let effectiveMask: UInt32 = effectivePrefix >= 32
+            ? 0xFFFFFFFF
+            : UInt32(0xFFFFFFFF) << UInt32(32 - effectivePrefix)
         let network = chosen.addr & effectiveMask
         let broadcast = network | ~effectiveMask
         guard broadcast - network >= 2 else { return nil }
@@ -425,6 +444,16 @@ import Foundation
             candidate += 1
         }
         return result.isEmpty ? nil : result
+    }
+
+    /// Prefix length of a contiguous netmask (some number
+    /// of leading one bits, then only zero bits), or nil
+    /// for a non-contiguous mask, which names no subnet.
+    /// A contiguous mask's inverse is of the form 2^k - 1.
+    private static func prefixLength(ofContiguousMask mask: UInt32) -> Int? {
+        let inverted = ~mask
+        guard inverted & (inverted &+ 1) == 0 else { return nil }
+        return mask.nonzeroBitCount
     }
 
     private static func isRFC1918(_ addr: UInt32) -> Bool {

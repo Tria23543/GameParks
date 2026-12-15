@@ -22,9 +22,20 @@ import UIKit
 import GameController
 
 /// The host's addresses usable as a secondary identity (D-17):
-/// the local and active addresses, as available at capture time.
+/// every address field the host carries, canonicalised
+/// (Round-32: port/brackets/case/trailing-dot/IPv6
+/// compression spellings of one address compare equal, and
+/// loopback/unspecified/broadcast/multicast/localhost —
+/// addresses that identify no particular PC — never count
+/// as evidence). Local/active were the only fields before,
+/// so a host re-sighted under its external/IPv6/candidate
+/// address produced no evidence and failed resolution.
 func gpKnownAddresses(of host: TemporaryHost) -> Set<String> {
-    return Set([host.localAddress, host.activeAddress].compactMap { $0 }.filter { !$0.isEmpty })
+    var raw: [String?] = [host.localAddress, host.activeAddress,
+                          host.address, host.externalAddress,
+                          host.ipv6Address]
+    raw += (host.gpLocalAddressCandidates ?? []).map { $0 as String? }
+    return Set(raw.compactMap { gpCanonicalAddress($0, forEvidence: true) })
 }
 
 /// GP v2.9 (E-06/E-07): a MAC address reduced to its lowercase
@@ -35,10 +46,10 @@ func gpKnownAddresses(of host: TemporaryHost) -> Set<String> {
 /// never count as tie-break evidence (both stream screens
 /// already treat it as "no usable MAC").
 func gpNormalisedMAC(_ mac: String?) -> String? {
-    guard let mac = mac else { return nil }
-    let digits = mac.lowercased().filter { $0.isHexDigit }
-    if digits.isEmpty || digits.allSatisfy({ $0 == "0" }) { return nil }
-    return digits
+    // Round-32: strict validation (gpCanonicalMAC) — the
+    // old filter-hex-digits reduction accepted fragments
+    // and junk-suffixed spellings as identity evidence.
+    return gpCanonicalMAC(mac)
 }
 
 /// D-17: the shared C-23 re-resolution used by the Connecting,
@@ -88,12 +99,11 @@ func gpResolveHost(in hosts: [TemporaryHost], uuid: String, name: String,
         return !addresses.isEmpty
             && !gpKnownAddresses(of: candidate).isDisjoint(with: addresses)
     }
-    let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+    let trimmedName = gpCanonicalHostName(name)
     let pool = trimmedName.isEmpty
         ? hosts
         : hosts.filter {
-            (($0.name as String?) ?? "")
-                .trimmingCharacters(in: .whitespacesAndNewlines) == trimmedName
+            gpCanonicalHostName(($0.name as String?) ?? "") == trimmedName
         }
     let survivors = pool.filter(hasEvidence)
     return survivors.count == 1 ? survivors.first : nil
@@ -129,7 +139,10 @@ final class GPConnectingViewController: GPBaseViewController {
     private var host: TemporaryHost
     private let app: TemporaryApp
 
-    private var stepRows: [(icon: UILabel, label: UILabel, spinner: UIActivityIndicatorView)] = []
+    private var stepRows: [(card: UIView, icon: UILabel, label: UILabel, spinner: UIActivityIndicatorView)] = []
+    /// Round-32: last step announcement spoken, so repeat
+    /// setStep calls for one transition don't re-announce.
+    private var lastAnnouncedStep: String?
     private var originalStepTitles: [String] = []
     private let footerStack = UIStackView()
     private var cancelled = false
@@ -215,6 +228,7 @@ final class GPConnectingViewController: GPBaseViewController {
         // A-50: an explicit way out, wired to the same cancelled
         // flag as disappearing.
         let cancelButton = gpSecondaryButton("Cancel")
+        cancelButton.accessibilityLabel = "Cancel connecting"
         cancelButton.addTarget(self, action: #selector(cancelTapped), for: .touchUpInside)
         contentStack.addArrangedSubview(cancelButton)
 
@@ -305,6 +319,7 @@ final class GPConnectingViewController: GPBaseViewController {
             refreshHost()
             let step = phase == .waking ? 0 : (phase == .starting ? 1 : 2)
             if failIfHostRemoved(step: step) { return }
+            if failIfHostAmbiguous(step: step) { return }
         }
         // A host-list change may be the state we've been waiting
         // for — re-check immediately instead of waiting for a poll.
@@ -351,7 +366,16 @@ final class GPConnectingViewController: GPBaseViewController {
             row.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 16),
             row.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -16),
         ])
-        stepRows.append((icon: icon, label: label, spinner: spinner))
+        // Round-32: one VoiceOver element per step — the
+        // glyph (○/✓/!/✕), spinner and label were separate
+        // elements, so the step's state was never spoken.
+        card.isAccessibilityElement = true
+        card.accessibilityTraits = [.staticText]
+        card.accessibilityLabel = title
+        icon.isAccessibilityElement = false
+        label.isAccessibilityElement = false
+        spinner.isAccessibilityElement = false
+        stepRows.append((card: card, icon: icon, label: label, spinner: spinner))
         return card
     }
 
@@ -395,6 +419,27 @@ final class GPConnectingViewController: GPBaseViewController {
             row.spinner.isHidden = true
             row.icon.isHidden = false
             row.label.textColor = GPColor.textPrimary
+        }
+        // Round-32: spoken step state + announcement on
+        // transitions (failure itself is announced by
+        // showFailure, so .failed does not double-speak).
+        let stateText: String
+        switch state {
+        case .pending: stateText = "waiting"
+        case .active: stateText = "in progress"
+        case .done: stateText = "done"
+        case .warning: stateText = "warning"
+        case .failed: stateText = "failed"
+        }
+        let spoken = "Step \(index + 1) of \(stepRows.count): "
+            + "\(row.label.text ?? ""), \(stateText)"
+        row.card.accessibilityLabel = spoken
+        if state != .pending, state != .failed,
+           UIAccessibility.isVoiceOverRunning,
+           lastAnnouncedStep != spoken {
+            lastAnnouncedStep = spoken
+            UIAccessibility.post(notification: .announcement,
+                                 argument: spoken)
         }
     }
 
@@ -453,6 +498,14 @@ final class GPConnectingViewController: GPBaseViewController {
         let backButton = gpSecondaryButton("Back")
         backButton.addTarget(self, action: #selector(gpGoBack), for: .touchUpInside)
         footerStack.addArrangedSubview(backButton)
+        // Round-32: the failure footer appears without a
+        // screen change — announce it, or VoiceOver users
+        // are left on a checklist that silently stopped.
+        if UIAccessibility.isVoiceOverRunning {
+            UIAccessibility.post(
+                notification: .announcement,
+                argument: "Couldn't connect. \(message)")
+        }
     }
 
     @objc private func retryTapped() {
@@ -471,14 +524,16 @@ final class GPConnectingViewController: GPBaseViewController {
 
     @objc private func pairNowTapped() {
         refreshHost()
-        guard !hostRemoved else { return }
+        // Round-32: never act on the stale host object when
+        // re-resolution is ambiguous (duplicate names).
+        guard !hostRemoved, !hostAmbiguous else { return }
         GPSessionController.shared().selectHost(host)
         gpPresentOnce(GPPairingViewController(host: host))
     }
 
     @objc private func openHostPageTapped() {
         refreshHost()
-        guard !hostRemoved else { return }
+        guard !hostRemoved, !hostAmbiguous else { return }
         GPSessionController.shared().selectHost(host)
         gpPushOnce(GPHostViewController(host: host))
     }
@@ -545,6 +600,9 @@ final class GPConnectingViewController: GPBaseViewController {
         if failIfHostRemoved(step: phase == .waking ? 0 : 1) {
             return // Review-26
         }
+        if failIfHostAmbiguous(step: phase == .waking ? 0 : 1) {
+            return // Round-32
+        }
         if host.state == .online {
             clearWait()
             onOnline()
@@ -578,6 +636,11 @@ final class GPConnectingViewController: GPBaseViewController {
         phase = .waking
         refreshHost()
         if failIfHostRemoved(step: 0) { return } // Review-26
+        // Round-32: ambiguous duplicate-name resolution
+        // must fail before waking/activating the stale
+        // host object — it used to act on it through the
+        // wake and start steps and only fail at negotiate.
+        if failIfHostAmbiguous(step: 0) { return }
         if host.state == .online {
             setStep(0, state: .done)
             stepStart()
@@ -608,6 +671,9 @@ final class GPConnectingViewController: GPBaseViewController {
     private func stepStart() {
         guard !cancelled, !failed else { return }
         phase = .starting
+        refreshHost()
+        if failIfHostRemoved(step: 1) { return }
+        if failIfHostAmbiguous(step: 1) { return }
         setStep(1, state: .active)
         // One fresh server-info round trip so the running-game
         // state is current before we launch (upstream fetches it
@@ -639,11 +705,7 @@ final class GPConnectingViewController: GPBaseViewController {
         // substituted, so `host` is still the stale object —
         // building a config from it could stream the wrong PC.
         // Fail through this step's existing failure path instead.
-        if hostAmbiguous {
-            setStep(2, state: .failed)
-            showFailure(message: "The stream couldn't be set up for \(app.gpDisplayName(fallback: "this game")). Try again, or restart Sunshine on the PC.")
-            return
-        }
+        if failIfHostAmbiguous(step: 2) { return }
         // Review-4 B-L7 (partial): validate what the stream
         // config needs before building it, with GameParks
         // wording instead of the engine's downstream alert.
@@ -726,6 +788,7 @@ final class GPConnectingViewController: GPBaseViewController {
             // never push a stream for a removed PC.
             self.refreshHost()
             if self.failIfHostRemoved(step: 2) { return }
+            if self.failIfHostAmbiguous(step: 2) { return }
             self.launch(streamVC: streamVC)
         }
     }
@@ -792,11 +855,10 @@ final class GPConnectingViewController: GPBaseViewController {
             // case stepNegotiate fails on; everything else
             // is treated as removed while connecting
             // (Review-26).
-            let trimmedName = hostName
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedName = gpCanonicalHostName(hostName)
             let sameNamed = trimmedName.isEmpty ? 0 : hosts.filter {
-                (($0.name as String?) ?? "")
-                    .trimmingCharacters(in: .whitespacesAndNewlines) == trimmedName
+                gpCanonicalHostName(($0.name as String?) ?? "")
+                    == trimmedName
             }.count
             hostAmbiguous = sameNamed > 1
             hostRemoved = !hostAmbiguous
@@ -822,6 +884,25 @@ final class GPConnectingViewController: GPBaseViewController {
         let displayName = hostName.trimmingCharacters(in: .whitespacesAndNewlines)
         showFailure(message: "\(displayName.isEmpty ? "This PC" : displayName) was removed, so the game can't start. Add the PC again, then try again.",
                     action: .addPC)
+        return true
+    }
+
+    /// Round-32: terminal failure for an ambiguous
+    /// duplicate-name re-resolution. `host` is still the
+    /// stale object the screen was opened with; waking,
+    /// activating, pairing or streaming it could act on
+    /// the wrong PC, so every step fails here instead of
+    /// only the negotiate step.
+    @discardableResult
+    private func failIfHostAmbiguous(step: Int) -> Bool {
+        if failed { return true }
+        guard hostAmbiguous, !launched else { return false }
+        clearWait()
+        pendingLaunchVC = nil
+        setStep(step, state: .failed)
+        let displayName = hostName
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        showFailure(message: "More than one PC is named \(displayName.isEmpty ? "the same" : "\"\(displayName)\""), and GameParks can't tell which one this game belongs to. Rename one of them in Sunshine, or remove the duplicate, then try again.")
         return true
     }
 }

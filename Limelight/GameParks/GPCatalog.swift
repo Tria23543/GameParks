@@ -45,8 +45,28 @@ enum GPCatalog {
     /// in every case (id present: v2|host|id|name; id
     /// absent: the legacy key already ended in the name,
     /// so v2|host|name|name).
+    /// Review-32: the UUID-less host component changed
+    /// shape (see uuidLessHostKey) — stored keys carrying
+    /// the old component, in either format, are enumerated
+    /// by oldStyleAppKeys and migrated by the favourites
+    /// code below, GPAppPrefs and GPStats. That
+    /// enumeration runs for UUID hosts too: a host that
+    /// has gained a UUID since its keys were stored under
+    /// a UUID-less form claims them by its MAC, address
+    /// and name instead of orphaning them.
     static func appKey(host: TemporaryHost, app: TemporaryApp) -> String {
-        return "v2|" + legacyAppKey(host: host, app: app) + "|" + (app.name ?? "")
+        let key = currentAppKey(host: host, app: app)
+        registerAppKeyAliases(currentKey: key, host: host, app: app)
+        return key
+    }
+
+    /// appKey without the alias registration — the pure
+    /// form oldStyleAppKeys and the registration itself
+    /// use, so neither recurses into the other.
+    private static func currentAppKey(host: TemporaryHost,
+                                      app: TemporaryApp) -> String {
+        return "v2|" + legacyAppKey(host: host, app: app)
+            + "|" + (app.name ?? "")
     }
 
     /// The pre-name key format, kept only so stored
@@ -54,37 +74,374 @@ enum GPCatalog {
     private static func legacyAppKey(host: TemporaryHost, app: TemporaryApp) -> String {
         // Review-4 B-L1: a nil/empty host UUID must not make
         // every such host share one key (favourites/playtime
-        // bleeding across PCs) — fall back to the host's
-        // name + MAC/address identity.
+        // bleeding across PCs) — fall back to a UUID-less
+        // identity derived from the host itself.
         let uuid = host.uuid ?? ""
-        let hostKey: String
-        if !uuid.isEmpty {
-            hostKey = uuid
-        } else {
-            // Review-31: the all-zero MAC is a placeholder
-            // with no identity (the same rule the connecting
-            // screen and MainFrame already apply) — keying
-            // on it merged every such host into one. Treat
-            // it as absent and fall back to the address.
-            let rawMac = (host.mac ?? "")
-                .trimmingCharacters(in: .whitespaces)
-            let mac = ["00:00:00:00:00:00", "00-00-00-00-00-00",
-                       "000000000000"].contains(rawMac.lowercased())
-                ? "" : rawMac
-            let address = host.activeAddress ?? host.address ?? host.localAddress ?? ""
-            let identity = (host.name ?? "") + "|" + (mac.isEmpty ? address : mac)
-            // Review-12 B-L3: with no UUID, name, MAC or address
-            // there is nothing stable to key on — key per object
-            // rather than merging every such host into one.
-            hostKey = identity == "|"
-                ? "nouuid:object:\(ObjectIdentifier(host))"
-                : "nouuid:" + identity
-        }
+        let hostKey = !uuid.isEmpty ? uuid : uuidLessHostKey(host: host)
+        return hostKey + "|" + appKeyComponent(app: app)
+    }
+
+    private static func appKeyComponent(app: TemporaryApp) -> String {
         let appID = app.id ?? ""
         let appName = app.name ?? ""
-        let appKey = !appID.isEmpty ? appID
+        return !appID.isEmpty ? appID
             : (!appName.isEmpty ? appName : "object:\(ObjectIdentifier(app))")
-        return hostKey + "|" + appKey
+    }
+
+    // MARK: - Stored-key alias registry
+
+    /// Which old stored forms belong to which current key,
+    /// learned from appKey. Favourites and prefs are
+    /// host-aware at their call sites and enumerate
+    /// oldStyleAppKeys directly, but playtime lookups are
+    /// key-only (seconds(forAppKey:)) — the host that could
+    /// resolve a pre-UUID or pre-canonical record is gone
+    /// by then. appKey is the one host-aware choke point
+    /// every screen passes through immediately before such
+    /// a lookup, so it records the alias set here for
+    /// GPStats to claim against. Bounded, first claim
+    /// wins: an alias two current keys both enumerate
+    /// (same MAC/name on two sightings) migrates to the
+    /// first that claimed it, never to both.
+    private struct AppKeyAliasSet {
+        var aliases: [String]
+        var appName: String
+        var fingerprint: String
+    }
+    private static let appKeyAliasLock = NSLock()
+    private static var appKeyAliasSets: [String: AppKeyAliasSet] = [:]
+    /// Current keys oldest-first, for the cap below.
+    private static var appKeyAliasOrder: [String] = []
+    /// Raw alias -> owning current key.
+    private static var appKeyAliasOwners: [String: String] = [:]
+    private static let appKeyAliasCap = 1000
+
+    private static func registerAppKeyAliases(currentKey: String,
+                                              host: TemporaryHost,
+                                              app: TemporaryApp) {
+        // Everything oldStyleAppKeys reads. Unchanged
+        // host/app, unchanged aliases — appKey runs per
+        // tile per render, so the common case is this
+        // fingerprint check and nothing more.
+        let fingerprint = [host.uuid, host.mac, host.address,
+                           host.localAddress, host.externalAddress,
+                           host.ipv6Address, host.activeAddress,
+                           host.name, app.id, app.name]
+            .map { $0 ?? "\u{0}" }
+            .joined(separator: "\u{1}")
+        appKeyAliasLock.lock()
+        let unchanged = appKeyAliasSets[currentKey]?.fingerprint
+            == fingerprint
+        appKeyAliasLock.unlock()
+        guard !unchanged else { return }
+        let enumerated = oldStyleAppKeys(host: host, app: app)
+        appKeyAliasLock.lock()
+        defer { appKeyAliasLock.unlock() }
+        var set = appKeyAliasSets[currentKey]
+            ?? AppKeyAliasSet(aliases: [], appName: app.name ?? "",
+                              fingerprint: fingerprint)
+        set.appName = app.name ?? ""
+        set.fingerprint = fingerprint
+        // Union, never replace: a host whose MAC/address
+        // changed since the last sighting keeps claiming
+        // the forms the earlier sighting enumerated too.
+        for alias in enumerated where !set.aliases.contains(alias) {
+            if let owner = appKeyAliasOwners[alias],
+               owner != currentKey {
+                continue // first claim wins
+            }
+            appKeyAliasOwners[alias] = currentKey
+            set.aliases.append(alias)
+        }
+        if appKeyAliasSets[currentKey] == nil {
+            appKeyAliasOrder.append(currentKey)
+        } else {
+            appKeyAliasOrder.removeAll { $0 == currentKey }
+            appKeyAliasOrder.append(currentKey)
+        }
+        appKeyAliasSets[currentKey] = set
+        while appKeyAliasOrder.count > appKeyAliasCap {
+            let evicted = appKeyAliasOrder.removeFirst()
+            guard let evictedSet = appKeyAliasSets
+                .removeValue(forKey: evicted) else { continue }
+            for alias in evictedSet.aliases
+            where appKeyAliasOwners[alias] == evicted {
+                appKeyAliasOwners.removeValue(forKey: alias)
+            }
+        }
+    }
+
+    /// The alias set registered for a current key, if a
+    /// screen has built that key from its host this run.
+    static func registeredAppKeyAliases(
+        forCurrentKey key: String
+    ) -> (aliases: [String], appName: String)? {
+        appKeyAliasLock.lock()
+        defer { appKeyAliasLock.unlock() }
+        guard let set = appKeyAliasSets[key] else { return nil }
+        return (set.aliases, set.appName)
+    }
+
+    /// Every registered alias set, for folding stored
+    /// records (most-played) onto their current keys.
+    static func registeredAppKeyAliasSets(
+    ) -> [(currentKey: String, aliases: [String], appName: String)] {
+        appKeyAliasLock.lock()
+        defer { appKeyAliasLock.unlock() }
+        return appKeyAliasSets.map {
+            (currentKey: $0.key, aliases: $0.value.aliases,
+             appName: $0.value.appName)
+        }
+    }
+
+    /// Review-32: UUID-less host identity, most stable
+    /// signal first, each used ALONE so the signals that
+    /// churn cannot re-key the host:
+    /// 1. MAC (canonicalised — see normalizedMAC): stable
+    ///    across host renames, address changes and
+    ///    active-address route flips. The old key mixed
+    ///    the name in and used the raw MAC spelling, so a
+    ///    rename or a spelling change (case, separators)
+    ///    orphaned every favourite/playtime record.
+    /// 2. Address (no usable MAC): the stored address
+    ///    fields in stability order, activeAddress LAST —
+    ///    it is route-derived and flips between local /
+    ///    external / IPv6 forms, and the old key preferred
+    ///    it, so the same PC keyed differently per route.
+    ///    The name is left out so a rename alone cannot
+    ///    re-key; an address change still does (nothing
+    ///    stabler exists without a MAC — keying on the
+    ///    name alone would merge distinct same-named PCs).
+    /// 3. Name alone (no MAC, no address), normalised for
+    ///    case/whitespace.
+    /// 4. Per-object, when there is nothing at all
+    ///    (Review-12 B-L3: never merge such hosts).
+    private static func uuidLessHostKey(host: TemporaryHost) -> String {
+        if let mac = normalizedMAC(host.mac) {
+            return "nouuid:mac:" + mac
+        }
+        for candidate in [host.address, host.localAddress,
+                          host.externalAddress, host.ipv6Address,
+                          host.activeAddress] {
+            if let address = normalizedAddress(candidate) {
+                return "nouuid:addr:" + address
+            }
+        }
+        let name = gpCanonicalHostName(host.name)
+        if !name.isEmpty {
+            return "nouuid:name:" + name
+        }
+        return "nouuid:object:\(ObjectIdentifier(host))"
+    }
+
+    /// Canonical "aa:bb:cc:dd:ee:ff" form of a usable
+    /// unicast MAC, or nil. Delegates to the one strict
+    /// canonicalisation (gpCanonicalMAC): exactly two hex
+    /// digits per colon/hyphen group with a single
+    /// separator kind, exactly four per Cisco group, or
+    /// bare hex — single-digit and mixed-separator
+    /// spellings are rejected here and recognised only
+    /// when claiming old stored keys. All-zero, broadcast
+    /// and multicast addresses are not identities.
+    private static func normalizedMAC(_ raw: String?) -> String? {
+        guard let digits = gpCanonicalMAC(raw) else { return nil }
+        return gpColonMAC(digits)
+    }
+
+    /// Address identity form, or nil when the value is
+    /// absent, junk, or identifies no particular PC
+    /// (loopback, unspecified, broadcast, multicast,
+    /// localhost). Delegates to gpCanonicalAddress: a
+    /// valid port is stripped, IPv6 is rendered
+    /// canonically with its zone kept, hostnames are
+    /// lowercased with one trailing root dot dropped —
+    /// so the same address reported in different
+    /// spellings keys once, and a placeholder address
+    /// cannot merge every host reporting it.
+    private static func normalizedAddress(_ raw: String?) -> String? {
+        return gpCanonicalAddress(raw, forEvidence: true)
+    }
+
+    /// The address form the first Review-32 cut stored:
+    /// trimmed, lowercased, brackets and zone stripped,
+    /// trailing dots dropped, port and IPv6 spelling
+    /// left as reported. Kept only so stored keys
+    /// carrying it can be enumerated and claimed.
+    private static func legacyNormalizedAddress(_ raw: String?) -> String? {
+        var address = (raw ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        if address.hasPrefix("["), address.hasSuffix("]") {
+            address = String(address.dropFirst().dropLast())
+        }
+        if let zone = address.firstIndex(of: "%") {
+            address = String(address[..<zone])
+        }
+        while address.hasSuffix(".") {
+            address = String(address.dropLast())
+        }
+        return address.isEmpty ? nil : address
+    }
+
+    /// Every stored-key form this app may already have
+    /// under an earlier identity, most specific first, for
+    /// favourite/prefs/playtime migration. Runs for UUID
+    /// hosts as well as UUID-less ones — a host that has
+    /// gained a UUID claims its UUID-less stored forms by
+    /// the MAC, address and name it still reports, instead
+    /// of orphaning them. Enumerated, in both the pre-name
+    /// and v2 formats:
+    /// - the plain legacy key of the current identity;
+    /// - the UUID-less mac:/addr:/name: forms (every
+    ///   address field, canonical and first-cut spelling,
+    ///   not just the field uuidLessHostKey picks today —
+    ///   the field it picked when the key was stored may
+    ///   since have been filled in or cleared);
+    /// - the pre-Review-32 "nouuid:<name>|<tail>" form,
+    ///   the current name against every MAC spelling and
+    ///   every address field the old code could have
+    ///   taken, verbatim and canonicalised, down to the
+    ///   empty tail.
+    /// A non-identity MAC/address (multicast, loopback…)
+    /// is enumerated only in the name-bearing old form,
+    /// where the name disambiguates it — never as a bare
+    /// mac:/addr: form, which merged every such host.
+    /// A host renamed (or re-addressed) since its keys
+    /// were stored cannot be reconstructed exactly —
+    /// those keys stay stored, unclaimed, rather than
+    /// being guessed at.
+    static func oldStyleAppKeys(host: TemporaryHost,
+                                app: TemporaryApp) -> [String] {
+        let current = currentAppKey(host: host, app: app)
+        var candidates: [String] = []
+        var seen = Set<String>()
+        func add(_ hostKey: String) {
+            let component = appKeyComponent(app: app)
+            for key in [hostKey + "|" + component,
+                        "v2|" + hostKey + "|" + component
+                            + "|" + (app.name ?? "")] {
+                if key != current, seen.insert(key).inserted {
+                    candidates.append(key)
+                }
+            }
+        }
+        let uuid = host.uuid ?? ""
+        if !uuid.isEmpty {
+            add(uuid)
+        }
+        // The UUID-less forms, whether or not the host
+        // has a UUID now. The current-format legacy key
+        // first, in case one was stored without the v2
+        // name suffix. The per-object form is the one
+        // exception for a UUID host: with no MAC, address
+        // or name there is no stable evidence tying a
+        // stored object key to this host, and an object
+        // identifier from a previous launch may now belong
+        // to an unrelated object.
+        let uuidLess = uuidLessHostKey(host: host)
+        if uuid.isEmpty || !uuidLess.hasPrefix("nouuid:object:") {
+            add(uuidLess)
+        }
+        if let mac = normalizedMAC(host.mac) {
+            add("nouuid:mac:" + mac)
+        }
+        let addressFields = [host.address, host.localAddress,
+                             host.externalAddress, host.ipv6Address,
+                             host.activeAddress]
+        for field in addressFields {
+            // Only a usable identity address earns the
+            // bare addr: form; its first-cut spelling
+            // (zone stripped, port/IPv6 as reported) is
+            // claimed alongside the canonical one.
+            guard let address = normalizedAddress(field)
+            else { continue }
+            add("nouuid:addr:" + address)
+            if let legacy = legacyNormalizedAddress(field) {
+                add("nouuid:addr:" + legacy)
+            }
+        }
+        let canonicalName = gpCanonicalHostName(host.name)
+        if !canonicalName.isEmpty {
+            add("nouuid:name:" + canonicalName)
+            // The first-cut name form only trimmed and
+            // lowercased, leaving inner whitespace as-is.
+            let legacyName = (host.name ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            if legacyName != canonicalName {
+                add("nouuid:name:" + legacyName)
+            }
+        }
+        // Pre-Review-32 form. The name was stored raw.
+        let name = host.name ?? ""
+        var identityTails: [String] = []
+        var seenTails = Set<String>()
+        func addTail(_ tail: String) {
+            if seenTails.insert(tail).inserted {
+                identityTails.append(tail)
+            }
+        }
+        if let digits = gpMACDigitsForMigration(host.mac) {
+            // Every spelling the old code could have
+            // stored this MAC in, derived from its digits
+            // so a spelling change since does not orphan
+            // the key — including a non-identity MAC,
+            // which the name in this form disambiguates.
+            let colon = gpColonMAC(digits)
+            let hyphen = colon.replacingOccurrences(of: ":",
+                                                    with: "-")
+            let cisco = [String(digits.prefix(4)),
+                         String(digits.dropFirst(4).prefix(4)),
+                         String(digits.suffix(4))]
+                .joined(separator: ".")
+            // Single-digit groups, as the old key accepted.
+            let shortColon = colon.split(separator: ":")
+                .map { $0.hasPrefix("0") ? String($0.dropFirst())
+                                         : String($0) }
+                .joined(separator: ":")
+            let shortHyphen = shortColon
+                .replacingOccurrences(of: ":", with: "-")
+            for tail in [colon, colon.uppercased(),
+                         hyphen, hyphen.uppercased(),
+                         digits, digits.uppercased(),
+                         cisco, cisco.uppercased(),
+                         shortColon, shortColon.uppercased(),
+                         shortHyphen, shortHyphen.uppercased()] {
+                addTail(tail)
+            }
+        }
+        // The raw spelling as currently reported (the old
+        // code stored it verbatim, trimmed).
+        let rawMac = (host.mac ?? "")
+            .trimmingCharacters(in: .whitespaces)
+        if !rawMac.isEmpty {
+            addTail(rawMac)
+        }
+        // Old address choice was active ?? address ??
+        // local, and an empty string counted as present;
+        // the remaining fields are enumerated too, in
+        // case a value has since moved between fields.
+        // Verbatim, canonical and first-cut spellings.
+        for field in [host.activeAddress, host.address,
+                      host.localAddress, host.externalAddress,
+                      host.ipv6Address] {
+            guard let field = field else { continue }
+            addTail(field)
+            if let address = gpCanonicalAddress(field) {
+                addTail(address)
+                if address.contains(":") {
+                    addTail("[" + address + "]")
+                }
+            }
+            if let legacy = legacyNormalizedAddress(field) {
+                addTail(legacy)
+            }
+        }
+        addTail("")
+        for tail in identityTails {
+            add("nouuid:" + name + "|" + tail)
+        }
+        return candidates
     }
 
     /// The host's visible apps, name-sorted — the one list every
@@ -389,6 +746,29 @@ enum GPCatalog {
     /// date (host replaced the art) bypasses the cooldown.
     private static var boxArtEvictedAt: [NSString: (Date, Date?)] = [:]
     private static let boxArtEvictionCooldown: TimeInterval = 30
+    /// Review-32: hard bound on tombstones. The old prune
+    /// only dropped EXPIRED entries and only from
+    /// insertBoxArt, so a burst of evictions inside one
+    /// cooldown window grew the dictionary without limit
+    /// (pruneDeadBoxArtEntries added more, unpruned) and
+    /// every later insert re-filtered the whole growing
+    /// dictionary — O(n^2) over a long session.
+    private static let boxArtTombstoneCap = 256
+    /// Review-32: corrupt-art refetch guard, key -> when
+    /// a refetch was last triggered for it. A host that
+    /// keeps serving undecodable bytes would otherwise
+    /// loop delete -> refetch -> decode-fail -> delete
+    /// for as long as its tiles are on screen; one
+    /// trigger per key per cooldown bounds that to a
+    /// retry an hour later (or next launch/foreground
+    /// missing-art sweep). Bounded like the tombstones.
+    private static var boxArtCorruptRefetchAt: [NSString: Date] = [:]
+    private static let boxArtCorruptRefetchCooldown: TimeInterval = 60 * 60
+    /// Hosts with a corrupt-art retrieval trigger waiting
+    /// out its coalescing window (see
+    /// handleCorruptBoxArt), keyed like boxArtPendingHosts.
+    private static var boxArtCorruptPendingHosts: [ObjectIdentifier: TemporaryHost] = [:]
+    private static var boxArtCorruptTriggerScheduled = false
     /// Review-30: decode completions coalesce into one
     /// app-list notification per window instead of one per
     /// cover — a library arriving used to rebuild every
@@ -446,6 +826,11 @@ enum GPCatalog {
         // re-decode immediately rather than sitting on
         // placeholders for the cooldown.
         boxArtEvictedAt.removeAll()
+        // Pending corrupt triggers go too (the scheduled
+        // block then fires over an empty set); the refetch
+        // cooldown map deliberately survives — shedding
+        // decoded art must not re-arm the corrupt loop.
+        boxArtCorruptPendingHosts.removeAll()
         boxArtPendingHosts.removeAll()
         boxArtPendingKeys.removeAll()
     }
@@ -472,6 +857,69 @@ enum GPCatalog {
             }
         }
     }
+
+    /// Review-32: a cover file that did not decode has
+    /// been deleted (or vanished) — announce it and get
+    /// it refetched. Before, the failure completion
+    /// returned silently: screens kept showing whatever
+    /// placeholder the failed decode left, and nothing
+    /// re-triggered retrieval until the next foreground /
+    /// app-list sweep happened to notice the missing
+    /// file, so a transiently corrupt cover (partial
+    /// write, truncated download) stayed missing for the
+    /// session. Announcing rebuilds the tiles onto the
+    /// bundled cover/title tile; retrieval goes through
+    /// the session controller's app-list fetch, whose
+    /// cached-list and fresh-list paths both run the
+    /// missing-art retrievers on the session's own asset
+    /// manager (a second manager here would duplicate
+    /// in-flight/no-art/signature state and escape the
+    /// session's stopRetrieving lifecycle). Triggers
+    /// coalesce over a short window per host — several
+    /// corrupt covers deleted together cause one fetch,
+    /// which queues every then-missing cover, instead of
+    /// each fetch's stop+retrieve restarting the batch —
+    /// and each key triggers at most once per cooldown
+    /// (boxArtCorruptRefetchAt), so a host serving
+    /// permanently corrupt bytes cannot loop. Offline
+    /// hosts are not fetched (the fetch would only record
+    /// an app-list error over a cover problem); the
+    /// foreground missing-art sweep recovers them.
+    /// Main-thread confined, like the rest of the box-art
+    /// bookkeeping.
+    private static func handleCorruptBoxArt(host: TemporaryHost,
+                                            key: NSString,
+                                            fileGone: Bool,
+                                            announce: Bool) {
+        if announce {
+            scheduleBoxArtNotification(host: host, key: key)
+        }
+        // fetchAppList no-ops without a server cert —
+        // don't burn the cooldown on a trigger that
+        // cannot run.
+        guard fileGone, host.state == .online,
+              !(host.serverCert?.isEmpty ?? true) else { return }
+        let now = Date()
+        if let last = boxArtCorruptRefetchAt[key],
+           now.timeIntervalSince(last)
+               < boxArtCorruptRefetchCooldown {
+            return
+        }
+        boxArtCorruptRefetchAt[key] = now
+        pruneBoxArtTombstones()
+        boxArtCorruptPendingHosts[ObjectIdentifier(host)] = host
+        guard !boxArtCorruptTriggerScheduled else { return }
+        boxArtCorruptTriggerScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+            boxArtCorruptTriggerScheduled = false
+            let hosts = Array(boxArtCorruptPendingHosts.values)
+            boxArtCorruptPendingHosts.removeAll()
+            for pendingHost in hosts where pendingHost.state == .online {
+                GPSessionController.shared().fetchAppList(for: pendingHost)
+            }
+        }
+    }
+
     /// The on-disk modification date each decoded entry was read
     /// from (main-thread confined, like boxArtRequested). If the
     /// file's date no longer matches, the entry is stale — the
@@ -529,6 +977,52 @@ enum GPCatalog {
         }
         boxArtOrder = boxArtOrder.filter { boxArtCosts[$0] != nil }
         boxArtTotalCost = boxArtCosts.values.reduce(0, +)
+        // Review-32: this path adds tombstones too — bound
+        // them here, not only in insertBoxArt.
+        pruneBoxArtTombstones()
+    }
+
+    /// Review-32: bound the tombstone and corrupt-refetch
+    /// maps. Expired entries go first; if a burst inside
+    /// one cooldown window still leaves a map over its
+    /// cap, the oldest entries go until it is at half
+    /// cap — the hysteresis means the sort runs at most
+    /// once per cap/2 new entries, so pruning is
+    /// amortised-cheap instead of a full filter per
+    /// insert. Called after every site that adds
+    /// tombstones, not just insertBoxArt.
+    private static func pruneBoxArtTombstones() {
+        let now = Date()
+        if boxArtEvictedAt.count > boxArtTombstoneCap {
+            boxArtEvictedAt = boxArtEvictedAt.filter {
+                now.timeIntervalSince($0.value.0)
+                    < boxArtEvictionCooldown
+            }
+            if boxArtEvictedAt.count > boxArtTombstoneCap {
+                let newest = boxArtEvictedAt
+                    .sorted { $0.value.0 > $1.value.0 }
+                    .prefix(boxArtTombstoneCap / 2)
+                boxArtEvictedAt = Dictionary(
+                    uniqueKeysWithValues: newest.map {
+                        ($0.key, $0.value)
+                    })
+            }
+        }
+        if boxArtCorruptRefetchAt.count > boxArtTombstoneCap {
+            boxArtCorruptRefetchAt = boxArtCorruptRefetchAt.filter {
+                now.timeIntervalSince($0.value)
+                    < boxArtCorruptRefetchCooldown
+            }
+            if boxArtCorruptRefetchAt.count > boxArtTombstoneCap {
+                let newest = boxArtCorruptRefetchAt
+                    .sorted { $0.value > $1.value }
+                    .prefix(boxArtTombstoneCap / 2)
+                boxArtCorruptRefetchAt = Dictionary(
+                    uniqueKeysWithValues: newest.map {
+                        ($0.key, $0.value)
+                    })
+            }
+        }
     }
 
     /// Drops one entry from the cache and every piece of
@@ -594,10 +1088,7 @@ enum GPCatalog {
             boxArtEvictedAt[oldest] = (Date(), boxArtFileDates[oldest])
             removeBoxArtEntry(forKey: oldest)
         }
-        if boxArtEvictedAt.count > 256 {
-            let cutoff = Date().addingTimeInterval(-boxArtEvictionCooldown)
-            boxArtEvictedAt = boxArtEvictedAt.filter { $0.value.0 > cutoff }
-        }
+        pruneBoxArtTombstones() // Review-32: hard cap, see there
     }
 
     /// Pixel size of box art's first image, read from its
@@ -692,10 +1183,17 @@ enum GPCatalog {
         // Review-30: offscreen callers and recently-evicted
         // covers (tombstone, unless the file changed) do
         // not queue a decode.
-        if let tombstone = boxArtEvictedAt[key],
-           Date().timeIntervalSince(tombstone.0) < boxArtEvictionCooldown,
-           tombstone.1 == fileDate {
-            return nil
+        if let tombstone = boxArtEvictedAt[key] {
+            if Date().timeIntervalSince(tombstone.0)
+                >= boxArtEvictionCooldown {
+                // Review-32: expired tombstones leave on
+                // read, so the map also shrinks between
+                // prunes instead of only ever growing to
+                // the cap.
+                boxArtEvictedAt.removeValue(forKey: key)
+            } else if tombstone.1 == fileDate {
+                return nil
+            }
         }
         guard requestIfMissing,
               let path = path,
@@ -802,6 +1300,14 @@ enum GPCatalog {
                     try? FileManager.default.removeItem(atPath: path)
                 }
             }
+            // Review-32: whether the corrupt file is
+            // actually gone now (deleted above, or vanished
+            // under the decode) — only then can a retrieval
+            // trigger refetch it; if a replacement file is
+            // already there, the announce alone lets the
+            // next rebuild decode that instead.
+            let corruptFileGone = decodeFailed
+                && !FileManager.default.fileExists(atPath: path)
             DispatchQueue.main.async {
                 // The decode is no longer in flight, whatever its
                 // outcome: the key leaves the map so a failure can
@@ -811,26 +1317,48 @@ enum GPCatalog {
                 if boxArtRequested[key] == generation {
                     boxArtRequested.removeValue(forKey: key)
                 }
+                guard let decoded = decoded else {
+                    if generation == boxArtGeneration {
+                        // No image is cached for this key, so
+                        // no date may stay bound to it — a
+                        // leftover date from an earlier
+                        // generation would be compared against
+                        // whatever file lands next. (Current
+                        // generation only: a stale completion
+                        // must not strip bookkeeping a newer
+                        // decode has since recorded.)
+                        boxArtFileDates.removeValue(forKey: key)
+                        if boxArtCache.object(forKey: key) == nil {
+                            // No live entry either: its cost/LRU
+                            // bookkeeping must not linger in the
+                            // tracked aggregate.
+                            removeBoxArtEntry(forKey: key)
+                        }
+                    }
+                    // Review-32: announce + refetch instead
+                    // of returning silently (see
+                    // handleCorruptBoxArt). This runs even
+                    // when a memory-warning clear bumped the
+                    // generation mid-decode — the file was
+                    // still deleted, and dropping the trigger
+                    // with the result stranded it missing;
+                    // only the announce is suppressed then,
+                    // so the shed cache is not rebuilt under
+                    // memory pressure (the retrieval's own
+                    // arrival notification rebuilds later).
+                    if decodeFailed {
+                        handleCorruptBoxArt(
+                            host: host, key: key,
+                            fileGone: corruptFileGone,
+                            announce: generation == boxArtGeneration)
+                    }
+                    return
+                }
                 // Review-30: a memory-warning clear bumped the
                 // generation while this decode ran — drop the
                 // result instead of repopulating the shed cache
                 // (and don't notify: nothing changed on screen).
                 guard generation == boxArtGeneration else { return }
-                guard let decoded = decoded else {
-                    // No image is cached for this key, so no
-                    // date may stay bound to it — a leftover
-                    // date from an earlier generation would
-                    // be compared against whatever file
-                    // lands next.
-                    boxArtFileDates.removeValue(forKey: key)
-                    if boxArtCache.object(forKey: key) == nil {
-                        // No live entry either: its cost/LRU
-                        // bookkeeping must not linger in the
-                        // tracked aggregate.
-                        removeBoxArtEntry(forKey: key)
-                    }
-                    return
-                }
                 // GP v2.7 (C-11): record ONLY the date captured
                 // before the decode. The v2.6 re-stat fallback bound
                 // a newer file's date to these older pixels when
@@ -959,39 +1487,47 @@ enum GPCatalog {
 
     static func isFavourite(host: TemporaryHost, app: TemporaryApp) -> Bool {
         let key = appKey(host: host, app: app)
-        let legacyKey = legacyAppKey(host: host, app: app)
+        // Review-32: every stored form this app may carry
+        // from before the UUID-less identity change (and
+        // the plain pre-name legacy key), most specific
+        // first — see oldStyleAppKeys.
+        let oldKeys = oldStyleAppKeys(host: host, app: app)
         favouritesLock.lock()
         loadFavouriteCacheLocked()
         let isKeyFavourite = favouriteKeyCache.contains(key)
-        var isLegacyFavourite = favouriteKeyCache.contains(legacyKey)
-        if isLegacyFavourite,
-           let claimedKey = pendingFavouriteMigrations[legacyKey],
-           claimedKey != key {
-            // Another app sharing this legacy id already
-            // claimed the migration earlier in this batch
-            // (first claim wins, as it did when migration
-            // was immediate): this app does not inherit
-            // the favourite, even though the legacy key
-            // is still in the cache until the flush.
-            isLegacyFavourite = false
-        } else if isLegacyFavourite {
-            // Migration is queued, not performed: a
-            // stored legacy key (host|id, no app name)
-            // for this app will be rewritten to the
-            // name-bearing key by the deferred flush, so
+        var isLegacyFavourite = false
+        for legacyKey in oldKeys
+        where favouriteKeyCache.contains(legacyKey) {
+            if let claimedKey = pendingFavouriteMigrations[legacyKey],
+               claimedKey != key {
+                // Another app sharing this legacy id already
+                // claimed the migration earlier in this batch
+                // (first claim wins, as it did when migration
+                // was immediate): this app does not inherit
+                // the favourite through THIS key, even though
+                // it is still in the cache until the flush.
+                // Other old forms of this app may still claim.
+                continue
+            }
+            // Migration is queued, not performed: a stored
+            // old-format key for this app will be rewritten
+            // to the current key by the deferred flush, so
             // an existing favourite survives the format
             // change and a later id reuse cannot inherit
-            // it. The legacy key carries no name, so the
-            // app currently holding that id is the one
-            // that claims it — no worse than the bleed
+            // it. The pre-name legacy key carries no name,
+            // so the app currently holding that id is the
+            // one that claims it — no worse than the bleed
             // the old format already had, and bounded to
             // this one rewrite. Until the flush runs the
-            // legacy key itself answers the check, and if
-            // the app dies first the legacy key is still
-            // stored and simply migrates next launch.
-            // A legacy key sitting alongside its migrated
-            // key is queued too, so the flush retires it
-            // instead of leaving it to claim a later app.
+            // old key itself answers the check, and if the
+            // app dies first it is still stored and simply
+            // migrates next launch. An old key sitting
+            // alongside its migrated key is queued too, so
+            // the flush retires it instead of leaving it to
+            // claim a later app. Every matching old form is
+            // queued, so duplicates under several spellings
+            // collapse into the one current key.
+            isLegacyFavourite = true
             if pendingFavouriteMigrations[legacyKey] == nil {
                 pendingFavouriteMigrationOrder.append(legacyKey)
             }
@@ -1015,16 +1551,24 @@ enum GPCatalog {
 
     static func setFavourite(_ favourite: Bool, host: TemporaryHost, app: TemporaryApp) {
         let key = appKey(host: host, app: app)
-        let legacyKey = legacyAppKey(host: host, app: app)
+        // Review-32: all old stored forms, not just the
+        // plain legacy key — an unfavourite must retire
+        // every spelling or the flush migrates one
+        // straight back.
+        let oldKeys = oldStyleAppKeys(host: host, app: app)
         favouritesLock.lock()
         loadFavouriteCacheLocked()
         // A queued migration for this app is superseded
         // by the toggle either way: favouriting writes
-        // the name-bearing key directly, and
-        // unfavouriting must not be undone by the flush
-        // migrating the legacy key straight back.
-        if pendingFavouriteMigrations.removeValue(forKey: legacyKey) != nil {
-            pendingFavouriteMigrationOrder.removeAll { $0 == legacyKey }
+        // the current key directly, and unfavouriting must
+        // not be undone by the flush migrating an old key
+        // straight back.
+        let oldKeySet = Set(oldKeys)
+        for legacyKey in oldKeys {
+            pendingFavouriteMigrations.removeValue(forKey: legacyKey)
+        }
+        pendingFavouriteMigrationOrder.removeAll {
+            oldKeySet.contains($0)
         }
         let supersededLegacies = pendingFavouriteMigrations
             .filter { $0.value == key }.map { $0.key }
@@ -1035,9 +1579,11 @@ enum GPCatalog {
             let superseded = Set(supersededLegacies)
             pendingFavouriteMigrationOrder.removeAll { superseded.contains($0) }
         }
-        // Both formats go, for the same reason as above.
+        // Every format goes, for the same reason as above.
         removeFavouriteKeyLocked(key)
-        removeFavouriteKeyLocked(legacyKey)
+        for legacyKey in oldKeys {
+            removeFavouriteKeyLocked(legacyKey)
+        }
         if favourite {
             insertFavouriteKeyLocked(key)
         }

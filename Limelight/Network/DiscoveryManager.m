@@ -14,6 +14,7 @@
 #import "DiscoveryWorker.h"
 #import "ServerInfoResponse.h"
 #import "IdManager.h"
+#import "WakeOnLanManager.h" // GPBoundedGetAddrInfo
 
 #include <Limelight.h>
 #include <arpa/inet.h>
@@ -159,12 +160,17 @@
         // 3/7 are other usable (public/global) addresses.
         return rank <= 2 || (rank >= 4 && rank <= 6);
     }
-    struct addrinfo hints;
+    // Review-32: bounded like STUN. A manual-add hostname
+    // ("mypc.local") resolved through a raw synchronous
+    // getaddrinfo on the add thread — no timeout, tens of
+    // seconds on a broken resolver, inside the scanner's
+    // validation bound. GPBoundedGetAddrInfo waits at
+    // most 2 s on the capped dedicated DNS queue; a
+    // timeout/cap failure reads as not proven local,
+    // exactly like a resolution failure did.
     struct addrinfo* result = NULL;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    if (getaddrinfo([address UTF8String], NULL, &hints, &result) != 0
+    if (!GPBoundedGetAddrInfo(address, nil, AF_UNSPEC,
+                              SOCK_STREAM, 0, 2.0, &result)
         || result == NULL) {
         return NO;
     }
@@ -221,23 +227,24 @@
 // Guideline 4.2.7a.
 + (BOOL) isProhibitedAddress:(NSString*)address {
 #ifdef ENABLE_APP_STORE_RESTRICTIONS
-    struct addrinfo hints;
-    struct addrinfo* result;
-    int err;
-    
+    struct addrinfo* result = NULL;
+
     // We're explicitly using AF_INET here because we don't want to
     // ever receive a synthesized IPv6 address here, even on NAT64.
     // IPv6 addresses are not restricted here because we cannot easily
     // tell whether they are local or not.
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_INET;
     // Review-21 B2: strip any :port first — getaddrinfo on
     // "1.2.3.4:47989" failed and the address was waved
     // through as not prohibited.
+    // Review-32: bounded like STUN (2 s, capped dedicated
+    // queue) — this ran a raw synchronous getaddrinfo on
+    // the manual-add thread. Timeout/cap failure keeps
+    // the existing failure semantics (not prohibited).
     NSString *bareAddress = [Utils addressPortStringToAddress:address];
-    err = getaddrinfo([(bareAddress ?: address) UTF8String], NULL, &hints, &result);
-    if (err != 0 || result == NULL) {
-        Log(LOG_W, @"getaddrinfo(%@) failed: %d", address, err);
+    if (!GPBoundedGetAddrInfo(bareAddress ?: address, nil,
+                              AF_INET, 0, 0, 2.0, &result)
+        || result == NULL) {
+        Log(LOG_W, @"getaddrinfo(%@) failed or timed out", address);
         return NO;
     }
     
@@ -806,6 +813,54 @@
         // (its HTTPS worker poll owns those fields).
         BOOL protectedExisting = existingHost.serverCert.length > 0
             || existingHost.pairState == PairStatePaired;
+        if (protectedExisting) {
+            // Review-32: relocation-only was honoured for
+            // state/codec but not for the addresses
+            // themselves — the merge below copied the
+            // sighting's address/local/external/IPv6,
+            // candidate list and cleared markers over the
+            // pinned record, and the next worker save
+            // persisted them. An impersonator claiming
+            // the known UUID over mDNS + unauthenticated
+            // HTTP (the identity probe proves only that
+            // something at the address claims the UUID)
+            // could thus rewrite where the paired host is
+            // reached, permanently. For a protected host
+            // the sighting may now move ONLY activeAddress,
+            // in memory: it is not a persisted field, the
+            // worker polls it first, and only its
+            // pinned-HTTPS populate+save writes the new
+            // address fields to the record. Stored
+            // address/local/external/IPv6/candidates and
+            // cleared markers are untouched pending that
+            // authentication, so a failed pinned poll
+            // leaves the known record exactly as it was
+            // and the stored addresses remain in the poll
+            // list behind the relocated active one.
+            NSString *relocated = [TemporaryHost
+                gpValidatedAddress:host.activeAddress
+                          forField:@"address"];
+            if (relocated == nil) {
+                relocated = [TemporaryHost
+                    gpValidatedAddress:host.localAddress
+                              forField:@"address"];
+            }
+            if (relocated != nil
+                && ![relocated isEqualToString:existingHost.activeAddress]) {
+                existingHost.activeAddress = relocated;
+                Log(LOG_I, @"Known paired host %@ sighted at %@; "
+                    @"relocating activeAddress in memory pending "
+                    @"pinned-HTTPS poll", existingHost.uuid, relocated);
+            }
+            [self gpBumpDataVersionForUUIDLocked:existingHost.uuid];
+            if (![self isHostPaused:existingHost]) {
+                // No-op unless discovery is running and no
+                // worker is already polling this host; the
+                // poll is what authenticates the relocation.
+                [self gpStartWorkerForHostLocked:existingHost];
+            }
+            return NO;
+        }
 
         // The sighting's activeAddress is the address that
         // actually answered (validated mDNS probe, worker

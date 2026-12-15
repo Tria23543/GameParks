@@ -534,16 +534,37 @@ static double GPMonotonicSeconds(void) {
 // parameter and can block for tens of seconds on a broken
 // resolver — on the mDNS resolve thread, the manual-add
 // thread, and inside the subnet scanner's validation
-// bound. Run it on a side queue and wait at most
-// GPStunDNSTimeoutSeconds; on timeout the context is
-// marked abandoned and the resolver block frees its own
-// result when it eventually returns, so nothing leaks and
-// no late result is used.
+// bound. Run it on a side queue and wait at most the
+// caller's timeout; on timeout the context is marked
+// abandoned and the resolver block frees its own result
+// when it eventually returns, so nothing leaks and no
+// late result is used.
+// Review-32: the side queue was the global pool, and an
+// abandoned resolution keeps its pool thread until
+// getaddrinfo eventually returns. Every mDNS resolve,
+// manual add and sweep validation could dispatch another,
+// so a broken resolver accumulated abandoned threads
+// without bound and starved the shared pool for unrelated
+// work. Resolutions now run on a dedicated queue behind
+// a hard in-flight cap: a slot is taken before dispatch
+// and released only when getaddrinfo actually returns
+// (abandonment does not free it), so at most
+// GPBoundedDNSMaxInFlight resolver threads ever exist,
+// however many waiters time out. At the cap, callers fail
+// fast — STUN/external-address learning and the
+// manual-add local-scope check are both best-effort —
+// instead of queueing unbounded work behind a wedged
+// resolver. A block that reaches the head of the queue
+// already abandoned skips getaddrinfo entirely.
 static const double GPStunDNSTimeoutSeconds = 2.0;
+static const long GPBoundedDNSMaxInFlight = 4;
 
-@interface GPStunResolveContext : NSObject
-@property (nonatomic, copy) NSString *server;
-@property (nonatomic) unsigned short port;
+@interface GPBoundedResolveContext : NSObject
+@property (nonatomic, copy) NSString *host;
+@property (nonatomic, copy) NSString *service;
+@property (nonatomic) int family;
+@property (nonatomic) int socktype;
+@property (nonatomic) int protocol;
 @property (nonatomic) struct addrinfo *result;
 @property (nonatomic) int error;
 @property (nonatomic) BOOL completed;
@@ -551,58 +572,92 @@ static const double GPStunDNSTimeoutSeconds = 2.0;
 @property (nonatomic, strong) dispatch_semaphore_t done;
 @end
 
-@implementation GPStunResolveContext
+@implementation GPBoundedResolveContext
 @end
 
 // On success *outAddrs is caller-owned (freeaddrinfo).
-static BOOL GPResolveStunServer(const char *server,
-                                unsigned short port,
-                                struct addrinfo **outAddrs) {
+BOOL GPBoundedGetAddrInfo(NSString *host, NSString *service,
+                          int family, int socktype, int protocol,
+                          NSTimeInterval timeoutSeconds,
+                          struct addrinfo **outAddrs) {
     *outAddrs = NULL;
-    GPStunResolveContext *context =
-        [[GPStunResolveContext alloc] init];
-    context.server = [NSString stringWithUTF8String:server];
-    if (context.server == nil) {
+    if (host.length == 0 || timeoutSeconds <= 0) {
         return NO;
     }
-    context.port = port;
+    static dispatch_queue_t resolveQueue;
+    static dispatch_semaphore_t resolveSlots;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        resolveQueue = dispatch_queue_create(
+            "com.gameparks.bounded-dns", DISPATCH_QUEUE_CONCURRENT);
+        resolveSlots =
+            dispatch_semaphore_create(GPBoundedDNSMaxInFlight);
+    });
+    // Fail fast at the cap: queueing behind abandoned
+    // resolutions would just time out anyway, and an
+    // unbounded queue of waiting contexts is the leak
+    // this cap exists to prevent.
+    if (dispatch_semaphore_wait(resolveSlots, DISPATCH_TIME_NOW) != 0) {
+        Log(LOG_W, @"Bounded DNS: %ld resolutions already in flight; "
+            @"not resolving %@", GPBoundedDNSMaxInFlight, host);
+        return NO;
+    }
+    GPBoundedResolveContext *context =
+        [[GPBoundedResolveContext alloc] init];
+    context.host = host;
+    context.service = service;
+    context.family = family;
+    context.socktype = socktype;
+    context.protocol = protocol;
     context.done = dispatch_semaphore_create(0);
-    dispatch_async(dispatch_get_global_queue(
-                       DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        struct addrinfo hints;
-        memset(&hints, 0, sizeof(hints));
-        hints.ai_family = AF_INET;
-        hints.ai_socktype = SOCK_DGRAM;
-        hints.ai_protocol = IPPROTO_UDP;
-        char portString[6];
-        snprintf(portString, sizeof(portString), "%u", context.port);
-        struct addrinfo *result = NULL;
-        int error = getaddrinfo([context.server UTF8String],
-                                portString, &hints, &result);
+    dispatch_async(resolveQueue, ^{
+        // Already abandoned while queued (the waiter timed
+        // out before a thread picked this up): do not spend
+        // a getaddrinfo on a result nobody will read.
+        BOOL skip = NO;
         @synchronized (context) {
-            if (context.abandoned) {
-                if (result != NULL) {
-                    freeaddrinfo(result);
+            skip = context.abandoned;
+        }
+        if (!skip) {
+            struct addrinfo hints;
+            memset(&hints, 0, sizeof(hints));
+            hints.ai_family = context.family;
+            hints.ai_socktype = context.socktype;
+            hints.ai_protocol = context.protocol;
+            struct addrinfo *result = NULL;
+            int error = getaddrinfo([context.host UTF8String],
+                                    context.service.length > 0
+                                        ? [context.service UTF8String]
+                                        : NULL,
+                                    &hints, &result);
+            @synchronized (context) {
+                if (context.abandoned) {
+                    if (result != NULL) {
+                        freeaddrinfo(result);
+                    }
+                } else {
+                    context.result = result;
+                    context.error = error;
+                    context.completed = YES;
                 }
-            } else {
-                context.result = result;
-                context.error = error;
-                context.completed = YES;
             }
         }
         dispatch_semaphore_signal(context.done);
+        // The slot frees only now — when getaddrinfo has
+        // actually returned — never at waiter timeout.
+        dispatch_semaphore_signal(resolveSlots);
     });
     long waitResult = dispatch_semaphore_wait(
         context.done,
         dispatch_time(DISPATCH_TIME_NOW,
-                      (int64_t)(GPStunDNSTimeoutSeconds
-                                * NSEC_PER_SEC)));
+                      (int64_t)(timeoutSeconds * NSEC_PER_SEC)));
     @synchronized (context) {
         if (!context.completed) {
             // Timed out (or the resolver is between setting
             // the result and signalling, which the lock
             // above already excluded): abandon it; the
-            // block frees its result when it returns.
+            // block frees its result when it returns, and
+            // its slot stays taken until then.
             context.abandoned = YES;
             (void)waitResult;
             return NO;
@@ -618,6 +673,21 @@ static BOOL GPResolveStunServer(const char *server,
         context.result = NULL;
         return YES;
     }
+}
+
+// On success *outAddrs is caller-owned (freeaddrinfo).
+static BOOL GPResolveStunServer(const char *server,
+                                unsigned short port,
+                                struct addrinfo **outAddrs) {
+    *outAddrs = NULL;
+    NSString *host = [NSString stringWithUTF8String:server];
+    if (host == nil) {
+        return NO;
+    }
+    return GPBoundedGetAddrInfo(
+        host, [NSString stringWithFormat:@"%u", port],
+        AF_INET, SOCK_DGRAM, IPPROTO_UDP,
+        GPStunDNSTimeoutSeconds, outAddrs);
 }
 
 int LiFindExternalAddressIP4(const char *stunServer,

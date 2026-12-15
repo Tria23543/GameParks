@@ -123,6 +123,14 @@ extern NSString * const GPHostInfoErrorMessageKey;
 /// discovery, and reactivates/refetches the selected host.
 /// The selection itself is persisted by UUID across launches.
 - (void)rescanLocalNetwork;
+/// Round-32: as above, with a completion invoked exactly
+/// once on the main queue when the whole refresh chain
+/// (subnet sweep + forced server-info probe + app-list
+/// fetch) has finished — pull-to-refresh ties its spinner
+/// to this, not to an unrelated notification or a timer.
+/// The forced probe runs even when the host state is still
+/// unknown; a refresh never ends without probing/fetching.
+- (void)rescanLocalNetworkWithCompletion:(nullable void (^)(void))completion;
 
 /// Upstream findRunningApp:.
 - (nullable TemporaryApp *)runningAppForHost:(TemporaryHost *)host;
@@ -152,7 +160,9 @@ extern NSString * const GPHostInfoErrorMessageKey;
 /// controller, the old connection ends, and the new stream manager
 /// resumes the still-running app on the host at the new settings.
 /// The host is matched by its server certificate and the app by its
-/// id within that host's app list — never by name alone. Returns nil
+/// id AND name within that host's app list (Round-32: an id
+/// Sunshine reused for a different game must not restart as
+/// that game) — never by either alone. Returns nil
 /// when no match exists. Call on the main queue.
 - (nullable UIViewController *)streamViewControllerForRestartOfConfig:(StreamConfiguration *)config;
 

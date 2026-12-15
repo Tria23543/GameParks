@@ -390,13 +390,24 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
 
 - (void)gpSetTeardownImminent:(BOOL)imminent {
     _gpTeardownImminent = imminent;
+    // Review-32: owner only for every global side effect.
+    // A superseded view's late teardown used to bump the
+    // process-wide momentary generation, aborting the
+    // successor stream's queued typed/toolbar/Return
+    // work, and cancel its paste. Local state above and
+    // the pending list below are this view's own.
+    BOOL gpIsOwner = [GPInputGate gpIsOwner:_gpControllerSupport];
     if (imminent) {
-        [self gpCancelPaste];
+        if (gpIsOwner) {
+            [self gpCancelPaste];
+            atomic_fetch_add(&gpMomentaryGenerationStorage, 1);
+        }
         [_gpPendingMomentary removeAllObjects];
-        atomic_fetch_add(&gpMomentaryGenerationStorage, 1);
     }
-    [_gpControllerSupport gpSetTeardownImminent:imminent];
-    if (!imminent) {
+    if (gpIsOwner) {
+        [_gpControllerSupport gpSetTeardownImminent:imminent];
+    }
+    if (!imminent && gpIsOwner) {
         // A successor stream claims the gate fresh; only
         // clear suppression this view still owns.
         [GPInputGate gpSetTeardownSuppressed:NO
@@ -404,20 +415,66 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
     }
 }
 
-// Review-31: see the header. Finds the active touch
-// driving the recognizer, consumes it, and releases any
-// OSC/mouse state it already created as a cancel (never
-// a tap/click/pulse).
+// Review-32: see the header. Consumes ONLY a plausible
+// exit swipe: Began/Changed/Ended (never Failed/
+// Cancelled — by then the swipe touch has lifted and
+// the nearest active touch is somebody else's gameplay
+// finger), no modal/keyboard/other finger (the guard
+// would fail, so exit is impossible and the touch is
+// gameplay), a deliberate rightward translation, the
+// swipe touch itself present within a tight distance
+// of the recognizer location, and not OSC-claimed
+// (an OSC finger at the left edge is gameplay; the
+// guard already blocks exit for it). Anything else is
+// left alone instead of cancelling gameplay input.
 - (void)gpConsumeEdgeExitSwipeTouch:(id)recognizer {
 #if !TARGET_OS_TV
     if (![GPInputGate gpIsOwner:_gpControllerSupport]) {
         return;
     }
     UIScreenEdgePanGestureRecognizer *edge = recognizer;
+    UIGestureRecognizerState state = edge.state;
+    if (state != UIGestureRecognizerStateBegan
+        && state != UIGestureRecognizerStateChanged
+        && state != UIGestureRecognizerStateEnded) {
+        return; // Failed/Cancelled/Possible: never consume
+    }
+    [self gpCheckModalPresentation]; // modal lag, both ways
+    if (_gpInputSuspendedApplied || isInputingText
+        || edge.numberOfTouches > 1) {
+        return; // exit impossible: gameplay, not a swipe
+    }
+    CGPoint translation = [edge translationInView:self];
+    CGPoint velocity = [edge velocityInView:self];
+    BOOL gpPlausible;
+    if (state == UIGestureRecognizerStateEnded) {
+        // A fast flick can jump Began -> Ended with no
+        // Changed in between; only the full guard
+        // translation makes an Ended consume plausible
+        // (velocity at lift is unreliable).
+        gpPlausible = translation.x >= 60
+            && fabs(translation.y) <= translation.x * 0.5;
+    } else {
+        gpPlausible = translation.x >= 24
+            && fabs(translation.y) <= translation.x * 0.5
+            && velocity.x > 0;
+    }
+    if (!gpPlausible) {
+        return; // not (yet) a deliberate rightward exit
+    }
+    // The swipe touch is the active direct touch nearest
+    // the recognizer location — within a tight distance.
+    // The recognizer location IS that touch's location,
+    // so anything farther is a different finger (the
+    // swipe touch already lifted, or never landed here)
+    // and must not be consumed in its place.
     CGPoint location = [edge locationInView:self];
     UITouch *swipeTouch = nil;
     CGFloat bestDistance = CGFLOAT_MAX;
     for (UITouch *touch in _gpActiveTouches) {
+        if (touch.type != UITouchTypeDirect) {
+            continue;
+        }
         CGPoint touchLocation = [touch locationInView:self];
         CGFloat distance = hypot(touchLocation.x - location.x,
                                  touchLocation.y - location.y);
@@ -426,8 +483,17 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
             swipeTouch = touch;
         }
     }
-    if (swipeTouch == nil) {
+    if (swipeTouch == nil || bestDistance > 32.0) {
         return;
+    }
+    for (UITouch *touch in _gpActiveTouches) {
+        if (touch != swipeTouch) {
+            return; // another finger down: guard fails
+        }
+    }
+    if ([[onScreenControls gpClaimedTouches]
+            containsObject:swipeTouch]) {
+        return; // OSC-claimed: gameplay, exit blocked
     }
     if (_gpConsumedTouches == nil) {
         _gpConsumedTouches = [NSMutableSet set];
@@ -437,9 +503,7 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
     }
     [_gpConsumedTouches addObject:swipeTouch];
     NSSet *one = [NSSet setWithObject:swipeTouch];
-    if ([[onScreenControls gpClaimedTouches] containsObject:swipeTouch]) {
-        [onScreenControls handleTouchCancelledEvent:one];
-    } else if ([self gpMouseTouches:one].count > 0) {
+    if ([self gpMouseTouches:one].count > 0) {
         [touchHandler touchesCancelled:one withEvent:nil];
     }
 #endif
@@ -524,13 +588,21 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
             return NO; // not a deliberate rightward exit swipe
         }
     }
-    // The swipe touch is the active touch nearest the
-    // recognizer location; any OTHER finger down (gameplay)
-    // or a swipe that began on an OSC control blocks exit.
+    // The swipe touch is the active direct touch nearest
+    // the recognizer location, within a tight distance
+    // (Review-32: the recognizer location IS that touch's
+    // location; a farther nearest touch is a different
+    // finger and must not stand in for the swipe in the
+    // OSC/other-finger checks below). Any OTHER finger
+    // down (gameplay) or a swipe that began on an OSC
+    // control blocks exit.
     CGPoint location = [edge locationInView:self];
     UITouch *swipeTouch = nil;
     CGFloat bestDistance = CGFLOAT_MAX;
     for (UITouch *touch in _gpActiveTouches) {
+        if (touch.type != UITouchTypeDirect) {
+            continue;
+        }
         CGPoint touchLocation = [touch locationInView:self];
         CGFloat distance = hypot(touchLocation.x - location.x,
                                  touchLocation.y - location.y);
@@ -538,6 +610,9 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
             bestDistance = distance;
             swipeTouch = touch;
         }
+    }
+    if (swipeTouch == nil || bestDistance > 32.0) {
+        return NO;
     }
     for (UITouch *touch in _gpActiveTouches) {
         if (touch != swipeTouch) {
@@ -1638,31 +1713,13 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
     // so a mixed OSC+mouse gesture is counted by mouse fingers
     // alone (no phantom right-click / scroll).
     [onScreenControls handleTouchDownEvent:remaining];
-    // Review-31: a left-edge touch that cannot be an exit
-    // swipe (keyboard open, or another finger already
-    // down) and was not claimed by the OSC is consumed
-    // instead of leaking into mouse handling as a
-    // move/click. OSC-claimed edge touches are gameplay
-    // and pass. Successful/failed recognizer swipes are
-    // consumed via gpConsumeEdgeExitSwipeTouch:.
-    {
-        NSMutableSet *gpEdgeConsumed = [NSMutableSet set];
-        for (UITouch *touch in remaining) {
-            if (touch.view == self
-                && [touch locationInView:self].x <= 24.0
-                && (isInputingText || _gpActiveTouches.count > 1)
-                && ![[onScreenControls gpClaimedTouches]
-                        containsObject:touch]) {
-                [gpEdgeConsumed addObject:touch];
-            }
-        }
-        if (gpEdgeConsumed.count > 0) {
-            [_gpConsumedTouches unionSet:gpEdgeConsumed];
-            NSMutableSet *gpRest = [remaining mutableCopy];
-            [gpRest minusSet:gpEdgeConsumed];
-            remaining = gpRest;
-        }
-    }
+    // Review-32: a left-edge touch is NOT consumed here.
+    // The old block consumed it whenever exit was
+    // impossible (keyboard open, another finger down),
+    // killing ordinary gameplay mouse drags that happened
+    // to start at the left edge. Only a plausible exit
+    // swipe is consumed, by gpConsumeEdgeExitSwipeTouch:
+    // once the recognizer actually moves rightward.
     NSSet *mouseTouches = [self gpMouseTouches:remaining];
     if (mouseTouches.count > 0) {
         // Review-30: three-finger keyboard gesture, counted
@@ -1845,12 +1902,16 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
     // its held toggles were already dropped at the new
     // claim, and a late tap here re-created them as phantom
     // keys under a source no visible button owns.
-    if (![GPInputGate gpIsOwner:_gpControllerSupport]
-        || _gpInputSuspendedApplied) { // Review-30: behind panel
+    if (![GPInputGate gpIsOwner:_gpControllerSupport]) {
         return;
     }
+    // Review-32: refresh BEFORE the suspended drop. The
+    // old order dropped a toolbar tap in the dismissal-lag
+    // window (panel gone, suspension not yet lifted by
+    // the timer) even though the refresh below would
+    // have resumed first.
     [self gpCheckModalPresentation]; // Review-31: modal lag
-    if (_gpInputSuspendedApplied) {
+    if (_gpInputSuspendedApplied) { // Review-30: behind panel
         return;
     }
     [self gpCancelPaste]; // Review-31: toolbar is live input
@@ -2629,6 +2690,10 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
     // duplicate. Momentary pair runs on the key queue (no
     // main-thread usleep), plain (modifiers neutralized),
     // and queues for establishment instead of vanishing.
+    // Review-32: refresh before the suspended drop (see
+    // toolbarButtonClicked:) — Return in the
+    // dismissal-lag window was swallowed whole.
+    [self gpCheckModalPresentation];
     if (![GPInputGate gpIsOwner:_gpControllerSupport]
         || _gpInputSuspendedApplied
         || [KeyboardSupport gpPhysicalKeyRecentlyPressed:0x0D
@@ -2730,6 +2795,11 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
 }
 
 - (void)onKeyboardPressed:(UITextField *)textField {
+    // Review-32: refresh before the suspended drop (see
+    // toolbarButtonClicked:) — typed text in the
+    // dismissal-lag window was dropped and the field
+    // reset, losing the character.
+    [self gpCheckModalPresentation];
     // Review-25: owner only.
     if (![GPInputGate gpIsOwner:_gpControllerSupport]
         || _gpInputSuspendedApplied) { // Review-30
@@ -2777,6 +2847,9 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
 }
 - (void)gpDispatchTypedText:(NSString *)inputText
                 cancelPaste:(BOOL)cancelPaste {
+    // Review-32: refresh before the suspended drop (see
+    // toolbarButtonClicked:).
+    [self gpCheckModalPresentation];
     if (![GPInputGate gpIsOwner:_gpControllerSupport]
         || _gpInputSuspendedApplied) {
         return;

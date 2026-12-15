@@ -24,7 +24,21 @@
     // UUID-less) host kept the previous host's identity
     // in hash/isEqual — the app compared as belonging to
     // a host it no longer belonged to.
-    _hostUUIDSnapshot = host.uuid.length > 0 ? [host.uuid copy] : nil;
+    // Review-32: re-attaching therefore RE-KEYS identity
+    // (isEqual follows the latest host — deliberate, see
+    // Review-31), so the snapshot swap itself must be
+    // safe against a concurrent hash/isEqual on another
+    // thread: unsynchronised, the reader could load the
+    // old snapshot pointer just as this assignment
+    // released its last reference. The copy is taken
+    // outside the lock; only the pointer swap is inside.
+    // Re-keying cannot corrupt a set the app already sits
+    // in (host.appList) because hash no longer mixes the
+    // host in — see hash below.
+    NSString *snapshot = host.uuid.length > 0 ? [host.uuid copy] : nil;
+    @synchronized (self) {
+        _hostUUIDSnapshot = snapshot;
+    }
 }
 
 - (NSString *)gpHostUUID {
@@ -38,7 +52,14 @@
     // re-attached, and until then the app is
     // identity-less (equal only to itself), never
     // silently re-keyed mid-set.
-    return _hostUUIDSnapshot;
+    // Review-32: read under the same lock setHost:
+    // swaps under, and retain into a local before
+    // returning, so a concurrent re-attach cannot free
+    // the snapshot between the load and the retain.
+    @synchronized (self) {
+        NSString *snapshot = _hostUUIDSnapshot;
+        return snapshot;
+    }
 }
 
 - (id) initFromApp:(App*)app withTempHost:(TemporaryHost*)tempHost {
@@ -70,10 +91,24 @@
 }
 
 - (NSUInteger)hash {
-    // Review-30: host is weak now and may be nil; messaging
-    // nil yields 0, which is consistent with isEqual below
-    // (identity-less apps are only equal to themselves).
-    return [[self gpHostUUID] hash] * 31 + [self.id hash];
+    // Review-32: hash on the app id ALONE, never the host
+    // snapshot. setHost: re-keys identity (isEqual follows
+    // the latest host), and apps live in host.appList
+    // NSSets while callers re-attach them (app.host = host
+    // over a list the app is already in): mixing the host
+    // into the hash changed the bucket under a seated
+    // member, so containsObject:/removeObject: missed it
+    // and duplicates could enter. Equal apps always share
+    // an id (isEqual requires it), so id-only hashing
+    // keeps the hash/isEqual contract, re-attachment
+    // never moves the bucket, and a lookup by a twin of
+    // the NEW host finds the app while a twin of the old
+    // host correctly does not. Same-id apps on different
+    // hosts merely share a bucket; isEqual separates
+    // them. (Messaging a nil id yields 0 — identity-less
+    // apps collide in one bucket and are equal only to
+    // themselves, as before.)
+    return [self.id hash];
 }
 
 - (BOOL)isEqual:(id)object {

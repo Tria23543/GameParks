@@ -63,7 +63,32 @@ struct GPSessionRecord {
     /// favourites, whose legacy keys carry no name.
     /// Idempotent: a v2 key passes through unchanged.
     static func migratedAppKey(_ key: String, appName: String) -> String {
-        return key.hasPrefix("v2|") ? key : "v2|" + key + "|" + appName
+        let v2 = key.hasPrefix("v2|") ? key : "v2|" + key + "|" + appName
+        // Round-32: canonicalise the UUID-less host segment
+        // onto the current identity form — the old
+        // nouuid:<name>|<MAC or address> component becomes
+        // nouuid:mac:<colon MAC> / nouuid:addr:<canonical
+        // address> / nouuid:name:<canonical name>, exactly
+        // what a lookup for that host builds today, so
+        // pre-change UUID-less playtime matches instead of
+        // canonicalising to a form no lookup produces. A
+        // host GAINING a UUID changes the key wholesale;
+        // that alias needs the host and is claimed through
+        // the catalog's alias registry (see
+        // aliasStoredKeys below).
+        return GPAppPrefs.canonicalAppKey(v2)
+    }
+
+    /// Round-32: a stored empty/whitespace app name must
+    /// not render as a blank most-played row — fall back
+    /// to the name segment of the key, then "Game".
+    static func displayName(storedName: String, key: String) -> String {
+        let trimmed = storedName
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return trimmed }
+        let keyName = (key.components(separatedBy: "|").last ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return keyName.isEmpty ? "Game" : keyName
     }
 
     /// Keys are stored truncated to 256 characters (a long
@@ -72,7 +97,30 @@ struct GPSessionRecord {
     /// full key missed every such game and reported
     /// 0 / "Never" for playtime that was recorded.
     static func storedKey(forLookupKey key: String) -> String {
-        return String(key.prefix(256))
+        return String(GPAppPrefs.canonicalAppKey(key).prefix(256))
+    }
+
+    /// The stored forms a current key's old-style aliases
+    /// may sit under in the records/aggregates: each alias
+    /// raw, migrated to the name-bearing format, and
+    /// canonicalised — all truncated as stored. The
+    /// current key's own stored form is excluded.
+    static func aliasStoredKeys(currentKey: String,
+                                aliases: [String],
+                                appName: String) -> [String] {
+        var result: [String] = []
+        var seen: Set<String> = [storedKey(forLookupKey: currentKey)]
+        for alias in aliases {
+            for form in [String(alias.prefix(256)),
+                         String(migratedAppKey(alias,
+                                               appName: appName)
+                             .prefix(256)),
+                         storedKey(forLookupKey: alias)]
+            where seen.insert(form).inserted {
+                result.append(form)
+            }
+        }
+        return result
     }
 
     @objc static let shared = GPStats()
@@ -118,6 +166,15 @@ struct GPSessionRecord {
     /// "Last played" survives record pruning like the other
     /// per-game figures instead of reverting to "Never".
     private var lifetimePerGame: [String: (name: String, seconds: TimeInterval, lastPlayed: Date?)] = [:]
+    /// Current stored keys with a deferred alias migration
+    /// already queued (see scheduleAliasMigration).
+    private var pendingAliasMigrations: Set<String> = []
+    /// Alias stored forms per current key, cached against
+    /// the registered alias list they were derived from —
+    /// deriving them canonicalises every alias, and
+    /// lookups run per tile per render.
+    private var aliasStoredKeyCache: [String: (
+        aliases: [String], appName: String, storedKeys: [String])] = [:]
 
     private override init() {
         records = Self.load()
@@ -277,13 +334,15 @@ struct GPSessionRecord {
 
     private func appendRecord(_ rawRecord: GPSessionRecord,
                               clearingActiveSession: Bool = false) {
-        let record = GPSessionRecord(
+        var record = GPSessionRecord(
             // Stored keys are always the name-bearing v2
             // format, whatever format the caller (or a
             // reconciled persisted session) handed in.
             appKey: String(Self.migratedAppKey(rawRecord.appKey,
                                                appName: rawRecord.appName).prefix(256)),
-            appName: String(rawRecord.appName.prefix(256)),
+            appName: String(Self.displayName(
+                storedName: rawRecord.appName,
+                key: rawRecord.appKey).prefix(256)),
             start: rawRecord.start,
             duration: Self.clampDuration(rawRecord.duration),
             bitrateKbps: Self.clampBitrate(rawRecord.bitrateKbps),
@@ -293,6 +352,29 @@ struct GPSessionRecord {
                 UserDefaults.standard.removeObject(forKey: activeSessionKey)
             }
             return
+        }
+        // Host-aware alias claim: if this key is an old
+        // form of a registered current key (the host has
+        // gained a UUID since the session was keyed), or
+        // the current key itself with old forms still
+        // stored, migrate those forms onto the current key
+        // first — the new session then aggregates with the
+        // playtime it belongs to instead of beside it.
+        if let owner = resolveAliasOwner(storedKey: record.appKey) {
+            migrateAliasKeys(currentKey: owner.currentKey,
+                             aliasKeys: owner.aliasKeys,
+                             appName: owner.appName)
+            let ownerStoredKey = Self.storedKey(
+                forLookupKey: owner.currentKey)
+            if ownerStoredKey != record.appKey {
+                record = GPSessionRecord(
+                    appKey: ownerStoredKey,
+                    appName: record.appName,
+                    start: record.start,
+                    duration: record.duration,
+                    bitrateKbps: record.bitrateKbps,
+                    countsAsSession: record.countsAsSession)
+            }
         }
         // Dedupe: an exact repeat (same key, start,
         // duration, bitrate and session marker) is the
@@ -470,6 +552,178 @@ struct GPSessionRecord {
         return lifetimeStreamedBits / 8.0 / 1_000_000_000.0
     }
 
+    // MARK: - Host-aware alias claiming
+
+    /// The alias stored keys registered for a current key
+    /// (GPCatalog learns them from appKey, the host-aware
+    /// call every screen makes before a key-only lookup),
+    /// with the app name they were registered under.
+    private func registeredAliasKeys(
+        forCurrentKey key: String
+    ) -> (aliasKeys: [String], appName: String) {
+        guard let registered = GPCatalog
+            .registeredAppKeyAliases(forCurrentKey: key)
+        else { return ([], "") }
+        return (aliasStoredKeys(currentKey: key,
+                                aliases: registered.aliases,
+                                appName: registered.appName),
+                registered.appName)
+    }
+
+    private func aliasStoredKeys(currentKey: String,
+                                 aliases: [String],
+                                 appName: String) -> [String] {
+        if let cached = aliasStoredKeyCache[currentKey],
+           cached.aliases == aliases, cached.appName == appName {
+            return cached.storedKeys
+        }
+        let storedKeys = Self.aliasStoredKeys(currentKey: currentKey,
+                                              aliases: aliases,
+                                              appName: appName)
+        if aliasStoredKeyCache.count > 1000 {
+            aliasStoredKeyCache.removeAll()
+        }
+        aliasStoredKeyCache[currentKey] = (aliases, appName, storedKeys)
+        return storedKeys
+    }
+
+    /// Queue the one deferred migration of any alias
+    /// forms actually stored for this key. Lookups sum
+    /// across aliases in the meantime, so the figures are
+    /// right before the flush; the flush itself is kept
+    /// out of the render path, as favourites keep theirs.
+    /// If the app dies first the alias forms are still
+    /// stored and simply claim again next launch.
+    private func scheduleAliasMigration(currentKey: String,
+                                        aliasKeys: [String],
+                                        appName: String) {
+        guard !aliasKeys.isEmpty else { return }
+        let currentStoredKey = Self.storedKey(forLookupKey: currentKey)
+        guard !pendingAliasMigrations.contains(currentStoredKey)
+        else { return }
+        let aliasSet = Set(aliasKeys)
+        let present = aliasKeys.contains {
+            lifetimePerGame[$0] != nil
+        } || records.contains { aliasSet.contains($0.appKey) }
+        guard present else { return }
+        pendingAliasMigrations.insert(currentStoredKey)
+        DispatchQueue.main.async { [weak self] in
+            self?.migrateAliasKeys(currentKey: currentKey,
+                                   aliasKeys: aliasKeys,
+                                   appName: appName)
+        }
+    }
+
+    /// Merge every stored alias form of a current key into
+    /// it: per-game aggregates sum (last-played takes the
+    /// latest), records are re-keyed, and both stores are
+    /// persisted in one batch. Lifetime totals are
+    /// untouched — the playtime was already counted there;
+    /// only its per-game attribution moves.
+    private func migrateAliasKeys(currentKey: String,
+                                  aliasKeys: [String],
+                                  appName: String) {
+        let currentStoredKey = Self.storedKey(forLookupKey: currentKey)
+        pendingAliasMigrations.remove(currentStoredKey)
+        let aliasSet = Set(aliasKeys).subtracting([currentStoredKey])
+        guard !aliasSet.isEmpty else { return }
+        var changed = false
+        for aliasKey in aliasKeys where aliasSet.contains(aliasKey) {
+            guard let entry = lifetimePerGame
+                .removeValue(forKey: aliasKey) else { continue }
+            var merged = lifetimePerGame[currentStoredKey]
+                ?? (name: entry.name, seconds: 0, lastPlayed: nil)
+            merged.seconds = Self.clampAggregateSeconds(
+                merged.seconds + entry.seconds)
+            if !appName.trimmingCharacters(
+                in: .whitespacesAndNewlines).isEmpty {
+                merged.name = String(Self.displayName(
+                    storedName: appName, key: currentKey).prefix(256))
+            } else if merged.name.trimmingCharacters(
+                in: .whitespacesAndNewlines).isEmpty {
+                merged.name = entry.name
+            }
+            if let lastPlayed = entry.lastPlayed {
+                merged.lastPlayed = merged.lastPlayed.map {
+                    max($0, lastPlayed)
+                } ?? lastPlayed
+            }
+            lifetimePerGame[currentStoredKey] = merged
+            changed = true
+        }
+        if records.contains(where: { aliasSet.contains($0.appKey) }) {
+            records = records.map { record in
+                guard aliasSet.contains(record.appKey) else {
+                    return record
+                }
+                return GPSessionRecord(
+                    appKey: currentStoredKey,
+                    appName: appName.trimmingCharacters(
+                        in: .whitespacesAndNewlines).isEmpty
+                        ? record.appName
+                        : String(Self.displayName(
+                            storedName: appName,
+                            key: currentKey).prefix(256)),
+                    start: record.start,
+                    duration: record.duration,
+                    bitrateKbps: record.bitrateKbps,
+                    countsAsSession: record.countsAsSession)
+            }
+            // Re-keying can surface an exact duplicate (the
+            // same session recorded under both forms):
+            // first wins, as in load().
+            struct DedupeKey: Hashable {
+                let appKey: String
+                let start: Double
+                let duration: Double
+                let bitrateKbps: Int
+                let countsAsSession: Bool
+            }
+            var seen = Set<DedupeKey>()
+            records = records.filter {
+                seen.insert(DedupeKey(
+                    appKey: $0.appKey,
+                    start: $0.start.timeIntervalSince1970,
+                    duration: $0.duration,
+                    bitrateKbps: $0.bitrateKbps,
+                    countsAsSession: $0.countsAsSession)).inserted
+            }
+            changed = true
+        }
+        guard changed else { return }
+        saveAggregates(synchronize: false)
+        save(synchronize: false)
+        UserDefaults.standard.synchronize()
+    }
+
+    /// The registered current key a stored key belongs to
+    /// — itself, or an alias form of it — if any screen
+    /// has built that key from its host this run.
+    private func resolveAliasOwner(
+        storedKey: String
+    ) -> (currentKey: String, aliasKeys: [String], appName: String)? {
+        for set in GPCatalog.registeredAppKeyAliasSets() {
+            if Self.storedKey(forLookupKey: set.currentKey)
+                == storedKey {
+                return (set.currentKey,
+                        aliasStoredKeys(currentKey: set.currentKey,
+                                        aliases: set.aliases,
+                                        appName: set.appName),
+                        set.appName)
+            }
+        }
+        for set in GPCatalog.registeredAppKeyAliasSets() {
+            let aliasKeys = aliasStoredKeys(
+                currentKey: set.currentKey,
+                aliases: set.aliases,
+                appName: set.appName)
+            if aliasKeys.contains(storedKey) {
+                return (set.currentKey, aliasKeys, set.appName)
+            }
+        }
+        return nil
+    }
+
     /// A-46: per-game playtime reads the lifetime per-game
     /// aggregates, not the pruned record list.
     /// Round-31: when the aggregate has no entry (evicted
@@ -479,39 +733,169 @@ struct GPSessionRecord {
     /// Returning 0 claimed "never played" for a game with
     /// sessions in the record list. The fallback only
     /// fires when the aggregate is absent, so it can
-    /// never double-count against it.
+    /// never double-count against it. Round-32: the same
+    /// rule runs per alias form and the forms sum, so
+    /// playtime stored before the host gained a UUID (or
+    /// under an old UUID-less spelling) counts toward the
+    /// current key until the deferred migration merges it.
     func seconds(forAppKey key: String) -> TimeInterval {
-        let storedKey = Self.storedKey(forLookupKey: key)
-        if let aggregated = lifetimePerGame[storedKey]?.seconds {
-            return aggregated
+        let registered = registeredAliasKeys(forCurrentKey: key)
+        scheduleAliasMigration(currentKey: key,
+                               aliasKeys: registered.aliasKeys,
+                               appName: registered.appName)
+        var total: TimeInterval = 0
+        var recordFallbackKeys = Set<String>()
+        for storedKey in [Self.storedKey(forLookupKey: key)]
+            + registered.aliasKeys {
+            if let aggregated = lifetimePerGame[storedKey]?.seconds {
+                total += aggregated
+            } else {
+                recordFallbackKeys.insert(storedKey)
+            }
         }
-        return Self.clampAggregateSeconds(
-            records.filter { $0.appKey == storedKey }
-                .reduce(0) { $0 + $1.duration })
+        if !recordFallbackKeys.isEmpty {
+            for record in records
+            where recordFallbackKeys.contains(record.appKey) {
+                total += record.duration
+            }
+        }
+        return Self.clampAggregateSeconds(total)
+    }
+
+    /// Host-aware form: building the key from the host
+    /// registers its alias forms, so the lookup claims
+    /// playtime stored under any of them.
+    func seconds(host: TemporaryHost, app: TemporaryApp) -> TimeInterval {
+        return seconds(forAppKey: GPCatalog.appKey(host: host, app: app))
     }
 
     func lastPlayed(forAppKey key: String) -> Date? {
-        let storedKey = Self.storedKey(forLookupKey: key)
-        // C-21: read the pruning-proof lifetime aggregate first.
-        if let aggregated = lifetimePerGame[storedKey]?.lastPlayed {
-            return aggregated
+        let registered = registeredAliasKeys(forCurrentKey: key)
+        scheduleAliasMigration(currentKey: key,
+                               aliasKeys: registered.aliasKeys,
+                               appName: registered.appName)
+        var latest: Date?
+        var recordFallbackKeys = Set<String>()
+        for storedKey in [Self.storedKey(forLookupKey: key)]
+            + registered.aliasKeys {
+            // C-21: read the pruning-proof lifetime
+            // aggregate first, per alias form.
+            if let candidate = lifetimePerGame[storedKey]?.lastPlayed {
+                latest = latest.map { max($0, candidate) } ?? candidate
+            } else {
+                recordFallbackKeys.insert(storedKey)
+            }
         }
-        // Fall back to the records only for data the aggregates
-        // predate (an aggregate entry with no last-played date).
-        // A-45: when the most recent session *ended*, not started.
-        // D-27: fold max over session ends directly, matching
-        // appendRecord's convention.
-        return records.filter({ $0.appKey == storedKey })
-            .map { $0.start.addingTimeInterval($0.duration) }.max()
+        if !recordFallbackKeys.isEmpty {
+            for record in records
+            where recordFallbackKeys.contains(record.appKey) {
+                // A-45: when the session ended, not started.
+                let candidate = record.start
+                    .addingTimeInterval(record.duration)
+                latest = latest.map { max($0, candidate) } ?? candidate
+            }
+        }
+        return latest
+    }
+
+    /// Host-aware form, as seconds(host:app:).
+    func lastPlayed(host: TemporaryHost, app: TemporaryApp) -> Date? {
+        return lastPlayed(forAppKey: GPCatalog.appKey(host: host,
+                                                      app: app))
     }
 
     /// (appKey, appName, seconds) sorted by playtime, longest first.
     /// A-46: sourced from the lifetime per-game aggregates so the
     /// list survives record pruning like the headline tiles.
     func mostPlayed(limit: Int = 4) -> [(key: String, name: String, seconds: TimeInterval)] {
-        return lifetimePerGame
+        // Round-32: the records fallback seconds()/
+        // lastPlayed() already had — a game whose aggregate
+        // was evicted (or predates aggregates) vanished
+        // from Most played while its sessions were still
+        // on disk. Aggregate entries win where present
+        // (never double-counted); record-only games sum
+        // their records. Alias forms fold onto their
+        // registered current key, so a game stored under
+        // both its UUID-less and UUID forms is one row
+        // with the summed playtime, not two.
+        var ownerByAlias: [String: String] = [:]
+        var appNameByOwner: [String: String] = [:]
+        for set in GPCatalog.registeredAppKeyAliasSets() {
+            let owner = Self.storedKey(forLookupKey: set.currentKey)
+            appNameByOwner[owner] = set.appName
+            let aliasKeys = aliasStoredKeys(
+                currentKey: set.currentKey,
+                aliases: set.aliases,
+                appName: set.appName)
+            scheduleAliasMigration(currentKey: set.currentKey,
+                                   aliasKeys: aliasKeys,
+                                   appName: set.appName)
+            for aliasKey in aliasKeys where ownerByAlias[aliasKey] == nil {
+                ownerByAlias[aliasKey] = owner
+            }
+        }
+        func ownerKey(_ key: String) -> String {
+            return ownerByAlias[key] ?? key
+        }
+        var entries: [String: (name: String, seconds: TimeInterval)] = [:]
+        for (key, value) in lifetimePerGame {
+            let owner = ownerKey(key)
+            var entry = entries[owner]
+                ?? (name: Self.displayName(storedName: value.name,
+                                           key: key),
+                    seconds: 0)
+            entry.seconds = Self.clampAggregateSeconds(
+                entry.seconds + value.seconds)
+            // The current app name wins over an alias
+            // entry's stored name.
+            if let appName = appNameByOwner[owner],
+               !appName.trimmingCharacters(
+                   in: .whitespacesAndNewlines).isEmpty {
+                entry.name = Self.displayName(storedName: appName,
+                                              key: owner)
+            } else if key == owner {
+                entry.name = Self.displayName(storedName: value.name,
+                                              key: key)
+            }
+            entries[owner] = entry
+        }
+        var recordSums: [String: (name: String, seconds: TimeInterval,
+                                  latest: Date)] = [:]
+        for record in records where lifetimePerGame[record.appKey] == nil {
+            let owner = ownerKey(record.appKey)
+            var entry = recordSums[owner]
+                ?? (name: record.appName, seconds: 0, latest: record.start)
+            entry.seconds += record.duration
+            if record.start >= entry.latest {
+                entry.latest = record.start
+                entry.name = record.appName
+            }
+            recordSums[owner] = entry
+        }
+        for (owner, value) in recordSums {
+            var entry = entries[owner]
+                ?? (name: Self.displayName(storedName: value.name,
+                                           key: owner),
+                    seconds: 0)
+            entry.seconds = Self.clampAggregateSeconds(
+                entry.seconds + value.seconds)
+            if let appName = appNameByOwner[owner],
+               !appName.trimmingCharacters(
+                   in: .whitespacesAndNewlines).isEmpty {
+                entry.name = Self.displayName(storedName: appName,
+                                              key: owner)
+            }
+            entries[owner] = entry
+        }
+        return entries
             .map { (key: $0.key, name: $0.value.name, seconds: $0.value.seconds) }
-            .sorted { $0.seconds > $1.seconds }
+            .filter { $0.seconds > 0 }
+            .sorted {
+                $0.seconds != $1.seconds
+                    ? $0.seconds > $1.seconds
+                    : $0.name.localizedCaseInsensitiveCompare($1.name)
+                        == .orderedAscending
+            }
             .prefix(max(limit, 0)) // Review-14 B-F15
             .map { $0 }
     }
@@ -562,7 +946,17 @@ struct GPSessionRecord {
                 // on repeated init) and persist them.
                 var seededLastPlayed = false
                 var migratedKeys = false
-                for entry in perGame.prefix(500) { // Review-14 B-F15
+                // Round-32: sort by seconds BEFORE capping —
+                // stored order is arbitrary, so a plain
+                // prefix kept a random 500. The entry bound
+                // is generous (duplicates merge below, then
+                // the merged map caps at 500) so a corrupt
+                // store cannot make load walk unboundedly.
+                let sortedPerGame = perGame.sorted {
+                    (($0["seconds"] as? Double) ?? 0)
+                        > (($1["seconds"] as? Double) ?? 0)
+                }
+                for entry in sortedPerGame.prefix(5000) {
                     // Bounded load: a stored key/name far
                     // past any real one (uuid + id + a
                     // 256-capped name) is corrupt — skip it
@@ -601,9 +995,18 @@ struct GPSessionRecord {
                         // the same key: merge, never let the
                         // later one overwrite the earlier
                         // one's seconds or last-played date.
+                        let display = Self.displayName(
+                            storedName: name, key: key)
                         var gameEntry = lifetimePerGame[key]
-                            ?? (name: String(name.prefix(256)), seconds: 0, lastPlayed: nil)
-                        gameEntry.name = String(name.prefix(256))
+                            ?? (name: String(display.prefix(256)), seconds: 0, lastPlayed: nil)
+                        // An empty stored name must not
+                        // overwrite a real one from a merged
+                        // duplicate entry.
+                        if !name.trimmingCharacters(
+                            in: .whitespacesAndNewlines).isEmpty
+                            || gameEntry.name.isEmpty {
+                            gameEntry.name = String(display.prefix(256))
+                        }
                         gameEntry.seconds = Self.clampAggregateSeconds(
                             gameEntry.seconds + Self.clampAggregateSeconds(gameSeconds))
                         if let lastPlayed = lastPlayed {
@@ -613,6 +1016,17 @@ struct GPSessionRecord {
                         }
                         lifetimePerGame[key] = gameEntry
                     }
+                }
+                if lifetimePerGame.count > 500 {
+                    // Round-32: cap AFTER merging, keeping
+                    // the most-played — not an arbitrary
+                    // dictionary-order prefix.
+                    let keep = lifetimePerGame
+                        .sorted { $0.value.seconds > $1.value.seconds }
+                        .prefix(500)
+                    lifetimePerGame = Dictionary(
+                        uniqueKeysWithValues: keep.map { ($0.key, $0.value) })
+                    migratedKeys = true
                 }
                 if seededLastPlayed || migratedKeys {
                     saveAggregates()
@@ -681,6 +1095,15 @@ struct GPSessionRecord {
         // appendRecord's pruning, and persist the
         // shrink so the store itself is bounded again.
         var bounded = false
+        // Round-32: sort by start BEFORE capping — the
+        // suffix is only "most recent" if the stored array
+        // is chronological, which a corrupt/merged store
+        // need not be.
+        let sortedRaw = raw.sorted {
+            (($0["start"] as? Double) ?? -Double.infinity)
+                < (($1["start"] as? Double) ?? -Double.infinity)
+        }
+        raw = sortedRaw
         if raw.count > 500 {
             raw = Array(raw.suffix(500))
             bounded = true
@@ -717,7 +1140,7 @@ struct GPSessionRecord {
             let validDuration = clampDuration(duration)
             guard validDuration > 0 else { return nil }
             return GPSessionRecord(appKey: String(migratedAppKey(key, appName: name).prefix(256)),
-                                   appName: String(name.prefix(256)),
+                                   appName: String(displayName(storedName: name, key: key).prefix(256)),
                                    start: Date(timeIntervalSince1970: validStart),
                                    duration: validDuration,
                                    bitrateKbps: clampBitrate(bitrate),

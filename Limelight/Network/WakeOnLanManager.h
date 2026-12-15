@@ -8,6 +8,27 @@
 
 #import "TemporaryHost.h"
 
+struct addrinfo;
+
+// Review-32: bounded getaddrinfo, shared by the STUN
+// resolver and the manual-add hostname checks. getaddrinfo
+// has no timeout parameter and can block for tens of
+// seconds on a broken resolver; it runs on a dedicated
+// queue with a hard cap on in-flight resolutions
+// (abandoned ones included — a timed-out waiter leaves
+// its resolver thread occupied until getaddrinfo returns,
+// and that occupation counts against the cap, so repeated
+// timeouts fail fast instead of accumulating threads in
+// the global pool). The waiter waits at most
+// timeoutSeconds; on timeout the late result is freed by
+// the resolver block and never used. On success
+// *outAddrs is caller-owned (freeaddrinfo). Returns NO
+// on resolution failure, timeout, or cap exhaustion.
+BOOL GPBoundedGetAddrInfo(NSString *host, NSString *service,
+                          int family, int socktype, int protocol,
+                          NSTimeInterval timeoutSeconds,
+                          struct addrinfo **outAddrs);
+
 @interface WakeOnLanManager : NSObject
 
 /// Review-11 B-L5: a usable MAC is exactly 12 hex digits

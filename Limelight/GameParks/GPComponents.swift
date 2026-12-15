@@ -31,8 +31,12 @@ extension TemporaryHost {
     /// actually in use is the host's local address (the A-48
     /// rule, shared by the ping labels).
     var gpIsLocalConnection: Bool {
-        guard let active = activeAddress, let local = localAddress,
-              !active.isEmpty else { return false }
+        // Canonical comparison: the same local address
+        // reported with a port, brackets or another IPv6
+        // spelling is still the local connection.
+        guard let active = gpCanonicalAddress(activeAddress),
+              let local = gpCanonicalAddress(localAddress)
+        else { return false }
         return active == local
     }
 }
@@ -44,6 +48,296 @@ extension TemporaryApp {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? fallback : trimmed
     }
+}
+
+// MARK: - Host identity canonicalisation (Round-32)
+
+/// The 12 lowercase hex digits of a MAC in a spelling a
+/// stored key may carry, or nil when it does not parse as
+/// one at all. This is the MIGRATION parse only: it also
+/// accepts the single-digit groups, mixed separators and
+/// short Cisco groups the pre-Review-32 catalog keyed by,
+/// so old stored keys can be recognised and claimed. It
+/// makes no identity judgement — gpCanonicalMAC is the
+/// strict form new identity is built from.
+func gpMACDigitsForMigration(_ mac: String?) -> String? {
+    guard let raw = mac?
+        .trimmingCharacters(in: .whitespacesAndNewlines),
+          !raw.isEmpty, raw.allSatisfy({ $0.isASCII })
+    else { return nil }
+    if raw.contains(":") || raw.contains("-") {
+        let groups = raw.split(omittingEmptySubsequences: false,
+                               whereSeparator: { $0 == ":" || $0 == "-" })
+        guard groups.count == 6,
+              groups.allSatisfy({ (1...2).contains($0.count)
+                  && $0.allSatisfy({ $0.isHexDigit }) })
+        else { return nil }
+        return groups.map {
+            $0.count == 1 ? "0" + String($0) : String($0)
+        }.joined().lowercased()
+    }
+    if raw.contains(".") {
+        let groups = raw.split(separator: ".",
+                               omittingEmptySubsequences: false)
+        guard groups.count == 3,
+              groups.allSatisfy({ (1...4).contains($0.count)
+                  && $0.allSatisfy({ $0.isHexDigit }) })
+        else { return nil }
+        return groups.map {
+            String(repeating: "0", count: 4 - $0.count) + String($0)
+        }.joined().lowercased()
+    }
+    guard raw.count == 12,
+          raw.allSatisfy({ $0.isHexDigit }) else { return nil }
+    return raw.lowercased()
+}
+
+/// Whether 12 hex digits name one PC at all: all-zero,
+/// broadcast and multicast (LSB of the first octet set)
+/// addresses are placeholders/group addresses, never a
+/// host identity.
+func gpIsIdentityMACDigits(_ digits: String) -> Bool {
+    guard digits.count == 12,
+          digits.allSatisfy({ $0.isHexDigit }),
+          digits != "000000000000",
+          digits.lowercased() != "ffffffffffff",
+          let firstByte = UInt8(digits.prefix(2), radix: 16)
+    else { return false }
+    return firstByte & 1 == 0
+}
+
+/// "aa:bb:cc:dd:ee:ff" from 12 hex digits.
+func gpColonMAC(_ digits: String) -> String {
+    var pairs: [String] = []
+    var index = digits.startIndex
+    while index < digits.endIndex {
+        let next = digits.index(index, offsetBy: 2)
+        pairs.append(String(digits[index..<next]))
+        index = next
+    }
+    return pairs.joined(separator: ":")
+}
+
+/// A MAC address in canonical form (12 lowercase hex
+/// digits), or nil when the spelling is not a usable
+/// unicast MAC at all. Strict, and the one form every
+/// identity path uses (GPCatalog delegates here): colon
+/// or hyphen groups of exactly two hex digits with a
+/// single separator kind, Cisco dotted groups of exactly
+/// four, or bare hex — any case, nothing else. The
+/// single-digit/mixed spellings the old catalog accepted
+/// keyed the same PC differently per spelling and let
+/// fragments through; they parse only for migration
+/// (gpMACDigitsForMigration). All-zero, broadcast and
+/// multicast addresses carry no host identity.
+func gpCanonicalMAC(_ mac: String?) -> String? {
+    guard let raw = mac?
+        .trimmingCharacters(in: .whitespacesAndNewlines),
+          !raw.isEmpty, raw.allSatisfy({ $0.isASCII })
+    else { return nil }
+    let digits: String
+    if raw.contains(":") || raw.contains("-") {
+        // One separator kind only: a mixed spelling splits
+        // into groups still carrying the other separator,
+        // which then fails the hex check.
+        let separator: Character = raw.contains(":") ? ":" : "-"
+        let groups = raw.split(separator: separator,
+                               omittingEmptySubsequences: false)
+        guard groups.count == 6,
+              groups.allSatisfy({ $0.count == 2
+                  && $0.allSatisfy({ $0.isHexDigit }) })
+        else { return nil }
+        digits = groups.joined().lowercased()
+    } else if raw.contains(".") {
+        let groups = raw.split(separator: ".",
+                               omittingEmptySubsequences: false)
+        guard groups.count == 3,
+              groups.allSatisfy({ $0.count == 4
+                  && $0.allSatisfy({ $0.isHexDigit }) })
+        else { return nil }
+        digits = groups.joined().lowercased()
+    } else {
+        guard raw.count == 12,
+              raw.allSatisfy({ $0.isHexDigit }) else { return nil }
+        digits = raw.lowercased()
+    }
+    return gpIsIdentityMACDigits(digits) ? digits : nil
+}
+
+/// An address in canonical form for identity comparison:
+/// a valid port and IPv6 brackets stripped, hostnames
+/// lowercased with one trailing root dot removed, IPv4
+/// octets normalised (leading zeros), IPv6 rendered
+/// canonically via inet_ntop (compression/case spellings
+/// compare equal; an IPv4-mapped address renders as the
+/// IPv4 address it maps), zone kept lowercased — a
+/// link-local address on another interface is another
+/// identity. Nil for junk: non-ASCII, a bad/out-of-range
+/// port, bracketed non-IPv6, a bad zone, or a hostname
+/// breaking the label rules of gpIsValidHostAddress.
+/// With `forEvidence`, addresses that identify no
+/// particular PC — loopback, unspecified, broadcast,
+/// multicast/reserved, "localhost" and its subdomains —
+/// are also nil: they must never count as identity or as
+/// tie-break evidence that two sightings are one PC.
+/// (Without it they still canonicalise, so a stored key
+/// carrying one can be recognised as such — and left for
+/// host-aware alias claiming — instead of being mistaken
+/// for a name segment.)
+func gpCanonicalAddress(_ address: String?,
+                        forEvidence: Bool = false) -> String? {
+    guard var raw = address?
+        .trimmingCharacters(in: .whitespacesAndNewlines),
+          !raw.isEmpty, raw.count <= 260,
+          raw.allSatisfy({ $0.isASCII }) else { return nil }
+    func validPort(_ port: Substring) -> Bool {
+        guard !port.isEmpty, port.count <= 5,
+              port.allSatisfy({ $0.isNumber }),
+              let value = Int(port) else { return false }
+        return (1...65535).contains(value)
+    }
+    // Strip a port: [v6]:port, host:port (single colon).
+    if raw.hasPrefix("[") {
+        guard let closing = raw.firstIndex(of: "]") else { return nil }
+        let inside = raw[raw.index(after: raw.startIndex)..<closing]
+        // Brackets are IPv6 syntax only; "[hostname]" and
+        // "[1.2.3.4]" are junk, not spellings to accept.
+        guard inside.contains(":"),
+              !inside.contains("[") else { return nil }
+        let rest = raw[raw.index(after: closing)...]
+        if !rest.isEmpty {
+            guard rest.hasPrefix(":"),
+                  validPort(rest.dropFirst()) else { return nil }
+        }
+        raw = String(inside)
+    } else {
+        guard !raw.contains("["), !raw.contains("]")
+        else { return nil }
+        if raw.filter({ $0 == ":" }).count == 1,
+           let colon = raw.lastIndex(of: ":") {
+            guard validPort(raw[raw.index(after: colon)...])
+            else { return nil }
+            raw = String(raw[..<colon])
+        }
+    }
+    // One trailing root dot is a valid FQDN spelling;
+    // ".." stays junk via the empty label it leaves.
+    if raw.hasSuffix(".") { raw = String(raw.dropLast()) }
+    guard !raw.isEmpty,
+          !raw.contains(where: { $0.isWhitespace || "/?#@\\".contains($0) })
+    else { return nil }
+    let lowered = raw.lowercased()
+    if forEvidence,
+       lowered == "localhost" || lowered.hasSuffix(".localhost") {
+        return nil
+    }
+    // IPv6 literal (contains a colon after port stripping).
+    if lowered.contains(":") {
+        var literal = lowered
+        var zone: String?
+        if let percent = literal.firstIndex(of: "%") {
+            let zoneName = literal[literal.index(after: percent)...]
+            // Zone rules as in gpIsValidHostAddress: short
+            // alphanumeric, and an all-digit zone is an
+            // interface index in 1...UINT_MAX ("%0" names
+            // no interface; an overflowing index must not
+            // alias a real scope).
+            guard !zoneName.isEmpty, zoneName.count <= 16,
+                  zoneName.allSatisfy({ $0.isLetter || $0.isNumber })
+            else { return nil }
+            if zoneName.allSatisfy({ $0.isNumber }) {
+                var scopeId: UInt64 = 0
+                for digit in zoneName {
+                    scopeId = scopeId * 10
+                        + UInt64(digit.wholeNumberValue ?? 0)
+                }
+                guard scopeId >= 1,
+                      scopeId <= UInt64(UInt32.max) else { return nil }
+            }
+            zone = String(zoneName)
+            literal = String(literal[..<percent])
+        }
+        var addr = in6_addr()
+        guard inet_pton(AF_INET6, literal, &addr) == 1 else { return nil }
+        // Judge identity on the bytes, not the rendering:
+        // a mapped loopback ("::ffff:127.0.0.1") renders
+        // with neither "::1" nor an "ff" prefix.
+        let bytes = withUnsafeBytes(of: &addr) { Array($0) }
+        guard bytes.count == 16 else { return nil }
+        let isUnspecified = bytes.allSatisfy({ $0 == 0 })
+        let isLoopback = bytes.dropLast().allSatisfy({ $0 == 0 })
+            && bytes.last == 1
+        let isMulticast = bytes.first == 0xff
+        // IPv4-mapped: 80 zero bits, 16 one bits, then the
+        // IPv4 address — the same PC as that IPv4 form.
+        let isMapped = bytes[..<10].allSatisfy({ $0 == 0 })
+            && bytes[10] == 0xff && bytes[11] == 0xff
+        if isMapped {
+            let octets = Array(bytes[12...]).map(Int.init)
+            if forEvidence,
+               octets[0] == 127 || octets[0] == 0
+                || octets[0] >= 224 {
+                return nil
+            }
+            let canonical = octets.map(String.init)
+                .joined(separator: ".")
+            return zone.map { canonical + "%" + $0 } ?? canonical
+        }
+        if forEvidence, isUnspecified || isLoopback || isMulticast {
+            return nil
+        }
+        var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+        guard inet_ntop(AF_INET6, &addr, &buffer,
+                        socklen_t(INET6_ADDRSTRLEN)) != nil
+        else { return nil }
+        let canonical = String(cString: buffer)
+        return zone.map { canonical + "%" + $0 } ?? canonical
+    }
+    // IPv4 literal: four decimal octets, normalised.
+    let parts = lowered.split(separator: ".",
+                              omittingEmptySubsequences: false)
+    if parts.count == 4,
+       parts.allSatisfy({ !$0.isEmpty && $0.count <= 3
+           && $0.allSatisfy({ $0.isNumber }) }) {
+        let octets = parts.compactMap { Int($0) }
+        guard octets.count == 4,
+              octets.allSatisfy({ (0...255).contains($0) })
+        else { return nil }
+        if forEvidence {
+            // Loopback, "this network"/unspecified,
+            // multicast, reserved and broadcast identify
+            // no particular PC.
+            if octets[0] == 127 || octets[0] == 0
+                || octets[0] >= 224 {
+                return nil
+            }
+        }
+        return octets.map(String.init).joined(separator: ".")
+    }
+    if parts.allSatisfy({ $0.allSatisfy({ $0.isNumber }) }) {
+        return nil // digits/dots that are not an IPv4 literal
+    }
+    // Hostname: label rules as in gpIsValidHostAddress.
+    guard lowered.count <= 253 else { return nil }
+    for label in lowered.split(separator: ".",
+                               omittingEmptySubsequences: false) {
+        if label.isEmpty || label.count > 63
+            || label.hasPrefix("-") || label.hasSuffix("-")
+            || label.hasPrefix("_") || label.hasSuffix("_")
+            || !label.allSatisfy({ $0.isLetter || $0.isNumber
+                || $0 == "-" || $0 == "_" }) {
+            return nil
+        }
+    }
+    return lowered
+}
+
+/// A host name normalised for identity comparison:
+/// trimmed, whitespace-collapsed, lowercased.
+func gpCanonicalHostName(_ name: String?) -> String {
+    return (name ?? "").lowercased()
+        .split(whereSeparator: { $0.isWhitespace })
+        .joined(separator: " ")
 }
 
 // MARK: - Scroll view
@@ -149,6 +443,7 @@ class GPBaseViewController: UIViewController, UIScrollViewDelegate {
             back.setTitleColor(GPColor.accent, for: .normal)
             back.titleLabel?.font = GPFont.body(16, weight: .semibold)
             back.contentHorizontalAlignment = .left
+            back.accessibilityLabel = "Back"
             back.addTarget(self, action: #selector(gpGoBack), for: .touchUpInside)
             var backConstraints: [NSLayoutConstraint] = []
             back.translatesAutoresizingMaskIntoConstraints = false
@@ -168,15 +463,38 @@ class GPBaseViewController: UIViewController, UIScrollViewDelegate {
     /// and no push/pop transition is already running — a double
     /// tap otherwise stacked two Connecting screens (and two
     /// streams fighting over the global Connection).
+    /// Round-32: whether this screen is the visible one in
+    /// its containment hierarchy. The tab roots live inside
+    /// GPTabBarController, which is itself the navigation
+    /// stack's root — so for Home/Library/Stats/Settings the
+    /// navigation top is the TAB controller, never the tab
+    /// root itself, and a top===self test blocked every push
+    /// and presentation from those screens. The alert queue
+    /// already judged visibility containment-aware
+    /// (gpIsVisibleAlertContext); push/present now share it.
+    var gpIsVisibleContext: Bool {
+        guard view.window != nil, !isBeingDismissed else { return false }
+        guard let navigation = navigationController else { return true }
+        if navigation.topViewController === self { return true }
+        if let tabBar = tabBarController,
+           navigation.topViewController === tabBar,
+           tabBar.selectedViewController === self {
+            return true
+        }
+        return false
+    }
+
     @discardableResult
     func gpPushOnce(_ viewController: UIViewController) -> Bool {
         guard let navigation = navigationController,
-              navigation.topViewController === self,
+              gpIsVisibleContext,
               navigation.transitionCoordinator == nil,
+              transitionCoordinator == nil,
               // Round-30: never push under a presented (or
               // dismissing) modal — e.g. Resume tapped in the
               // running-game sheet pushed beneath that sheet.
               presentedViewController == nil,
+              tabBarController?.presentedViewController == nil,
               navigation.presentedViewController == nil,
               !isBeingDismissed else {
             return false
@@ -225,12 +543,15 @@ class GPBaseViewController: UIViewController, UIScrollViewDelegate {
     /// presenting, covered, or mid-transition.
     @discardableResult
     func gpPresentOnce(_ viewController: UIViewController) -> Bool {
+        // Round-32: containment-aware, like gpPushOnce — a
+        // tab root presents while its tab bar is topmost.
         guard presentedViewController == nil,
+              tabBarController?.presentedViewController == nil,
+              navigationController?.presentedViewController == nil,
               !isBeingDismissed, !isBeingPresented,
               transitionCoordinator == nil,
-              view.window != nil else { return false }
-        if let navigation = navigationController,
-           navigation.topViewController !== self { return false }
+              navigationController?.transitionCoordinator == nil,
+              gpIsVisibleContext else { return false }
         present(viewController, animated: true)
         return true
     }
@@ -254,16 +575,59 @@ class GPBaseViewController: UIViewController, UIScrollViewDelegate {
         let title: String
         let message: String
         let buttonTitle: String
-        let enqueuedAt: Date
+        var deadline: Date
     }
     private var gpPendingAlerts: [GPPendingAlert] = []
     private var gpAlertQueueDraining = false
     private var gpQueuedAlertUp = false
+    /// Round-32: the queued alert currently on screen, so a
+    /// repeat of it de-duplicates against the PRESENTED
+    /// alert too — dedup used to see only the queue, so the
+    /// same failure re-fired while its alert was up queued
+    /// a second identical OK tap behind it.
+    private var gpPresentedAlert: (title: String, message: String)?
     private static let gpAlertExpiry: TimeInterval = 8
 
+    /// Round-32: expiry is for a context the user has left,
+    /// not for an alert merely blocked by a modal/transition
+    /// on the still-visible screen — those alerts' deadlines
+    /// extend while blocked instead of silently expiring
+    /// under a sheet that stayed up past 8 s. Sweeping runs
+    /// before de-duplication and the queue bound, so expired
+    /// entries can neither dedup away nor crowd out a fresh
+    /// alert.
+    private func gpSweepPendingAlerts() {
+        let now = Date()
+        if gpIsVisibleAlertContext {
+            // Visible but (possibly) blocked: extend, never
+            // silently drop. When the presenter is free the
+            // drain presents the head immediately anyway.
+            for index in gpPendingAlerts.indices
+            where gpPendingAlerts[index].deadline < now {
+                gpPendingAlerts[index].deadline =
+                    now.addingTimeInterval(Self.gpAlertExpiry)
+            }
+        } else {
+            gpPendingAlerts.removeAll { $0.deadline < now }
+        }
+    }
+
     func presentAlert(title: String, message: String, buttonTitle: String = "OK") {
-        // De-duplicate: the same alert already queued (or the
-        // burst that produced it) must not stack OK taps.
+        gpSweepPendingAlerts()
+        // De-duplicate against the queue, the queued alert
+        // currently presented, and any directly-presented
+        // alert with the same words (add-by-address, remove
+        // confirmation…): the burst that produced it must
+        // not stack identical OK taps.
+        if gpPresentedAlert?.title == title,
+           gpPresentedAlert?.message == message { return }
+        for presenter in [self, tabBarController, navigationController] {
+            if let current = presenter?.presentedViewController
+                as? UIAlertController,
+               current.title == title, current.message == message {
+                return
+            }
+        }
         guard !gpPendingAlerts.contains(where: {
             $0.title == title && $0.message == message
         }) else { return }
@@ -272,7 +636,8 @@ class GPBaseViewController: UIViewController, UIScrollViewDelegate {
         guard gpPendingAlerts.count < 3 else { return }
         gpPendingAlerts.append(GPPendingAlert(
             title: title, message: message,
-            buttonTitle: buttonTitle, enqueuedAt: Date()))
+            buttonTitle: buttonTitle,
+            deadline: Date().addingTimeInterval(Self.gpAlertExpiry)))
         drainPendingAlerts()
     }
 
@@ -289,15 +654,7 @@ class GPBaseViewController: UIViewController, UIScrollViewDelegate {
     /// screen presented (sheet/alert/pairing) does not change
     /// that — the presenter-free check below waits it out.
     private var gpIsVisibleAlertContext: Bool {
-        guard view.window != nil, !isBeingDismissed else { return false }
-        guard let navigation = navigationController else { return true }
-        if navigation.topViewController === self { return true }
-        if let tabBar = tabBarController,
-           navigation.topViewController === tabBar,
-           tabBar.selectedViewController === self {
-            return true
-        }
-        return false
+        return gpIsVisibleContext
     }
 
     /// A stream anywhere on this navigation stack: queued
@@ -310,12 +667,11 @@ class GPBaseViewController: UIViewController, UIScrollViewDelegate {
     }
 
     private func attemptPendingAlert() {
-        // Expire stale alerts first — an alert whose moment
-        // has passed is dropped, never shown late.
-        let now = Date()
-        gpPendingAlerts.removeAll {
-            now.timeIntervalSince($0.enqueuedAt) > Self.gpAlertExpiry
-        }
+        // Round-32: sweep/extend first (see
+        // gpSweepPendingAlerts) — blocked alerts on the
+        // visible screen are extended, only alerts whose
+        // context was left expire.
+        gpSweepPendingAlerts()
         guard let next = gpPendingAlerts.first else {
             gpAlertQueueDraining = false
             return
@@ -334,8 +690,12 @@ class GPBaseViewController: UIViewController, UIScrollViewDelegate {
             && navigationController?.transitionCoordinator == nil
         guard presenterFree else {
             // Sheet/alert up, dismissing, mid-transition, or
-            // this screen is covered: wait briefly and retry
-            // until the head alert expires (checked above).
+            // this screen is covered: wait briefly and retry.
+            // While this screen stays visible the sweep above
+            // extends the deadlines, so a long-lived sheet
+            // cannot silently expire the alert; once the user
+            // leaves this screen, the deadline runs out and
+            // the sweep drops it instead of showing it late.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
                 self?.attemptPendingAlert()
             }
@@ -349,12 +709,14 @@ class GPBaseViewController: UIViewController, UIScrollViewDelegate {
             // clear our flag and let the drain retry loop
             // wait out the dismissal for any next alert.
             self?.gpQueuedAlertUp = false
+            self?.gpPresentedAlert = nil
             self?.gpAlertQueueDraining = false
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
                 self?.drainPendingAlerts()
             }
         })
         gpQueuedAlertUp = true
+        gpPresentedAlert = (title: next.title, message: next.message)
         gpAlertQueueDraining = false
         present(alert, animated: true)
     }
@@ -555,8 +917,17 @@ class GPBaseViewController: UIViewController, UIScrollViewDelegate {
         contentRebuildPending = false
         deferralBeganAt = nil
         let offsetY = scrollView.contentOffset.y
+        // Round-32: VoiceOver focus restoration. A rebuild
+        // tears down the dynamic stack, destroying the
+        // focused element; focus fell back to the top of
+        // the screen on every background refresh, switch
+        // toggle and notification rebuild. Capture the
+        // focused element's identity before the teardown
+        // and restore focus to its equivalent afterwards.
+        let focusCapture = gpCaptureAccessibilityFocus()
         rebuildContent()
         view.layoutIfNeeded()
+        gpRestoreAccessibilityFocus(focusCapture)
         // A-89: never fight a pull-to-refresh for the offset.
         if scrollView.refreshControl?.isRefreshing == true { return }
         clampScrollOffset(to: offsetY)
@@ -577,6 +948,116 @@ class GPBaseViewController: UIViewController, UIScrollViewDelegate {
             self.view.layoutIfNeeded()
             self.clampScrollOffset(to: offsetY)
         }
+    }
+
+    // MARK: - VoiceOver focus restoration (Round-32)
+
+    private struct GPFocusCapture {
+        weak var element: UIView?
+        let identifier: String?
+        let identityKey: String?
+        let label: String?
+        let index: Int
+        let sameLabelOrdinal: Int
+    }
+
+    private func gpAccessibilityElements(in root: UIView) -> [UIView] {
+        var out: [UIView] = []
+        func walk(_ view: UIView) {
+            if view.isHidden || view.alpha <= 0.01 { return }
+            if view.isAccessibilityElement { out.append(view) }
+            for sub in view.subviews { walk(sub) }
+        }
+        walk(root)
+        return out
+    }
+
+    /// The dedicated tap identity a rebuilt element can be
+    /// re-matched by, where the element carries one.
+    private func gpFocusIdentityKey(of element: UIView) -> String? {
+        switch element {
+        case let row as GPRow:
+            if let key = row.appKey, !key.isEmpty { return "app:" + key }
+            if let uuid = row.hostUUID, !uuid.isEmpty { return "host:" + uuid }
+            if let host = row.host { return "hostObject:\(ObjectIdentifier(host))" }
+            return nil
+        case let card as GPCardButton:
+            return card.appKey.map { "app:" + $0 }
+        case let poster as GPPosterView:
+            return poster.appKey.map { "app:" + $0 }
+        case let appRow as GPAppRow:
+            return appRow.appKey.map { "app:" + $0 }
+        default:
+            return nil
+        }
+    }
+
+    private func gpCaptureAccessibilityFocus() -> GPFocusCapture? {
+        guard UIAccessibility.isVoiceOverRunning,
+              let focused = UIAccessibility.focusedElement(
+                using: nil) as? UIView,
+              focused.isDescendant(of: view) else { return nil }
+        let elements = gpAccessibilityElements(in: view)
+        guard let index = elements.firstIndex(where: { $0 === focused })
+        else { return nil }
+        let label = focused.accessibilityLabel
+        let ordinal = elements[..<index]
+            .filter { $0.accessibilityLabel == label }.count
+        let identifier = focused.accessibilityIdentifier
+        return GPFocusCapture(
+            element: focused,
+            identifier: (identifier?.isEmpty ?? true) ? nil : identifier,
+            identityKey: gpFocusIdentityKey(of: focused),
+            label: (label?.isEmpty ?? true) ? nil : label,
+            index: index, sameLabelOrdinal: ordinal)
+    }
+
+    private func gpRestoreAccessibilityFocus(_ capture: GPFocusCapture?) {
+        guard let capture = capture,
+              UIAccessibility.isVoiceOverRunning else { return }
+        // The focused element survived the rebuild (header,
+        // search field, chips): focus was never lost, and
+        // posting would only re-announce it.
+        if let element = capture.element,
+           element.isDescendant(of: view), element.window != nil {
+            return
+        }
+        let elements = gpAccessibilityElements(in: view)
+        guard !elements.isEmpty else { return }
+        var target: UIView?
+        if let identityKey = capture.identityKey {
+            target = elements.first {
+                gpFocusIdentityKey(of: $0) == identityKey
+            }
+        }
+        if target == nil, let identifier = capture.identifier {
+            target = elements.first {
+                $0.accessibilityIdentifier == identifier
+            }
+        }
+        if target == nil, let label = capture.label {
+            let matches = elements.filter {
+                $0.accessibilityLabel == label
+            }
+            if !matches.isEmpty {
+                target = matches[min(capture.sameLabelOrdinal,
+                                     matches.count - 1)]
+            }
+        }
+        // The focused item itself is gone: land on whatever
+        // now sits at its place in the order, not the top.
+        let resolved = target
+            ?? elements[min(capture.index, elements.count - 1)]
+        // Keep the restored element on screen if the content
+        // shifted under it.
+        let frameInScroll = resolved.convert(resolved.bounds,
+                                             to: scrollView)
+        if !scrollView.bounds.intersects(frameInScroll) {
+            scrollView.scrollRectToVisible(frameInScroll,
+                                           animated: false)
+        }
+        UIAccessibility.post(notification: .layoutChanged,
+                             argument: resolved)
     }
 
     private func clampScrollOffset(to offsetY: CGFloat) {
@@ -646,6 +1127,37 @@ class GPBaseViewController: UIViewController, UIScrollViewDelegate {
 /// wins). The names are kept from the release that tried to guard
 /// inside the controls, so every call site stays untouched.
 class GPGuardedControl: UIControl {
+    // Round-32: VoiceOver semantics for every custom
+    // control. A disabled control must carry .notEnabled
+    // (the reconnect row disabled itself visually while
+    // VoiceOver still heard an ordinary button), and
+    // double-tap activation must fire the same
+    // .touchUpInside a finger tap fires.
+    override var isEnabled: Bool {
+        didSet { gpSyncNotEnabledTrait() }
+    }
+
+    func gpSyncNotEnabledTrait() {
+        if isEnabled {
+            accessibilityTraits.remove(.notEnabled)
+        } else {
+            accessibilityTraits.insert(.notEnabled)
+        }
+    }
+
+    /// Set the base traits without losing the disabled
+    /// trait a prior isEnabled=false applied.
+    func gpSetBaseAccessibilityTraits(_ traits: UIAccessibilityTraits) {
+        accessibilityTraits = traits
+        gpSyncNotEnabledTrait()
+    }
+
+    override func accessibilityActivate() -> Bool {
+        guard isEnabled, isUserInteractionEnabled,
+              accessibilityTraits.contains(.button) else { return false }
+        sendActions(for: .touchUpInside)
+        return true
+    }
 }
 
 /// A segmented control changes a setting, so it matters that it
@@ -675,6 +1187,17 @@ class GPGuardedStepper: UIStepper {
 
 /// Buttons: plain UIButton inside a GPScrollView.
 class GPGuardedButton: UIButton {
+    // Round-32: same .notEnabled sync as GPGuardedControl
+    // (chips and plain buttons disable too).
+    override var isEnabled: Bool {
+        didSet {
+            if isEnabled {
+                accessibilityTraits.remove(.notEnabled)
+            } else {
+                accessibilityTraits.insert(.notEnabled)
+            }
+        }
+    }
 }
 
 // MARK: - Buttons
@@ -717,7 +1240,7 @@ final class GPCardButton: GPGuardedControl {
     var isInfoOnly: Bool = false {
         didSet {
             isUserInteractionEnabled = !isInfoOnly
-            accessibilityTraits = isInfoOnly ? [.staticText] : [.button]
+            gpSetBaseAccessibilityTraits(isInfoOnly ? [.staticText] : [.button])
         }
     }
 
@@ -749,7 +1272,7 @@ final class GPCardButton: GPGuardedControl {
         backgroundColor = GPColor.panel
         layer.cornerRadius = 20
         isAccessibilityElement = true
-        accessibilityTraits = [.button]
+        gpSetBaseAccessibilityTraits([.button])
         stack.axis = .vertical
         stack.spacing = 6
         stack.isUserInteractionEnabled = false
@@ -813,7 +1336,7 @@ final class GPRow: GPGuardedControl {
     var isInfoOnly: Bool = false {
         didSet {
             isUserInteractionEnabled = !isInfoOnly
-            accessibilityTraits = isInfoOnly ? [.staticText] : [.button]
+            gpSetBaseAccessibilityTraits(isInfoOnly ? [.staticText] : [.button])
         }
     }
 
@@ -860,7 +1383,7 @@ final class GPRow: GPGuardedControl {
         titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         valueLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
         isAccessibilityElement = true
-        accessibilityTraits = [.button]
+        gpSetBaseAccessibilityTraits([.button])
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -903,6 +1426,10 @@ final class GPSwitchRow: GPGuardedControl {
 
         toggle.onTintColor = GPColor.accent
         toggle.isUserInteractionEnabled = false
+        // Round-32: the row is the one VoiceOver element;
+        // the display-only switch must not appear as a
+        // second, unlabelled switch beside it.
+        toggle.isAccessibilityElement = false
 
         let textStack = UIStackView(arrangedSubviews: [titleLabel, subtitleLabel])
         textStack.axis = .vertical
@@ -925,7 +1452,11 @@ final class GPSwitchRow: GPGuardedControl {
         ])
         subtitleLabel.isHidden = true
         isAccessibilityElement = true
-        accessibilityTraits = [.button]
+        gpSetBaseAccessibilityTraits([.button])
+        // Round-32: switch semantics — the value speaks
+        // On/Off (accessibilityValue above) and the hint
+        // says double-tap toggles, like a real switch.
+        accessibilityHint = "Double tap to toggle"
         addTarget(self, action: #selector(rowTapped), for: .touchUpInside)
     }
 
@@ -1027,7 +1558,7 @@ final class GPPosterView: GPGuardedControl {
         subtitleLabel.isHidden = subtitle?.isEmpty ?? true
         accessibilityLabel = [name, subtitle].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: ", ")
         isAccessibilityElement = true
-        accessibilityTraits = [.button]
+        gpSetBaseAccessibilityTraits([.button])
         if let cover = cover {
             imageView.image = cover
             imageView.isHidden = false
@@ -1112,7 +1643,7 @@ final class GPAppRow: GPGuardedControl {
         subtitleLabel.isHidden = subtitle?.isEmpty ?? true
         accessibilityLabel = [name, subtitle].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: ", ")
         isAccessibilityElement = true
-        accessibilityTraits = [.button]
+        gpSetBaseAccessibilityTraits([.button])
         if let cover = cover {
             imageView.image = cover
             imageView.isHidden = false
@@ -1233,11 +1764,23 @@ enum GPAppPrefs {
     // here.)
     private static var shownHiddenCache: [String]?
     private static var classicOverrideCache: [String: Bool]?
+    /// Stored keys in raw and canonical spelling, for
+    /// alias matching without re-canonicalising the whole
+    /// store per app per render. Rebuilt wherever the
+    /// caches above are written (load and the setters,
+    /// the only writers).
+    private static var shownHiddenMatchCache: Set<String>?
+    private static var classicCanonicalCache: [String: Bool]?
+    /// Alias lists per current key, cached against the
+    /// form list they were derived from.
+    private static var keyAliasCache: [String: (
+        forms: [String], aliases: [String])] = [:]
 
     private static func shownHiddenKeys() -> [String] {
         if let cached = shownHiddenCache { return cached }
         let keys = UserDefaults.standard.stringArray(forKey: shownHiddenKey) ?? []
         shownHiddenCache = keys
+        shownHiddenMatchCache = Set(keys + keys.map(canonicalAppKey))
         return keys
     }
 
@@ -1246,22 +1789,214 @@ enum GPAppPrefs {
         let overrides = UserDefaults.standard.dictionary(forKey: classicOverrideKey)
             as? [String: Bool] ?? [:]
         classicOverrideCache = overrides
+        rebuildClassicCanonicalCache(overrides)
         return overrides
     }
 
+    private static func rebuildClassicCanonicalCache(
+        _ overrides: [String: Bool]) {
+        var canonical: [String: Bool] = [:]
+        // Legacy spellings first, exact canonical spellings
+        // last, so a current-form override wins over a
+        // legacy-spelled one canonicalising to the same key.
+        for (storedKey, value) in overrides
+        where canonicalAppKey(storedKey) != storedKey {
+            canonical[canonicalAppKey(storedKey)] = value
+        }
+        for (storedKey, value) in overrides
+        where canonicalAppKey(storedKey) == storedKey {
+            canonical[storedKey] = value
+        }
+        classicCanonicalCache = canonical
+    }
+
+    // Round-32: UUID-less identity stability. The catalog
+    // keys a UUID-less host by MAC, else address, else
+    // name (nouuid:mac:/addr:/name:), but stored prefs —
+    // and, via GPStats, playtime — may carry the older
+    // nouuid:<name>|<raw MAC or address> form, a spelling
+    // variant of the current form, or a UUID-less form
+    // from before the host gained a UUID. canonicalAppKey
+    // maps every recognisable stored form onto the
+    // current identity form, so a key-only lookup matches;
+    // keyAliases adds the catalog's host-aware enumeration
+    // for the forms a key alone cannot resolve (a gained
+    // UUID, a non-identity MAC/address tail). Setters
+    // rewrite to the current key, migrating the entry.
+    static func canonicalAppKey(_ key: String) -> String {
+        let prefix = key.hasPrefix("v2|") ? "v2|" : ""
+        let rest = prefix.isEmpty ? key : String(key.dropFirst(3))
+        guard rest.hasPrefix("nouuid:") else { return key }
+        // Segments after the host component: the app
+        // component, plus the app name in the v2 format.
+        // The identity segment must leave that many behind
+        // it — otherwise an app id that happens to look
+        // like a MAC/address is mistaken for the host.
+        let tailCount = prefix.isEmpty ? 1 : 2
+        let body = String(rest.dropFirst("nouuid:".count))
+
+        // Current forms, re-canonicalised: a stored
+        // spelling from the laxer first cut (single-digit
+        // MAC groups, a port or expanded IPv6 in the
+        // address, uncollapsed name whitespace) must land
+        // on the form a lookup builds today. A segment
+        // that is not a usable identity (multicast MAC,
+        // loopback address) is left exactly as stored —
+        // only the host-aware enumeration can claim it,
+        // by the name the old key carried alongside.
+        for form in ["mac:", "addr:"] where body.hasPrefix(form) {
+            let afterForm = String(body.dropFirst(form.count))
+            let segment = afterForm
+                .split(separator: "|", maxSplits: 1,
+                       omittingEmptySubsequences: false)
+            guard segment.count == 2 else { return key }
+            let identity = String(segment[0])
+            let tail = "|" + String(segment[1])
+            if form == "mac:" {
+                guard let digits = gpMACDigitsForMigration(identity),
+                      gpIsIdentityMACDigits(digits) else { return key }
+                return prefix + "nouuid:mac:" + gpColonMAC(digits) + tail
+            }
+            guard let address = gpCanonicalAddress(identity,
+                                                   forEvidence: true)
+            else { return key }
+            return prefix + "nouuid:addr:" + address + tail
+        }
+        if body.hasPrefix("name:") {
+            let segments = String(body.dropFirst("name:".count))
+                .components(separatedBy: "|")
+            guard segments.count > tailCount else { return key }
+            let name = gpCanonicalHostName(
+                segments.dropLast(tailCount).joined(separator: "|"))
+            guard !name.isEmpty else { return key }
+            return prefix + "nouuid:name:" + name + "|"
+                + segments.suffix(tailCount).joined(separator: "|")
+        }
+        if body.hasPrefix("object:") { return key }
+
+        // Pre-Review-32 form:
+        // nouuid:<name>|<mac-or-address>|<appID>|<appName>,
+        // including the intermediate canonicalisation
+        // nouuid:<canonical name>|<mac digits or canonical
+        // address>|… a stored record may already carry.
+        // The name itself may contain "|", so the identity
+        // segment is the strongest candidate that leaves
+        // the app tail behind it: MAC first (a name segment
+        // can look like a hostname), then an IP literal,
+        // then a hostname, then the empty tail of a host
+        // with neither MAC nor address. A candidate that
+        // parses but identifies no PC (multicast MAC,
+        // loopback address) still wins its strength class
+        // and leaves the key untouched, rather than a
+        // weaker name segment rewriting it wrongly.
+        let segments = body.components(separatedBy: "|")
+        // strength, segment index, replacement host key
+        // (nil = recognised but not an identity: keep key)
+        var best: (strength: Int, index: Int, hostKey: String?)?
+        let lastCandidate = segments.count - tailCount - 1
+        guard lastCandidate >= 1 else { return key }
+        for index in 1...lastCandidate {
+            let segment = segments[index]
+            let candidate: (strength: Int, hostKey: String?)?
+            if let digits = gpMACDigitsForMigration(segment) {
+                candidate = gpIsIdentityMACDigits(digits)
+                    ? (0, "nouuid:mac:" + gpColonMAC(digits))
+                    : (0, nil)
+            } else if let address = gpCanonicalAddress(
+                        segment, forEvidence: true) {
+                let isIPLiteral = address.contains(":")
+                    || address.allSatisfy({ $0.isNumber || $0 == "." })
+                candidate = (isIPLiteral ? 1 : 2,
+                             "nouuid:addr:" + address)
+            } else if gpCanonicalAddress(segment) != nil {
+                // Parses, but loopback/unspecified/
+                // broadcast/multicast/localhost.
+                let isIPLiteral = segment.contains(":")
+                    || segment.allSatisfy({ $0.isNumber || $0 == "."
+                        || $0 == "%" })
+                candidate = (isIPLiteral ? 1 : 2, nil)
+            } else if segment.isEmpty {
+                let name = gpCanonicalHostName(
+                    segments[..<index].joined(separator: "|"))
+                candidate = name.isEmpty
+                    ? nil : (3, "nouuid:name:" + name)
+            } else {
+                candidate = nil
+            }
+            guard let candidate = candidate else { continue }
+            if let current = best,
+               candidate.strength >= current.strength {
+                continue
+            }
+            best = (candidate.strength, index, candidate.hostKey)
+        }
+        guard let best = best, let hostKey = best.hostKey
+        else { return key }
+        return prefix + hostKey + "|"
+            + segments[(best.index + 1)...].joined(separator: "|")
+    }
+
+    /// Every key form this host/app may already be stored
+    /// under, most specific first: the current catalog key
+    /// plus its old-style enumeration (which now covers a
+    /// host that has gained a UUID, by its MAC/address/
+    /// name), each in raw and canonical form — a stored
+    /// entry matches either spelling of the same form.
+    private static func keyAliases(host: TemporaryHost,
+                                   app: TemporaryApp) -> [String] {
+        let current = GPCatalog.appKey(host: host, app: app)
+        // appKey registered the enumeration (first claim
+        // wins across current keys); fall back to a direct
+        // enumeration if that registration was evicted.
+        let forms = [current] + (GPCatalog
+            .registeredAppKeyAliases(forCurrentKey: current)?.aliases
+            ?? GPCatalog.oldStyleAppKeys(host: host, app: app))
+        if let cached = keyAliasCache[current],
+           cached.forms == forms {
+            return cached.aliases
+        }
+        var aliases: [String] = []
+        var seen = Set<String>()
+        for form in forms {
+            for alias in [form, canonicalAppKey(form)]
+            where seen.insert(alias).inserted {
+                aliases.append(alias)
+            }
+        }
+        if keyAliasCache.count > 1000 {
+            keyAliasCache.removeAll()
+        }
+        keyAliasCache[current] = (forms, aliases)
+        return aliases
+    }
+
+    /// Whether a stored key is one of these aliases, in
+    /// raw or canonical spelling.
+    private static func matchesAlias(_ storedKey: String,
+                                     aliases: Set<String>) -> Bool {
+        return aliases.contains(storedKey)
+            || aliases.contains(canonicalAppKey(storedKey))
+    }
+
     static func isShownDespiteHidden(host: TemporaryHost, app: TemporaryApp) -> Bool {
-        return shownHiddenKeys().contains(GPCatalog.appKey(host: host, app: app))
+        _ = shownHiddenKeys() // populate the match cache
+        let aliases = Set(keyAliases(host: host, app: app))
+        return !aliases.isDisjoint(with: shownHiddenMatchCache ?? [])
     }
 
     static func setShownDespiteHidden(_ shown: Bool, host: TemporaryHost, app: TemporaryApp) {
         var keys = shownHiddenKeys()
         let key = GPCatalog.appKey(host: host, app: app)
-        keys.removeAll { $0 == key }
+        // Round-32: drop every alias form, so toggling off
+        // a legacy-spelled entry cannot leave it behind.
+        let aliases = Set(keyAliases(host: host, app: app))
+        keys.removeAll { Self.matchesAlias($0, aliases: aliases) }
         if shown { keys.append(key) }
         // Bounded, keeping the most recent — the just-set key
         // was appended last, so the cap cannot evict it.
         keys = Array(keys.suffix(500))
         shownHiddenCache = keys
+        shownHiddenMatchCache = Set(keys + keys.map(canonicalAppKey))
         UserDefaults.standard.set(keys, forKey: shownHiddenKey)
     }
 
@@ -1288,8 +2023,14 @@ enum GPAppPrefs {
     /// catalog, then the known own-install classics its list
     /// misses. Exact/phrase matches only, like the catalog.
     static func isClassic(host: TemporaryHost, app: TemporaryApp) -> Bool {
-        if let override = classicOverrides()[GPCatalog.appKey(host: host, app: app)] {
-            return override
+        let overrides = classicOverrides()
+        let canonical = classicCanonicalCache ?? [:]
+        // Most specific alias first: a current-key override
+        // beats a legacy-spelled one for the same game,
+        // instead of dictionary order deciding.
+        for alias in keyAliases(host: host, app: app) {
+            if let value = overrides[alias] { return value }
+            if let value = canonical[alias] { return value }
         }
         if GPCatalog.info(for: app).isClassic { return true }
         let norm = GPCatalog.normalized(app.name ?? "")
@@ -1304,6 +2045,11 @@ enum GPAppPrefs {
     static func setClassicOverride(_ classic: Bool, host: TemporaryHost, app: TemporaryApp) {
         var overrides = classicOverrides()
         let key = GPCatalog.appKey(host: host, app: app)
+        // Round-32: migrate alias forms to the current key.
+        let aliases = Set(keyAliases(host: host, app: app))
+        overrides = overrides.filter {
+            !Self.matchesAlias($0.key, aliases: aliases)
+        }
         overrides[key] = classic
         if overrides.count > 500 {
             // Round-31: dictionary order is arbitrary, so
@@ -1317,6 +2063,7 @@ enum GPAppPrefs {
             overrides = kept
         }
         classicOverrideCache = overrides
+        rebuildClassicCanonicalCache(overrides)
         UserDefaults.standard.set(overrides, forKey: classicOverrideKey)
     }
 }

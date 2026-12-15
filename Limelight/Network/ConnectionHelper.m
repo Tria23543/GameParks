@@ -27,7 +27,22 @@
     // to the deadline is not retried at all: a host that
     // trickled for 45 s will trickle again, and the next
     // user-triggered fetch is the retry.
+    // Review-32: the fit check reserved only the 45 s
+    // transfer deadline, but an attempt's real worst case
+    // is longer: the HTTPS-port lookup inside
+    // newAppListRequest (normal-timeout serverinfo, 5 s
+    // idle + 3 s overall = 8 s, repeated on every attempt
+    // while it keeps failing) and the XML parse inside
+    // executeRequestSynchronously after the transfer
+    // deadline stops applying. A retry starting with 45 s
+    // of budget left could therefore hold the pause ~13 s
+    // past the budget. The reserve below is the full
+    // attempt: lookup + transfer + parse allowance, and
+    // the backoff sleep is charged against it too.
     static const NSTimeInterval GPAppListRetryBudgetSeconds = 90;
+    static const NSTimeInterval GPAppListAttemptWorstSeconds =
+        8 /* HTTPS-port lookup */ + 45 /* transfer deadline */
+        + 5 /* XML parse allowance */;
     NSTimeInterval budgetStart =
         [NSProcessInfo processInfo].systemUptime;
 
@@ -76,24 +91,28 @@
             // Review-31: deadline failure (the attempt ran
             // ~the 45 s overall deadline): no further retry,
             // however transient the code. And no retry
-            // STARTS unless a full deadline attempt still
+            // STARTS unless a full worst-case attempt still
             // fits the budget — starting one at 59 s would
             // hold the discovery pause to ~104 s.
+            // Review-32: attemptSeconds already includes
+            // the lookup and parse (request creation and
+            // populate both run inside its window), and
+            // the fit reserve is the full attempt worst
+            // case plus the backoff sleep, not 45 s flat.
             NSTimeInterval elapsed =
                 [NSProcessInfo processInfo].systemUptime - budgetStart;
-            if (!transient || i == 4
-                || attemptSeconds >= 40
-                || elapsed + 45 >= GPAppListRetryBudgetSeconds) {
-                break;
-            }
             // 429 (host busy/rate-limiting) and the empty-list
             // 502 (host still coming up) back off 1s, 2s, 3s,
             // 3s instead of hammering every second; every
             // other transient keeps the existing flat 1s.
-            // The sleep never runs past the budget.
             NSTimeInterval delay = (status == 429 || emptyAppList)
                 ? MIN(i + 1, 3) : 1;
-            delay = MIN(delay, GPAppListRetryBudgetSeconds - elapsed);
+            if (!transient || i == 4
+                || attemptSeconds >= 40
+                || elapsed + delay + GPAppListAttemptWorstSeconds
+                    >= GPAppListRetryBudgetSeconds) {
+                break;
+            }
             if (delay > 0) {
                 [NSThread sleepForTimeInterval:delay];
             }

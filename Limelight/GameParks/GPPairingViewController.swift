@@ -104,6 +104,16 @@ final class GPPairingViewController: UIViewController {
         card.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(card)
 
+        // Round-32: VoiceOver stays inside the pairing
+        // card (it could wander to the screen behind this
+        // over-full-screen sheet), the spinner is not an
+        // unlabelled element, and the buttons say what
+        // they close/cancel/retry.
+        view.accessibilityViewIsModal = true
+        spinner.isAccessibilityElement = false
+        cancelButton.accessibilityLabel = "Cancel pairing"
+        closeButton.accessibilityLabel = "Close pairing"
+        tryAgainButton.accessibilityLabel = "Try pairing again"
         titleLabel.text = "Pairing with \(host.gpDisplayName(fallback: "your PC"))"
         messageLabel.text = "Contacting your PC…"
         messageLabel.textAlignment = .center
@@ -365,7 +375,17 @@ final class GPPairingViewController: UIViewController {
         spinner.stopAnimating()
         spinner.isHidden = true
         pinLabel.text = pin
+        // Round-32: speak the PIN digit by digit — as a
+        // number VoiceOver read "1234" as one thousand
+        // two hundred thirty-four.
+        let spokenPIN = pin.map(String.init).joined(separator: " ")
+        pinLabel.accessibilityLabel = "PIN \(spokenPIN)"
         pinLabel.isHidden = false
+        if UIAccessibility.isVoiceOverRunning {
+            UIAccessibility.post(
+                notification: .announcement,
+                argument: "Pairing PIN \(spokenPIN). Enter it on your PC's Sunshine PIN page.")
+        }
         tryAgainButton.isHidden = true
         // Round-30: name the actual Sunshine PIN address.
         // Web UI port is httpsPort + 6 (47984 -> 47990).
@@ -378,6 +398,11 @@ final class GPPairingViewController: UIViewController {
             self.pinLabel.isHidden = true
             self.messageLabel.text = "No response from the PC — check the PIN was accepted, then try again."
             self.tryAgainButton.isHidden = false
+            if UIAccessibility.isVoiceOverRunning {
+                UIAccessibility.post(
+                    notification: .announcement,
+                    argument: "No response from the PC. Check the PIN was accepted, then try again.")
+            }
         }
         pinTimeoutWorkItem = workItem
         DispatchQueue.main.asyncAfter(deadline: .now() + 120, execute: workItem)
@@ -471,6 +496,13 @@ final class GPPairingViewController: UIViewController {
         } else {
             titleLabel.text = "Pairing failed"
             messageLabel.text = message ?? "Pairing did not complete. Check the PC is on and Sunshine is running, then try again."
+        }
+        // Round-32: the result replaces the card content
+        // without a screen change — announce it.
+        if UIAccessibility.isVoiceOverRunning {
+            UIAccessibility.post(
+                notification: .announcement,
+                argument: "\(titleLabel.text ?? ""). \(messageLabel.text ?? "")")
         }
     }
 

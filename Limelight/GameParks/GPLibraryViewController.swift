@@ -27,6 +27,9 @@ final class GPLibraryViewController: GPBaseViewController {
     private var renderingHost: TemporaryHost?
     /// A-73: pending debounced search rebuild.
     private var searchWorkItem: DispatchWorkItem?
+    /// Round-32: the Hidden section's header, so the
+    /// hidden-apps route can scroll to it.
+    private weak var hiddenSectionHeader: UIView?
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -579,6 +582,18 @@ final class GPLibraryViewController: GPBaseViewController {
             ? " + Desktop" : ""
         subtitleLabel.text = "\(host.gpDisplayName(fallback: "Your PC")) · \(countText)\(desktopText)"
 
+        // Round-32: failure with a cached list must be
+        // visible, not silently stale (see Home).
+        if let error = session.appListError(for: host) {
+            let message = GPMessageView()
+            message.configure(
+                title: "Couldn't refresh your games",
+                message: "\(error) Showing the last list GameParks loaded.",
+                actionTitle: "Try again")
+            message.actionButton.addTarget(self, action: #selector(retryAppList), for: .touchUpInside)
+            dynamicStack.addArrangedSubview(message)
+        }
+
         var apps = allApps
         switch filter {
         case .all:
@@ -643,9 +658,11 @@ final class GPLibraryViewController: GPBaseViewController {
     private func addHiddenHint(hiddenApps: [TemporaryApp]) {
         guard !hiddenApps.isEmpty else { return }
         let count = hiddenApps.count
+        // Round-32: honest copy — the route goes to the
+        // Hidden section; it does not unhide the apps.
         let button = gpSecondaryButton(
-            count == 1 ? "1 app hidden by Sunshine — show it"
-                : "\(count) apps hidden by Sunshine — show them")
+            count == 1 ? "1 app hidden by Sunshine — go to the Hidden section"
+                : "\(count) apps hidden by Sunshine — go to the Hidden section")
         button.addTarget(self, action: #selector(showHiddenTapped), for: .touchUpInside)
         dynamicStack.addArrangedSubview(button)
     }
@@ -657,15 +674,41 @@ final class GPLibraryViewController: GPBaseViewController {
         filter = .all
         refreshChips()
         performContentRebuild()
+        // Round-32: land ON the Hidden section — clearing
+        // the search/filter rebuilt the full list with the
+        // section far below the fold and no scroll to it.
+        // Deferred one run-loop turn: performContentRebuild's
+        // own deferred offset re-clamp would otherwise snap
+        // the scroll straight back to the old offset.
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.view.layoutIfNeeded()
+            if let header = self.hiddenSectionHeader {
+                let frame = header.convert(header.bounds,
+                                           to: self.scrollView)
+                self.scrollView.scrollRectToVisible(frame,
+                                                    animated: true)
+                if UIAccessibility.isVoiceOverRunning {
+                    UIAccessibility.post(
+                        notification: .layoutChanged,
+                        argument: header)
+                }
+            }
+        }
     }
 
     /// Round-30: Sunshine-hidden apps get an unhide route —
     /// show them in GameParks without touching Sunshine.
     private func addHiddenSection(host: TemporaryHost, hiddenApps: [TemporaryApp]) {
         guard !hiddenApps.isEmpty else { return }
-        dynamicStack.addArrangedSubview(gpSectionHeader(
+        let header = gpSectionHeader(
             "Hidden by Sunshine",
-            subtitle: "Turn one on to show it in GameParks"))
+            subtitle: "Turn one on to show it in GameParks")
+        header.isAccessibilityElement = true
+        header.accessibilityTraits = [.header]
+        header.accessibilityLabel = "Hidden by Sunshine"
+        hiddenSectionHeader = header
+        dynamicStack.addArrangedSubview(header)
         for app in hiddenApps {
             let row = GPSwitchRow()
             row.titleLabel.text = app.gpDisplayName()

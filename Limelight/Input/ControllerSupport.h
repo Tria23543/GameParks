@@ -141,6 +141,9 @@
 // before sending, so input in the timer-lag window in
 // either direction (panel just presented / just
 // dismissed) is classified against the real modal state.
+// Review-32: registering AND clearing (handler nil) are
+// both owner-checked — a superseded stream's teardown
+// cannot nil the successor's probe.
 + (void)gpSetModalRefreshHandler:(void (^ _Nullable)(void))handler
                            owner:(id)owner;
 + (void)gpRefreshModalSuspension;

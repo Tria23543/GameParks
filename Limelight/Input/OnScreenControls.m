@@ -108,7 +108,19 @@
     NSMutableArray* _gpParkedLsTouches;
     NSMutableArray* _gpParkedRsTouches;
     NSMutableArray* _gpParkedDpadTouches;
+    // Review-32: ABXY fingers parked by a slot takeover.
+    // Their eligibility for slide-transfer must survive
+    // sliding OFF the cluster (flag -> 0, entry removed
+    // from _gpTouchFlags) so sliding back on re-engages;
+    // keying re-evaluation off the current flag alone
+    // made slide-off permanent until lift.
+    NSMutableSet* _gpParkedAbxyTouches;
     int _gpPulseFlags;
+    // Review-32: sides whose stick visual is currently
+    // in the pulse state (LS/RS label, green ring, sink),
+    // so invalidation restores exactly those visuals
+    // even after the level/layout changed under them.
+    int _gpPulseVisualFlags;
     BOOL _gpClearedSendOwed; // Review-19 A1
 }
 
@@ -164,6 +176,7 @@ static float L3_Y;
     _gpParkedLsTouches = [NSMutableArray array];
     _gpParkedRsTouches = [NSMutableArray array];
     _gpParkedDpadTouches = [NSMutableArray array];
+    _gpParkedAbxyTouches = [NSMutableSet set];
     _swapABXY = streamConfig.swapABXYButtons;
     
     _iPad = ([UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPad);
@@ -266,6 +279,7 @@ static float L3_Y;
         [_gpParkedLsTouches removeAllObjects];
         [_gpParkedRsTouches removeAllObjects];
         [_gpParkedDpadTouches removeAllObjects];
+        [_gpParkedAbxyTouches removeAllObjects]; // Review-32
         _gpPulseFlags = 0;
         // Review-31: latch dies with Off even when the
         // rebuild below is visibility-gated.
@@ -301,12 +315,32 @@ static float L3_Y;
     }
 }
 
+// Review-32: restore one stick's pulse visual (normal
+// L/R artwork, no ring, no sink) if that side is
+// actually showing it. Invalidation used to clear only
+// the flag and bump the generation, so the stale timer
+// no-opped and the LS/RS label + green ring + scale
+// stayed stuck after suspension/teardown/disable.
+- (void) gpRestorePulseVisual:(BOOL)left {
+    int flag = left ? LS_CLK_FLAG : RS_CLK_FLAG;
+    if (!(_gpPulseVisualFlags & flag)) {
+        return;
+    }
+    _gpPulseVisualFlags &= ~flag;
+    CALayer* stick = left ? _leftStick : _rightStick;
+    stick.contents = (id) [UIImage imageNamed:(left ? @"GpFrostStickL" : @"GpFrostStickR")].CGImage;
+    stick.borderWidth = 0.0f;
+    stick.transform = CATransform3DIdentity;
+}
+
 // Review-13 A6: bump both pulse generations so any pending
 // dispatch_after pulse no-ops instead of clearing/sending
 // after teardown or disable.
 - (void) gpInvalidatePulseTimers {
     _gpPulseGenerationL++;
     _gpPulseGenerationR++;
+    [self gpRestorePulseVisual:YES]; // Review-32
+    [self gpRestorePulseVisual:NO];
     if (_gpPulseFlags != 0) {
         _gpPulseFlags = 0;
         [self gpRecomputeButtonFlags];
@@ -480,6 +514,13 @@ static float L3_Y;
     _rightStick.borderWidth = 0.0f;
     _leftStick.transform = CATransform3DIdentity;
     _rightStick.transform = CATransform3DIdentity;
+    // Review-32: pulse artwork dies with the rebuild too
+    // (drawSticks below repaints for the new layout; a
+    // level that hides the sticks must not keep LS/RS
+    // artwork for the next show).
+    [self gpRestorePulseVisual:YES];
+    [self gpRestorePulseVisual:NO];
+    [_gpParkedAbxyTouches removeAllObjects];
     // v2.28: pressed-state dimming never carries across a layout
     // or level change.
     for (CALayer* layer in @[_aButton, _bButton, _xButton, _yButton,
@@ -1192,6 +1233,7 @@ static float L3_Y;
     stick.borderColor = [UIColor colorWithRed:60.f/255 green:220.f/255 blue:90.f/255 alpha:1.f].CGColor;
     stick.borderWidth = 3.0f;
     stick.transform = CATransform3DMakeScale(0.92f, 0.92f, 1.0f);
+    _gpPulseVisualFlags |= flag; // Review-32
     NSUInteger generation = left ? ++_gpPulseGenerationL : ++_gpPulseGenerationR;
     ControllerSupport* support = _controllerSupport;
     Controller* controller = _controller;
@@ -1214,9 +1256,7 @@ static float L3_Y;
         if ([GPInputGate gpIsOwner:support]) {
             [support updateFinished:controller];
         }
-        stick.contents = (id) [UIImage imageNamed:(left ? @"GpFrostStickL" : @"GpFrostStickR")].CGImage;
-        stick.borderWidth = 0.0f;
-        stick.transform = CATransform3DIdentity;
+        [self gpRestorePulseVisual:left]; // Review-32
     });
 }
 
@@ -1247,6 +1287,50 @@ static float L3_Y;
         [_deadTouches addObject:*slot];
     }
     *slot = touch;
+}
+
+// Review-32: ABXY slot claim — the displaced finger is
+// parked but keeps slide-transfer eligibility (see
+// _gpParkedAbxyTouches), including slide off/back on.
+- (void)gpClaimAbxySlot:(UITouch* __strong *)slot touch:(UITouch*)touch {
+    if (*slot != nil && *slot != touch) {
+        [_gpParkedAbxyTouches addObject:*slot];
+    }
+    [_gpParkedAbxyTouches removeObject:touch];
+    [self gpClaimSlot:slot touch:touch];
+}
+
+// Review-32: ABXY flag at a location, shared by the
+// live and parked slide-transfer paths so they can
+// never disagree about the cluster geometry.
+- (int)gpAbxyFlagAtLocation:(CGPoint)loc {
+    if ([self gpFrosted]) {
+        if (_frostAbxyBg.superlayer != nil
+            && hypotf(loc.x - BUTTON_CENTER_X,
+                      loc.y - BUTTON_CENTER_Y) < 76) {
+            CALayer* layer = [self gpNearestLayer:
+                @[_aButton, _bButton, _xButton, _yButton]
+                point:loc];
+            return (layer == _aButton) ? A_FLAG
+                : (layer == _bButton) ? B_FLAG
+                : (layer == _xButton) ? X_FLAG : Y_FLAG;
+        }
+        return 0;
+    }
+    if (_aButton.superlayer != nil
+        && [_aButton.presentationLayer hitTest:loc]) {
+        return A_FLAG;
+    } else if (_bButton.superlayer != nil
+               && [_bButton.presentationLayer hitTest:loc]) {
+        return B_FLAG;
+    } else if (_xButton.superlayer != nil
+               && [_xButton.presentationLayer hitTest:loc]) {
+        return X_FLAG;
+    } else if (_yButton.superlayer != nil
+               && [_yButton.presentationLayer hitTest:loc]) {
+        return Y_FLAG;
+    }
+    return 0;
 }
 
 // Review-14 A-F5: d-pad takeover clears the previous finger's
@@ -1327,10 +1411,10 @@ static float L3_Y;
                    (layer == _xButton) ? X_FLAG : Y_FLAG;
         [self gpTouchFlag:touch flag:flag];
         [self gpSetPressed:layer pressed:YES];
-        if (layer == _aButton) [self gpClaimSlot:&_aTouch touch:touch];
-        else if (layer == _bButton) [self gpClaimSlot:&_bTouch touch:touch];
-        else if (layer == _xButton) [self gpClaimSlot:&_xTouch touch:touch];
-        else [self gpClaimSlot:&_yTouch touch:touch];
+        if (layer == _aButton) [self gpClaimAbxySlot:&_aTouch touch:touch];
+        else if (layer == _bButton) [self gpClaimAbxySlot:&_bTouch touch:touch];
+        else if (layer == _xButton) [self gpClaimAbxySlot:&_xTouch touch:touch];
+        else [self gpClaimAbxySlot:&_yTouch touch:touch];
         return YES;
     }
     if (_frostDpadBg.superlayer != nil &&
@@ -1459,34 +1543,8 @@ static float L3_Y;
             // flags aggregate per touch, and lift clears
             // whatever flag the touch currently carries).
             // Sliding off the cluster clears the flag;
-            // sliding back on re-engages. Frosted uses the
-            // cluster circle + nearest centre, other
-            // layouts hit-test the drawn layers.
-            int gpFlag = 0;
-            if ([self gpFrosted]) {
-                if (_frostAbxyBg.superlayer != nil
-                    && hypotf(touchLocation.x - BUTTON_CENTER_X,
-                              touchLocation.y - BUTTON_CENTER_Y) < 76) {
-                    CALayer* layer = [self gpNearestLayer:
-                        @[_aButton, _bButton, _xButton, _yButton]
-                        point:touchLocation];
-                    gpFlag = (layer == _aButton) ? A_FLAG
-                        : (layer == _bButton) ? B_FLAG
-                        : (layer == _xButton) ? X_FLAG : Y_FLAG;
-                }
-            } else if (_aButton.superlayer != nil
-                       && [_aButton.presentationLayer hitTest:touchLocation]) {
-                gpFlag = A_FLAG;
-            } else if (_bButton.superlayer != nil
-                       && [_bButton.presentationLayer hitTest:touchLocation]) {
-                gpFlag = B_FLAG;
-            } else if (_xButton.superlayer != nil
-                       && [_xButton.presentationLayer hitTest:touchLocation]) {
-                gpFlag = X_FLAG;
-            } else if (_yButton.superlayer != nil
-                       && [_yButton.presentationLayer hitTest:touchLocation]) {
-                gpFlag = Y_FLAG;
-            }
+            // sliding back on re-engages.
+            int gpFlag = [self gpAbxyFlagAtLocation:touchLocation];
             [self gpTouchFlag:touch flag:gpFlag];
             updated = true;
             buttonTouch = true;
@@ -1508,43 +1566,24 @@ static float L3_Y;
             buttonTouch = true;
         }
         else if ([_deadTouches containsObject:touch]) {
-            // Review-31: a finger parked by an ABXY slot
-            // takeover kept its (possibly slide-transferred)
-            // flag frozen — sliding off the cluster while
-            // parked left the button stuck down until lift.
-            // Re-evaluate its transfer like a live ABXY
-            // finger. Other parked flags are held buttons
-            // and stay until lift/resume.
+            // Review-31/32: a finger parked by an ABXY
+            // slot takeover re-evaluates its slide-transfer
+            // like a live ABXY finger — including sliding
+            // off the cluster (flag clears) and back on
+            // (re-engages). Eligibility is the parked set,
+            // not the current flag: sliding off removes
+            // the flag entry, and keying off it made
+            // slide-off permanent until lift. Other parked
+            // flags are held buttons and stay until
+            // lift/resume.
             NSValue *gpKey = [NSValue valueWithPointer:
                 (__bridge const void *)touch];
             int gpParkedFlag = [_gpTouchFlags[gpKey] intValue];
-            if (gpParkedFlag & (A_FLAG | B_FLAG | X_FLAG | Y_FLAG)) {
-                int gpFlag = 0;
-                if ([self gpFrosted]) {
-                    if (_frostAbxyBg.superlayer != nil
-                        && hypotf(touchLocation.x - BUTTON_CENTER_X,
-                                  touchLocation.y - BUTTON_CENTER_Y) < 76) {
-                        CALayer* layer = [self gpNearestLayer:
-                            @[_aButton, _bButton, _xButton, _yButton]
-                            point:touchLocation];
-                        gpFlag = (layer == _aButton) ? A_FLAG
-                            : (layer == _bButton) ? B_FLAG
-                            : (layer == _xButton) ? X_FLAG : Y_FLAG;
-                    }
-                } else if (_aButton.superlayer != nil
-                           && [_aButton.presentationLayer hitTest:touchLocation]) {
-                    gpFlag = A_FLAG;
-                } else if (_bButton.superlayer != nil
-                           && [_bButton.presentationLayer hitTest:touchLocation]) {
-                    gpFlag = B_FLAG;
-                } else if (_xButton.superlayer != nil
-                           && [_xButton.presentationLayer hitTest:touchLocation]) {
-                    gpFlag = X_FLAG;
-                } else if (_yButton.superlayer != nil
-                           && [_yButton.presentationLayer hitTest:touchLocation]) {
-                    gpFlag = Y_FLAG;
-                }
-                [self gpTouchFlag:touch flag:gpFlag];
+            if ([_gpParkedAbxyTouches containsObject:touch]
+                || (gpParkedFlag & (A_FLAG | B_FLAG | X_FLAG | Y_FLAG))) {
+                [_gpParkedAbxyTouches addObject:touch];
+                [self gpTouchFlag:touch
+                    flag:[self gpAbxyFlagAtLocation:touchLocation]];
             }
             updated = true;
         }
@@ -1572,22 +1611,22 @@ static float L3_Y;
         } else if (_aButton.superlayer != nil && [_aButton.presentationLayer hitTest:touchLocation]) {
             [self gpTouchFlag:touch flag:A_FLAG];
             [self gpSetPressed:_aButton pressed:YES];
-            [self gpClaimSlot:&_aTouch touch:touch];
+            [self gpClaimAbxySlot:&_aTouch touch:touch];
             touchUpdated = true;
         } else if (_bButton.superlayer != nil && [_bButton.presentationLayer hitTest:touchLocation]) {
             [self gpTouchFlag:touch flag:B_FLAG];
             [self gpSetPressed:_bButton pressed:YES];
-            [self gpClaimSlot:&_bTouch touch:touch];
+            [self gpClaimAbxySlot:&_bTouch touch:touch];
             touchUpdated = true;
         } else if (_xButton.superlayer != nil && [_xButton.presentationLayer hitTest:touchLocation]) {
             [self gpTouchFlag:touch flag:X_FLAG];
             [self gpSetPressed:_xButton pressed:YES];
-            [self gpClaimSlot:&_xTouch touch:touch];
+            [self gpClaimAbxySlot:&_xTouch touch:touch];
             touchUpdated = true;
         } else if (_yButton.superlayer != nil && [_yButton.presentationLayer hitTest:touchLocation]) {
             [self gpTouchFlag:touch flag:Y_FLAG];
             [self gpSetPressed:_yButton pressed:YES];
-            [self gpClaimSlot:&_yTouch touch:touch];
+            [self gpClaimAbxySlot:&_yTouch touch:touch];
             touchUpdated = true;
         } else if (_upButton.superlayer != nil && [_upButton.presentationLayer hitTest:touchLocation]) {
             [self gpTouchFlag:touch flag:UP_FLAG];
@@ -1867,6 +1906,7 @@ static float L3_Y;
             [_gpParkedLsTouches removeObject:touch];
             [_gpParkedRsTouches removeObject:touch];
             [_gpParkedDpadTouches removeObject:touch];
+            [_gpParkedAbxyTouches removeObject:touch]; // Review-32
             [self gpClearTouch:touch]; // Review-14 A-F7 parked finger
             updated = true;
         }
