@@ -875,6 +875,10 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
     [_streamView setOnScreenControlsOpacityPercent:percent];
 }
 
+- (void)streamPanelDidChangeControllerSize:(double)percent {
+    [_streamView setOnScreenControlsSizePercent:percent];
+}
+
 - (void)streamPanelRequestsKeyboard {
     // The panel has dismissed itself; open the keyboard over the
     // stream — the same one the ⌨ pill and the three-finger tap

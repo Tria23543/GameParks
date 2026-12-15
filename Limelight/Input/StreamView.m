@@ -846,6 +846,9 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
     CGFloat gpOpacity = [gpDefaults objectForKey:@"GPControllerOpacity"] != nil
         ? [gpDefaults doubleForKey:@"GPControllerOpacity"] : 70.0;
     [onScreenControls setControlsOpacityPercent:MIN(MAX(gpOpacity, 20.0), 100.0)];
+    CGFloat gpSize = [gpDefaults objectForKey:@"GPControllerSize"] != nil
+        ? [gpDefaults doubleForKey:@"GPControllerSize"] : 100.0;
+    [onScreenControls setControlsSizePercent:MIN(MAX(gpSize, 70.0), 130.0)];
     OnScreenControlsLevel level = (OnScreenControlsLevel)[settings.onscreenControls integerValue];
     if (settings.absoluteTouchMode) {
         Log(LOG_I, @"On-screen controls disabled in absolute touch mode");
@@ -989,6 +992,12 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
 - (void) setOnScreenControlsOpacityPercent:(CGFloat)percent {
 #if !TARGET_OS_TV
     [onScreenControls setControlsOpacityPercent:percent];
+#endif
+}
+
+- (void) setOnScreenControlsSizePercent:(CGFloat)percent {
+#if !TARGET_OS_TV
+    [onScreenControls setControlsSizePercent:percent];
 #endif
 }
 

@@ -333,6 +333,16 @@ enum GPSettingsStore {
         set { UserDefaults.standard.set(min(max(newValue, 20), 100), forKey: "GPControllerOpacity") }
     }
 
+    /// v2.59: on-screen controller size, percent 70-130.
+    /// 100 is the shipped layout exactly.
+    static var controllerSizePercent: Double {
+        get {
+            guard UserDefaults.standard.object(forKey: "GPControllerSize") != nil else { return 100 }
+            return min(max(UserDefaults.standard.double(forKey: "GPControllerSize"), 70), 130)
+        }
+        set { UserDefaults.standard.set(min(max(newValue, 70), 130), forKey: "GPControllerSize") }
+    }
+
     /// v2.59: the top stream buttons (menu / keyboard / End
     /// Stream) hidden behind the arrow tab. Persisted so the
     /// choice survives streams; the arrow itself always shows.
@@ -627,6 +637,9 @@ final class GPSettingsViewController: GPBaseViewController {
         // menu offers, writing the same store value.
         dynamicStack.addArrangedSubview(gpControllerOpacityCard { percent in
             GPSettingsStore.controllerOpacityPercent = percent
+        })
+        dynamicStack.addArrangedSubview(gpControllerSizeCard { percent in
+            GPSettingsStore.controllerSizePercent = percent
         })
 
         let statsRow = GPSwitchRow()
@@ -1115,6 +1128,7 @@ func gpSegmented(items: [String]) -> UISegmentedControl {    let segmented = GPG
     func streamPanelRequestsStreamRestart() -> Bool
     func streamPanelDidChangeControllerLayout(_ layout: Int)
     func streamPanelDidChangeControllerOpacity(_ percent: Double)
+    func streamPanelDidChangeControllerSize(_ percent: Double)
     func streamPanelRequestsKeyboard()
     func streamPanelRequestsPaste()
 }
@@ -1275,6 +1289,10 @@ final class GPStreamPanelViewController: UIViewController {
         stack.addArrangedSubview(gpControllerOpacityCard { [weak self] percent in
             GPSettingsStore.controllerOpacityPercent = percent
             self?.delegate?.streamPanelDidChangeControllerOpacity(percent)
+        })
+        stack.addArrangedSubview(gpControllerSizeCard { [weak self] percent in
+            GPSettingsStore.controllerSizePercent = percent
+            self?.delegate?.streamPanelDidChangeControllerSize(percent)
         })
 
         // Typing (v2.18): the iPhone keyboard over the stream —
@@ -1571,19 +1589,19 @@ func gpStreamPanelCard(title: String, control: UIView) -> UIView {
 }
 
 
-/// v2.59: the controller-opacity slider card, shared by
-/// Settings and the stream menu so both show and write the
-/// same value. 70% is the shipped look; higher strengthens
-/// the translucent artwork, lower fades it.
-func gpControllerOpacityCard(onChange: @escaping (Double) -> Void) -> UIView {
+/// v2.59: a titled percent-slider card, shared by Settings
+/// and the stream menu so both show and write the same value.
+func gpPercentSliderCard(title: String, subtitle: String,
+                         minimum: Float, maximum: Float, value: Double,
+                         onChange: @escaping (Double) -> Void) -> UIView {
     let card = UIView()
     card.backgroundColor = GPColor.panelRaised
     card.layer.cornerRadius = 16
-    let valueLabel = gpLabel("\(Int(GPSettingsStore.controllerOpacityPercent.rounded()))%",
+    let valueLabel = gpLabel("\(Int(value.rounded()))%",
                              font: GPFont.body(15, weight: .semibold),
                              color: GPColor.textPrimary, lines: 1)
     let titleRow = UIStackView(arrangedSubviews: [
-        gpLabel("Controller opacity", font: GPFont.body(16, weight: .semibold),
+        gpLabel(title, font: GPFont.body(16, weight: .semibold),
                 color: GPColor.textPrimary, lines: 1),
         valueLabel,
     ])
@@ -1591,19 +1609,19 @@ func gpControllerOpacityCard(onChange: @escaping (Double) -> Void) -> UIView {
     titleRow.alignment = .center
     titleRow.spacing = 10
     let slider = GPOpacitySlider()
-    slider.minimumValue = 20
-    slider.maximumValue = 100
-    slider.value = Float(GPSettingsStore.controllerOpacityPercent)
+    slider.minimumValue = minimum
+    slider.maximumValue = maximum
+    slider.value = Float(value)
     slider.minimumTrackTintColor = GPColor.accent
-    slider.accessibilityLabel = "Controller opacity"
+    slider.accessibilityLabel = title
     slider.onChange = { percent in
         valueLabel.text = "\(Int(percent.rounded()))%"
         onChange(percent)
     }
     let stack = UIStackView(arrangedSubviews: [
         titleRow,
-        gpLabel("70% is the current look — higher makes the controller stronger over the game, lower makes it fainter.",
-                font: GPFont.body(13), color: GPColor.textSecondary, lines: 0),
+        gpLabel(subtitle, font: GPFont.body(13),
+                color: GPColor.textSecondary, lines: 0),
         slider,
     ])
     stack.axis = .vertical
@@ -1618,6 +1636,27 @@ func gpControllerOpacityCard(onChange: @escaping (Double) -> Void) -> UIView {
         slider.heightAnchor.constraint(equalToConstant: 36),
     ])
     return card
+}
+
+/// Controller opacity: 70% is the shipped look; higher
+/// strengthens the translucent artwork, lower fades it.
+func gpControllerOpacityCard(onChange: @escaping (Double) -> Void) -> UIView {
+    gpPercentSliderCard(
+        title: "Controller opacity",
+        subtitle: "70% is the current look — higher makes the controller stronger over the game, lower makes it fainter.",
+        minimum: 20, maximum: 100,
+        value: GPSettingsStore.controllerOpacityPercent,
+        onChange: onChange)
+}
+
+/// Controller size: 100% is the shipped layout exactly.
+func gpControllerSizeCard(onChange: @escaping (Double) -> Void) -> UIView {
+    gpPercentSliderCard(
+        title: "Controller size",
+        subtitle: "100% is the current size — higher makes every button and stick bigger, lower makes them smaller.",
+        minimum: 70, maximum: 130,
+        value: GPSettingsStore.controllerSizePercent,
+        onChange: onChange)
 }
 
 /// UISlider with a closure, so the shared card above needs

@@ -51,6 +51,7 @@
 // GameParks v2.59: controller opacity percent (20-100, 70 =
 // shipped look), applied live from the stream menu.
 - (void) setOnScreenControlsOpacityPercent:(CGFloat)percent;
+- (void) setOnScreenControlsSizePercent:(CGFloat)percent;
 - (OnScreenControlsLevel) getCurrentOscState;
 
 // GameParks: re-apply the on-screen-controls level from the current

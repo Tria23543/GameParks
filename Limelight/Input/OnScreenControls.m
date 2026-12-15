@@ -15,6 +15,13 @@
 @interface OnScreenControls ()
 - (BOOL)handleTouchUpEvent:(NSSet*)touches cancelled:(BOOL)cancelled;
 - (void)gpClaimSlot:(UITouch* __strong *)slot touch:(UITouch*)touch;
+// v2.59 forward declarations (defined below, used above).
+- (float)gpBaseOpacity;
+- (float)gpEffectiveSizeScale;
+- (void)gpApplyOpacity;
+- (void)gpApplySizeTransforms;
+- (NSArray<CALayer*>*)gpAllControlLayers;
+- (BOOL)gpFrosted;
 @end
 
 #define UPDATE_BUTTON(x, y) (buttonFlags = \
@@ -127,6 +134,8 @@
     // control layer, keyed by the control layer itself).
     float _gpOpacityPercent;
     NSMutableDictionary<NSValue *, CALayer *> *_gpOpacityTwins;
+    float _gpSizePercent; // v2.59, 100 = shipped layout
+    float _gpStickOuterBase; // unscaled stick outer size
 }
 
 static const float EDGE_WIDTH = .05;
@@ -184,6 +193,7 @@ static float L3_Y;
     _gpParkedAbxyTouches = [NSMutableSet set];
     _swapABXY = streamConfig.swapABXYButtons;
     _gpOpacityPercent = 70.0f; // v2.59: shipped look
+    _gpSizePercent = 100.0f;
     _gpOpacityTwins = [NSMutableDictionary dictionary];
     
     _iPad = ([UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPad);
@@ -469,11 +479,78 @@ static float L3_Y;
         _r2Button.opacity = base * (rightTrigger ? 0.55f : 1.0f);
         [CATransaction commit];
     }
+    [self gpApplySizeTransforms];
 }
 
 - (void) setControlsOpacityPercent:(CGFloat)percent {
     _gpOpacityPercent = MIN(MAX((float)percent, 20.0f), 100.0f);
     [self gpApplyOpacity];
+}
+
+// GameParks v2.59: controller size. Each control layer scales
+// around its own centre (anchor 0.5,0.5) via transform, so
+// centres/positions never move; cluster members (ABXY,
+// D-pad, BACK/X/START) also translate away from their cluster
+// centre by (scale-1) so the cluster grows as a unit instead
+// of its buttons merely overlapping more. Hit-testing matches
+// the visuals: presentationLayer hit-tests include the
+// transform, nearest-centre logic is centre-based (centres
+// unchanged), cluster radii and the stick drag radius scale
+// explicitly. On narrow screens the effective scale is
+// clamped so the shoulder pills/clusters cannot clip off the
+// edges into unreachable traps at 130%.
+- (float) gpEffectiveSizeScale {
+    float scale = MIN(MAX(_gpSizePercent, 70.0f), 130.0f) / 100.0f;
+    CGFloat width = _view.bounds.size.width;
+    if (width > 0 && width < 700) {
+        scale = MIN(scale, 1.15f);
+    } else if (width > 0 && width < 800) {
+        scale = MIN(scale, 1.22f);
+    }
+    return scale;
+}
+
+- (void) gpApplySizeTransforms {
+    float scale = [self gpEffectiveSizeScale];
+    if (_gpStickOuterBase > 0) {
+        STICK_OUTER_SIZE = _gpStickOuterBase * scale;
+    }
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    for (CALayer* layer in [self gpAllControlLayers]) {
+        float dx = 0, dy = 0;
+        float layerScale = scale;
+        if (layer == _aButton || layer == _bButton
+            || layer == _xButton || layer == _yButton) {
+            dx = (CGRectGetMidX(layer.frame) - BUTTON_CENTER_X) * (scale - 1.0f);
+            dy = (CGRectGetMidY(layer.frame) - BUTTON_CENTER_Y) * (scale - 1.0f);
+        } else if (layer == _upButton || layer == _downButton
+                   || layer == _leftButton || layer == _rightButton) {
+            dx = (CGRectGetMidX(layer.frame) - D_PAD_CENTER_X) * (scale - 1.0f);
+            dy = (CGRectGetMidY(layer.frame) - D_PAD_CENTER_Y) * (scale - 1.0f);
+        } else if ([self gpFrosted]
+                   && (layer == _selectButton || layer == _startButton
+                       || layer == _frostGuide)) {
+            float midX = (SELECT_X + START_X) / 2;
+            dx = (CGRectGetMidX(layer.frame) - midX) * (scale - 1.0f);
+            dy = (CGRectGetMidY(layer.frame) - SELECT_Y) * (scale - 1.0f);
+        }
+        // LS/RS pulse sink composes with size, never replaces it.
+        if (layer == _leftStick && (_gpPulseVisualFlags & LS_CLK_FLAG)) {
+            layerScale = scale * 0.92f;
+        } else if (layer == _rightStick && (_gpPulseVisualFlags & RS_CLK_FLAG)) {
+            layerScale = scale * 0.92f;
+        }
+        layer.transform = CATransform3DConcat(
+            CATransform3DMakeScale(layerScale, layerScale, 1.0f),
+            CATransform3DMakeTranslation(dx, dy, 0.0f));
+    }
+    [CATransaction commit];
+}
+
+- (void) setControlsSizePercent:(CGFloat)percent {
+    _gpSizePercent = MIN(MAX((float)percent, 70.0f), 130.0f);
+    [self gpApplyOpacity]; // applies opacity + size together
 }
 
 // GameParks v2.19: the Xbox arrangement, reorganised to the
@@ -1139,7 +1216,8 @@ static float L3_Y;
         _leftStick.borderWidth = 0.0f;
         _rightStick.borderWidth = 0.0f;
         STICK_INNER_SIZE = rightInner.size.width;
-        STICK_OUTER_SIZE = outer.size.width;
+        _gpStickOuterBase = outer.size.width;
+        STICK_OUTER_SIZE = _gpStickOuterBase * [self gpEffectiveSizeScale];
         return;
     }
     _leftStick.cornerRadius = 0.0f;
@@ -1169,7 +1247,8 @@ static float L3_Y;
     [_view.layer addSublayer:_rightStick];
     
     STICK_INNER_SIZE = rightStickImage.size.width;
-    STICK_OUTER_SIZE = rightStickBgImage.size.width;
+    _gpStickOuterBase = rightStickBgImage.size.width;
+    STICK_OUTER_SIZE = _gpStickOuterBase * [self gpEffectiveSizeScale];
 }
 
 - (void) drawL3R3 {
@@ -1347,7 +1426,8 @@ static float L3_Y;
     stick.contents = (id) [UIImage imageNamed:(left ? @"GpFrostStickLS" : @"GpFrostStickRS")].CGImage;
     stick.borderColor = [UIColor colorWithRed:60.f/255 green:220.f/255 blue:90.f/255 alpha:1.f].CGColor;
     stick.borderWidth = 3.0f;
-    stick.transform = CATransform3DMakeScale(0.92f, 0.92f, 1.0f);
+    float gpPulseScale = [self gpEffectiveSizeScale] * 0.92f;
+    stick.transform = CATransform3DMakeScale(gpPulseScale, gpPulseScale, 1.0f);
     _gpPulseVisualFlags |= flag; // Review-32
     [self gpApplyOpacity]; // v2.59: twin follows LS/RS artwork
     NSUInteger generation = left ? ++_gpPulseGenerationL : ++_gpPulseGenerationR;
@@ -1423,7 +1503,7 @@ static float L3_Y;
     if ([self gpFrosted]) {
         if (_frostAbxyBg.superlayer != nil
             && hypotf(loc.x - BUTTON_CENTER_X,
-                      loc.y - BUTTON_CENTER_Y) < 76) {
+                      loc.y - BUTTON_CENTER_Y) < 76 * [self gpEffectiveSizeScale]) {
             CALayer* layer = [self gpNearestLayer:
                 @[_aButton, _bButton, _xButton, _yButton]
                 point:loc];
@@ -1505,7 +1585,8 @@ static float L3_Y;
     float dx = loc.x - D_PAD_CENTER_X;
     float dy = loc.y - D_PAD_CENTER_Y;
     float radius = hypotf(dx, dy);
-    if (radius < 12 || radius >= 68) {
+    float gpScale = [self gpEffectiveSizeScale];
+    if (radius < 12 * gpScale || radius >= 68 * gpScale) {
         return 0;
     }
     int flags = 0;
@@ -1521,7 +1602,7 @@ static float L3_Y;
         return NO;
     }
     if (_frostAbxyBg.superlayer != nil &&
-        hypotf(loc.x - BUTTON_CENTER_X, loc.y - BUTTON_CENTER_Y) < 76) {
+        hypotf(loc.x - BUTTON_CENTER_X, loc.y - BUTTON_CENTER_Y) < 76 * [self gpEffectiveSizeScale]) {
         CALayer* layer = [self gpNearestLayer:@[_aButton, _bButton, _xButton, _yButton] point:loc];
         int flag = (layer == _aButton) ? A_FLAG : (layer == _bButton) ? B_FLAG :
                    (layer == _xButton) ? X_FLAG : Y_FLAG;
@@ -1534,7 +1615,7 @@ static float L3_Y;
         return YES;
     }
     if (_frostDpadBg.superlayer != nil &&
-        hypotf(loc.x - D_PAD_CENTER_X, loc.y - D_PAD_CENTER_Y) < 68) {
+        hypotf(loc.x - D_PAD_CENTER_X, loc.y - D_PAD_CENTER_Y) < 68 * [self gpEffectiveSizeScale]) {
         [self gpClaimDpadSlot:touch];
         [self gpTouchFlag:touch
                      flag:[self gpFrostedDpadFlagsAtLocation:loc]];
@@ -1963,7 +2044,7 @@ static float L3_Y;
             // under 250 ms) pulses LS; a drag never fires it.
             BOOL gpPulse = !cancelled && [self gpFrosted] && !_lsTapDragged && _lsTapStartDate != nil &&
                 [_lsTapStartDate timeIntervalSinceNow] * -1000.0 < 250 &&
-                hypotf(_lsTapStartPoint.x - LS_CENTER_X, _lsTapStartPoint.y - LS_CENTER_Y) < STICK_INNER_SIZE * 0.45f;
+                hypotf(_lsTapStartPoint.x - LS_CENTER_X, _lsTapStartPoint.y - LS_CENTER_Y) < STICK_INNER_SIZE * 0.45f * [self gpEffectiveSizeScale];
             _lsTapStartDate = nil;
             _lsTouch = nil;
             // Review-25: a parked finger still down resumes
@@ -1990,7 +2071,7 @@ static float L3_Y;
             r3TouchStart = cancelled ? nil : [NSDate date];
             BOOL gpPulse = !cancelled && [self gpFrosted] && !_rsTapDragged && _rsTapStartDate != nil &&
                 [_rsTapStartDate timeIntervalSinceNow] * -1000.0 < 250 &&
-                hypotf(_rsTapStartPoint.x - RS_CENTER_X, _rsTapStartPoint.y - RS_CENTER_Y) < STICK_INNER_SIZE * 0.45f;
+                hypotf(_rsTapStartPoint.x - RS_CENTER_X, _rsTapStartPoint.y - RS_CENTER_Y) < STICK_INNER_SIZE * 0.45f * [self gpEffectiveSizeScale];
             _rsTapStartDate = nil;
             _rsTouch = nil;
             // Review-25: parked-finger resume, as for LS.
@@ -2078,7 +2159,13 @@ static float L3_Y;
                                  _l1Button, _l2Button, _r1Button, _r2Button,
                                  _selectButton, _startButton]) {
             if (layer.superlayer != nil &&
-                CGRectContainsPoint(CGRectInset(layer.frame, -DEAD_ZONE_PADDING, -DEAD_ZONE_PADDING), loc)) {
+                CGRectContainsPoint(CGRectInset(layer.frame,
+                    -(DEAD_ZONE_PADDING * [self gpEffectiveSizeScale]
+                      + MAX(0.0f, [self gpEffectiveSizeScale] - 1.0f)
+                        * MAX(layer.frame.size.width, layer.frame.size.height) / 2),
+                    -(DEAD_ZONE_PADDING * [self gpEffectiveSizeScale]
+                      + MAX(0.0f, [self gpEffectiveSizeScale] - 1.0f)
+                        * MAX(layer.frame.size.width, layer.frame.size.height) / 2)), loc)) {
                 return true;
             }
         }
@@ -2196,10 +2283,11 @@ static float L3_Y;
 }
 
 - (BOOL) isDeadZone:(UITouch*) touch startX:(float)deadZoneStartX startY:(float)deadZoneStartY endX:(float)deadZoneEndX endY:(float)deadZoneEndY {
-    deadZoneStartX -= DEAD_ZONE_PADDING;
-    deadZoneStartY -= DEAD_ZONE_PADDING;
-    deadZoneEndX += DEAD_ZONE_PADDING;
-    deadZoneEndY += DEAD_ZONE_PADDING;
+    float gpPad = DEAD_ZONE_PADDING * [self gpEffectiveSizeScale];
+    deadZoneStartX -= gpPad;
+    deadZoneStartY -= gpPad;
+    deadZoneEndX += gpPad;
+    deadZoneEndY += gpPad;
     
     CGPoint touchLocation = [touch locationInView:_view];
     return (touchLocation.x > deadZoneStartX && touchLocation.x < deadZoneEndX
