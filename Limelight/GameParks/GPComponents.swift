@@ -1942,8 +1942,11 @@ enum GPAppPrefs {
     /// host that has gained a UUID, by its MAC/address/
     /// name), each in raw and canonical form — a stored
     /// entry matches either spelling of the same form.
-    private static func keyAliases(host: TemporaryHost,
-                                   app: TemporaryApp) -> [String] {
+    /// Internal (not private) since v2.60 group C:
+    /// GPPerGameSettings below claims stored entries
+    /// through the same alias enumeration.
+    static func keyAliases(host: TemporaryHost,
+                           app: TemporaryApp) -> [String] {
         let current = GPCatalog.appKey(host: host, app: app)
         // appKey registered the enumeration (first claim
         // wins across current keys); fall back to a direct
@@ -2065,5 +2068,329 @@ enum GPAppPrefs {
         classicOverrideCache = overrides
         rebuildClassicCanonicalCache(overrides)
         UserDefaults.standard.set(overrides, forKey: classicOverrideKey)
+    }
+}
+
+// MARK: - Per-game stream settings (v2.60 group C)
+
+/// One game's stream overrides. Every field is optional:
+/// nil means "use the global setting", and a game with no
+/// stored entry (or an entry with every field nil) streams
+/// exactly as before this feature existed — the global
+/// settings record is never written by per-game values.
+/// GPSessionController applies these to the stream
+/// configuration at launch (width/height/fps/bitrate) and
+/// publishes the layout through the transient
+/// GPActiveStreamLayout defaults key the stream view reads
+/// ahead of the global GPControllerLayout, so a per-game
+/// layout never rewrites the global choice either.
+struct GPPerGameOverride: Equatable {
+    var width: Int?
+    var height: Int?
+    var fps: Int?
+    var bitrateKbps: Int?
+    /// 0 = PS5, 1 = Xbox (GPSettingsStore.controllerLayout).
+    var layout: Int?
+
+    var isEmpty: Bool {
+        width == nil && height == nil && fps == nil
+            && bitrateKbps == nil && layout == nil
+    }
+
+    /// Short badge text, e.g. "1080p60 · 10 Mb/s · Xbox".
+    /// Only the fields actually overridden are named.
+    var summary: String {
+        var parts: [String] = []
+        if let height = height {
+            var size = height == 2160 ? "4K" : "\(height)p"
+            if let fps = fps { size += "\(fps)" }
+            parts.append(size)
+        } else if let fps = fps {
+            parts.append("\(fps) fps")
+        }
+        if let bitrateKbps = bitrateKbps {
+            parts.append(gpFormatBitrate(bitrateKbps))
+        }
+        if let layout = layout {
+            parts.append(layout == 1 ? "Xbox pad" : "PS5 pad")
+        }
+        return parts.joined(separator: " · ")
+    }
+}
+
+enum GPPerGameSettings {
+    private static let storeKey = "GPPerGameSettingsV1"
+    /// Transient launch keys (written by GPSessionController
+    /// for every stream build, cleared when no override):
+    /// the layout the stream view should start with, and
+    /// the app key the in-stream panel's Apply/layout
+    /// controls edit instead of the globals.
+    static let activeLayoutKey = "GPActiveStreamLayout"
+    static let activeAppKeyKey = "GPActiveStreamAppKey"
+
+    private static func store() -> [String: [String: Int]] {
+        UserDefaults.standard.dictionary(forKey: storeKey)
+            as? [String: [String: Int]] ?? [:]
+    }
+
+    private static func validated(_ raw: [String: Int]) -> GPPerGameOverride {
+        // Same ranges DataManager/GPSettingsStore clamp to,
+        // so a corrupt entry can never build a stream
+        // configuration the global path would refuse.
+        func field(_ name: String, _ range: ClosedRange<Int>) -> Int? {
+            guard let value = raw[name], range.contains(value)
+            else { return nil }
+            return value
+        }
+        var result = GPPerGameOverride()
+        // Resolution is a pair: one half alone is not an
+        // override (the panel and sheet only write pairs).
+        if let width = field("width", 320...7680),
+           let height = field("height", 240...4320) {
+            result.width = width
+            result.height = height
+        }
+        result.fps = field("fps", 1...240)
+        result.bitrateKbps = field("bitrateKbps", 1000...200000)
+        result.layout = field("layout", 0...1)
+        return result
+    }
+
+    /// The override for this host/app, claiming a stored
+    /// entry under any alias spelling (the GPAppPrefs
+    /// enumeration), most specific first. Nil when the
+    /// game has no override — the common case.
+    static func override(host: TemporaryHost,
+                         app: TemporaryApp) -> GPPerGameOverride? {
+        let all = store()
+        guard !all.isEmpty else { return nil }
+        for alias in GPAppPrefs.keyAliases(host: host, app: app) {
+            if let raw = all[alias] {
+                let value = validated(raw)
+                return value.isEmpty ? nil : value
+            }
+            if let raw = all[GPAppPrefs.canonicalAppKey(alias)] {
+                let value = validated(raw)
+                return value.isEmpty ? nil : value
+            }
+        }
+        return nil
+    }
+
+    static func hasOverride(host: TemporaryHost, app: TemporaryApp) -> Bool {
+        override(host: host, app: app) != nil
+    }
+
+    /// Save (or, for an empty override, clear) this game's
+    /// entry under its current key, dropping alias forms so
+    /// a legacy-spelled entry cannot resurface.
+    static func save(_ override: GPPerGameOverride,
+                     host: TemporaryHost, app: TemporaryApp) {
+        var all = store()
+        let key = GPCatalog.appKey(host: host, app: app)
+        let aliases = Set(GPAppPrefs.keyAliases(host: host, app: app))
+        all = all.filter { storedKey, _ in
+            !aliases.contains(storedKey)
+                && !aliases.contains(GPAppPrefs.canonicalAppKey(storedKey))
+        }
+        if !override.isEmpty {
+            var raw: [String: Int] = [:]
+            if let width = override.width, let height = override.height {
+                raw["width"] = width
+                raw["height"] = height
+            }
+            if let fps = override.fps { raw["fps"] = fps }
+            if let bitrate = override.bitrateKbps {
+                raw["bitrateKbps"] = bitrate
+            }
+            if let layout = override.layout { raw["layout"] = layout }
+            all[key] = raw
+        }
+        // Bounded like the other per-app stores, pinning
+        // the entry just written.
+        if all.count > 500 {
+            var kept: [String: [String: Int]] = [:]
+            if let justSet = all[key] { kept[key] = justSet }
+            for (otherKey, value) in all where otherKey != key {
+                if kept.count >= 500 { break }
+                kept[otherKey] = value
+            }
+            all = kept
+        }
+        UserDefaults.standard.set(all, forKey: storeKey)
+    }
+
+    static func clear(host: TemporaryHost, app: TemporaryApp) {
+        save(GPPerGameOverride(), host: host, app: app)
+    }
+
+    /// Panel edits (Apply / layout) for the stream that is
+    /// running now, addressed by the transient app key the
+    /// launch published. Returns false when that key names
+    /// no stored override, so the panel falls back to the
+    /// global save it has always done.
+    static func updateActiveStreamOverride(
+        width: Int? = nil, height: Int? = nil,
+        bitrateKbps: Int? = nil, layout: Int? = nil) -> Bool {
+        guard let key = UserDefaults.standard
+                .string(forKey: activeAppKeyKey), !key.isEmpty
+        else { return false }
+        var all = store()
+        guard let raw = all[key] else { return false }
+        var value = validated(raw)
+        guard !value.isEmpty else { return false }
+        if let width = width, let height = height {
+            value.width = width
+            value.height = height
+        }
+        if let bitrateKbps = bitrateKbps {
+            value.bitrateKbps = bitrateKbps
+        }
+        if let layout = layout { value.layout = layout }
+        var updated: [String: Int] = [:]
+        if let w = value.width, let h = value.height {
+            updated["width"] = w
+            updated["height"] = h
+        }
+        if let fps = value.fps { updated["fps"] = fps }
+        if let bitrate = value.bitrateKbps {
+            updated["bitrateKbps"] = bitrate
+        }
+        if let layout = value.layout { updated["layout"] = layout }
+        all[key] = updated
+        UserDefaults.standard.set(all, forKey: storeKey)
+        return true
+    }
+
+    /// Whether the running stream has a per-game override
+    /// (the panel stages/labels against it).
+    static var activeStreamHasOverride: Bool {
+        guard let key = UserDefaults.standard
+                .string(forKey: activeAppKeyKey), !key.isEmpty,
+              let raw = store()[key] else { return false }
+        return !validated(raw).isEmpty
+    }
+}
+
+// MARK: - Host identity key for profiles (v2.60 group C)
+
+/// The stable key a host's settings profile is stored
+/// under: the UUID when the host has one, else the same
+/// UUID-less identity precedence the catalog keys apps by
+/// (canonical MAC, then a usable address, then the
+/// canonical name). A host with none of those gets a
+/// per-object key — its profile simply won't survive a
+/// relaunch, rather than merging with another PC's.
+func gpHostProfileKey(_ host: TemporaryHost) -> String {
+    if let uuid = host.uuid, !uuid.isEmpty { return uuid }
+    return gpHostProfileAliasKeys(host).first
+        ?? "nouuid:object:\(ObjectIdentifier(host))"
+}
+
+/// Every UUID-less form this host may already have a
+/// profile stored under (it gained a UUID since, or the
+/// field the key was derived from changed), most stable
+/// first — the profile lookup claims and migrates these.
+func gpHostProfileAliasKeys(_ host: TemporaryHost) -> [String] {
+    var keys: [String] = []
+    if let digits = gpCanonicalMAC(host.mac) {
+        keys.append("nouuid:mac:" + gpColonMAC(digits))
+    }
+    for field in [host.address, host.localAddress,
+                  host.externalAddress, host.ipv6Address,
+                  host.activeAddress] {
+        if let address = gpCanonicalAddress(field, forEvidence: true) {
+            let key = "nouuid:addr:" + address
+            if !keys.contains(key) { keys.append(key) }
+        }
+    }
+    let name = gpCanonicalHostName(host.name)
+    if !name.isEmpty {
+        keys.append("nouuid:name:" + name)
+    }
+    return keys
+}
+
+// MARK: - Power apps (v2.60 group C)
+
+/// Stock Sunshine has no power API. The honest route is
+/// the one Sunshine itself offers: a detached app entry
+/// the user created on the PC (e.g. "Sleep PC" running a
+/// sleep command). These helpers recognise such entries
+/// by name in the host's app list — hidden entries
+/// included, since a power entry is exactly the kind of
+/// thing kept out of the library — so the Power menus
+/// can offer them. Nothing is faked when none exist:
+/// the menus explain the setup instead.
+enum GPPowerApps {
+    enum Kind: String {
+        case sleep = "Sleep"
+        case shutdown = "Shut down"
+        case restart = "Restart"
+    }
+
+    /// Name forms that count, after folding to lowercase
+    /// alphanumerics ("Shut Down PC!" -> "shutdownpc").
+    /// A trailing qualifier the user added ("Sleep PC
+    /// (detached)") still counts; a game that merely
+    /// starts with the word ("Sleeping Dogs") does not —
+    /// the remainder after the base word must be one of
+    /// the qualifiers below, never more title text.
+    private static let bases: [(Kind, [String])] = [
+        (.sleep, ["sleep", "suspend", "hibernate"]),
+        (.shutdown, ["shutdown", "poweroff", "turnoff"]),
+        (.restart, ["restart", "reboot"]),
+    ]
+    private static let qualifiers: Set<String> = [
+        "", "pc", "computer", "now", "detached",
+        "pcdetached", "computerdetached",
+    ]
+
+    static func kind(ofAppNamed name: String?) -> Kind? {
+        let folded = (name ?? "").lowercased()
+            .filter { $0.isLetter || $0.isNumber }
+        guard !folded.isEmpty else { return nil }
+        for (kind, words) in bases {
+            for word in words {
+                // "pcsleep" / "pcshutdown" spellings.
+                for candidate in [folded, folded.hasPrefix("pc")
+                                  ? String(folded.dropFirst(2)) : folded]
+                where candidate.hasPrefix(word) {
+                    let remainder = String(candidate.dropFirst(word.count))
+                    if qualifiers.contains(remainder) {
+                        return kind
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    /// The host's power entries, sleep/shutdown/restart
+    /// order, at most one per kind (the first by name).
+    static func powerApps(for host: TemporaryHost)
+        -> [(kind: Kind, app: TemporaryApp)] {
+        let apps = host.appList.compactMap { $0 as? TemporaryApp }
+            .sorted {
+                ($0.name ?? "").localizedCaseInsensitiveCompare($1.name ?? "")
+                    == .orderedAscending
+            }
+        var found: [(Kind, TemporaryApp)] = []
+        for kind in [Kind.sleep, .shutdown, .restart] {
+            if let app = apps.first(where: {
+                self.kind(ofAppNamed: $0.name) == kind
+                    && !($0.id ?? "").isEmpty
+            }) {
+                found.append((kind, app))
+            }
+        }
+        return found
+    }
+
+    /// Whether an Apollo server-command name reads as a
+    /// power action (for the confirm wording and for
+    /// leaving the stream screen after sending it).
+    static func isPowerCommandName(_ name: String) -> Bool {
+        kind(ofAppNamed: name) != nil
     }
 }

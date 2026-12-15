@@ -203,9 +203,14 @@ final class GPConnectingViewController: GPBaseViewController {
         // B-41 (mirrored from GPGame): the height goes through the
         // same label mapping Stream settings uses — 2160 is "4K",
         // not "2160p".
-        let settingsHeight = settings?.height?.intValue ?? 1080
+        // v2.60 group C: per-game override over global, as
+        // the stream build will apply it.
+        let perGame = GPPerGameSettings.override(host: host, app: app)
+        let settingsHeight = perGame?.height
+            ?? settings?.height?.intValue ?? 1080
         let settingsFps = GPSettingsStore.effectiveFps(
-            stored: settings?.framerate?.intValue ?? 60) // Round-30
+            stored: perGame?.fps
+                ?? settings?.framerate?.intValue ?? 60) // Round-30
         let streamSummary = "\(settingsHeight == 2160 ? "4K" : "\(settingsHeight)p")\(settingsFps)"
         // D-23: resume counts only when BOTH ids are non-empty
         // and equal (the A-77 discipline GPGame's isThisApp

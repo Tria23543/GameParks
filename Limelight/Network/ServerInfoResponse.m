@@ -99,6 +99,65 @@ static NSMutableArray<NSString*> *GPPrunedLocalCandidates(
             || [responseUUID isEqualToString:knownUUID]);
 }
 
+- (NSNumber*) gpApolloPermission {
+    NSInteger permission;
+    if (![self getIntTag:TAG_APOLLO_PERMISSION value:&permission]
+        || permission < 0 || permission > 0xFFFFFFFFLL) {
+        return nil;
+    }
+    return @(permission);
+}
+
+- (NSArray<NSString*>*) gpServerCommands {
+    // Repeated element: parse the body directly with the
+    // same entity-safe options HttpResponse uses, bounded
+    // like its node scan (64 commands, names cleaned and
+    // capped — they are shown in the Power menu).
+    if (self.data.length == 0 || self.data.length > INT_MAX
+        || !GPXmlPrologOnlyOk(self.data)) {
+        return nil;
+    }
+    xmlDocPtr docPtr = xmlReadMemory(
+        [self.data bytes], (int)[self.data length], NULL, NULL,
+        XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING);
+    if (docPtr == NULL) {
+        return nil;
+    }
+    NSMutableArray<NSString*> *commands = nil;
+    xmlNodePtr root = xmlDocGetRootElement(docPtr);
+    NSUInteger examined = 0;
+    for (xmlNodePtr node = root != NULL ? root->children : NULL;
+         node != NULL && examined < 256; node = node->next) {
+        examined++;
+        if (node->type != XML_ELEMENT_NODE
+            || xmlStrcmp(node->name,
+                         (const xmlChar*)[TAG_APOLLO_SERVER_COMMAND UTF8String]) != 0) {
+            continue;
+        }
+        if (commands == nil) {
+            commands = [NSMutableArray array];
+        }
+        if (commands.count >= 64) {
+            break;
+        }
+        xmlChar* nodeVal = xmlNodeListGetString(
+            docPtr, node->xmlChildrenNode, 1);
+        NSString *raw = nodeVal != NULL
+            ? [NSString stringWithUTF8String:(const char*)nodeVal] : nil;
+        if (nodeVal != NULL) {
+            xmlFree(nodeVal);
+        }
+        NSString *name = GPCleanServerString(raw, 128);
+        // Keep index alignment with the host's list even
+        // for a junk entry: the 0x3000 index addresses the
+        // list as advertised, so a dropped entry would
+        // shift every later command onto the wrong index.
+        [commands addObject:name.length > 0 ? name : @""];
+    }
+    xmlFreeDoc(docPtr);
+    return commands != nil ? [commands copy] : nil;
+}
+
 - (void) populateHost:(TemporaryHost*)host {
     // Review-7: a response missing these tags used to overwrite
     // known identity fields with nil (a nil UUID breaks host
@@ -447,6 +506,20 @@ static NSMutableArray<NSString*> *GPPrunedLocalCandidates(
     if ([self getIntTag:@"ServerCodecModeSupport" value:&codecMode]
         && codecMode >= 0 && codecMode <= 0xFFFF) {
         host.serverCodecModeSupport = (int)codecMode;
+    }
+
+    // v2.60 group C: Apollo extensions. Only a response
+    // carrying the tags updates them — an unauthenticated
+    // HTTP answer (no Permission tag) must not clear what
+    // paired HTTPS reported, and stock Sunshine simply
+    // never sets them.
+    NSNumber *apolloPermission = [self gpApolloPermission];
+    if (apolloPermission != nil) {
+        host.gpApolloPermission = apolloPermission;
+    }
+    NSArray<NSString*> *serverCommands = [self gpServerCommands];
+    if (serverCommands != nil) {
+        host.gpServerCommands = serverCommands;
     }
 
     // This populate may have repopulated a field that was

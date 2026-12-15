@@ -1013,6 +1013,16 @@ bool LiGetHdrMetadata(PSS_HDR_METADATA metadata);
 // frame, just that an IDR frame will arrive soon.
 void LiRequestIdrFrame(void);
 
+// GameParks v2.60: execute an Apollo server command by
+// index into the ServerCommand list the host advertised
+// in serverinfo (control message 0x3000). Only valid
+// during a stream to an Apollo host; the host checks
+// the client's server_cmd permission and sends no
+// completion reply. Returns 0 when sent,
+// LI_ERR_UNSUPPORTED on a non-Apollo host, -1 when the
+// control stream is not connected or the send failed.
+int LiSendExecServerCmd(uint8_t index);
+
 // This function returns any extended feature flags supported by the host.
 #define LI_FF_PEN_TOUCH_EVENTS        0x01 // LiSendTouchEvent()/LiSendPenEvent() supported
 #define LI_FF_CONTROLLER_TOUCH_EVENTS 0x02 // LiSendControllerTouchEvent() supported

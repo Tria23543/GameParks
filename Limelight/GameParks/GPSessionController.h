@@ -31,6 +31,17 @@ extern NSNotificationName const GPAppListChangedNotification;
 extern NSNotificationName const GPHostInfoErrorNotification;
 extern NSString * const GPHostInfoErrorMessageKey;
 
+/// v2.60 group C: Copy from PC outcomes. NotSupported
+/// (stock Sunshine) and NoPermission (Apollo without
+/// clipboard-read granted) are distinct answers.
+typedef NS_ENUM(NSInteger, GPClipboardResult) {
+    GPClipboardResultSuccess,
+    GPClipboardResultNotSupported,
+    GPClipboardResultNoPermission,
+    GPClipboardResultEmpty,
+    GPClipboardResultFailed,
+};
+
 @interface GPSessionController : NSObject
 
 + (instancetype)sharedController;
@@ -181,6 +192,21 @@ extern NSString * const GPHostInfoErrorMessageKey;
 /// Review-11 B-L10: the current launch generation, for the
 /// stopped-launch quit guard (a relaunch bumps it).
 @property (nonatomic, readonly) NSUInteger currentLaunchGeneration;
+
+/// v2.60 group C: the known host a live stream
+/// configuration names (certificate match, like the
+/// restart lookup), or nil.
+- (nullable TemporaryHost *)hostForConfig:(StreamConfiguration *)config;
+
+/// v2.60 group C: Copy from PC. Apollo hosts serve their
+/// clipboard over paired HTTPS; stock Sunshine has no
+/// such endpoint and reports NotSupported. Manual-tap
+/// only — nothing here polls. Completion on main queue;
+/// text is non-nil only for Success.
+- (void)fetchClipboardTextFromHost:(TemporaryHost *)host
+                        completion:(void (^)(GPClipboardResult result,
+                                             NSString *_Nullable text,
+                                             NSString *_Nullable message))completion;
 
 /// The stream view controller was pushed / popped. Discovery pauses
 /// during a stream (upstream's viewDidDisappear does this) and a

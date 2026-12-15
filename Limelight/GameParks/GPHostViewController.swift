@@ -328,6 +328,26 @@ import GameController
         addGameRow.addTarget(self, action: #selector(addGameTapped), for: .touchUpInside)
         dynamicStack.addArrangedSubview(addGameRow)
 
+        // v2.60 group C: Power — Wake, plus sleep/shutdown/
+        // restart through the PC's own Sunshine power
+        // entries when they exist (stock Sunshine has no
+        // power API to fake it with).
+        let powerRow = GPRow()
+        powerRow.titleLabel.text = "Power"
+        let powerApps = GPPowerApps.powerApps(for: host)
+        if host.state == .offline {
+            powerRow.subtitle = GPSessionController.shared().canWakeHost(host)
+                ? "Wake this PC"
+                : "This PC is offline"
+        } else if !powerApps.isEmpty {
+            powerRow.subtitle = powerApps.map { $0.kind.rawValue }
+                .joined(separator: " · ") + " via Sunshine entries"
+        } else {
+            powerRow.subtitle = "Sleep, shut down or restart — setup needed"
+        }
+        powerRow.addTarget(self, action: #selector(powerTapped(_:)), for: .touchUpInside)
+        dynamicStack.addArrangedSubview(powerRow)
+
         let removeRow = GPRow()
         removeRow.titleLabel.text = "Remove this PC"
         removeRow.subtitle = "Forget this PC on this phone"
@@ -416,6 +436,108 @@ import GameController
         // Review-3 B3: surface errors, but never start an invisible
         // pairing — an unpaired PC gets the Pair button instead.
         GPSessionController.shared().activateHost(host, userInitiated: true, skipFastPath: true, mayPair: false)
+    }
+
+    /// v2.60 group C: the Power menu. Wake when offline;
+    /// sleep/shutdown/restart only through real Sunshine
+    /// power entries on this PC, each behind a confirm
+    /// that says the session ends. With no such entries
+    /// the menu explains the setup — no fake button.
+    @objc private func powerTapped(_ sender: GPRow) {
+        guard resolveMembership() else { return } // Review-16 M1
+        let session = GPSessionController.shared()
+        let sheet = UIAlertController(
+            title: "Power — \(host.gpDisplayName(fallback: "your PC"))",
+            message: nil, preferredStyle: .actionSheet)
+        if host.state == .offline {
+            if session.canWakeHost(host) {
+                sheet.addAction(UIAlertAction(title: "Wake PC", style: .default) { [weak self] _ in
+                    self?.wakeTapped()
+                })
+            } else {
+                sheet.message = "This PC is offline and hasn't reported a usable MAC address, so it can't be woken from here."
+            }
+        } else if host.pairState != .paired {
+            sheet.message = "Pair with this PC first — power actions run through Sunshine on the PC."
+        } else {
+            let powerApps = GPPowerApps.powerApps(for: host)
+            if powerApps.isEmpty {
+                // Apollo server commands need a live stream
+                // (control channel), so they live in the
+                // stream menu, not here.
+                let commands = (host.gpServerCommands ?? [])
+                    .filter { !$0.isEmpty }
+                sheet.message = commands.isEmpty
+                    ? "Sunshine has no built-in sleep, shutdown or restart button. To add one: in Sunshine's web UI on the PC, add an application named e.g. “Sleep PC” (or “Shutdown PC” / “Restart PC”), set it to run detached, with the PC's sleep/shutdown/restart command. It then appears here by itself."
+                    : "This Apollo PC advertises server commands (\(commands.joined(separator: ", "))) — those run from the Power menu inside a stream. Sleep/shutdown/restart entries can also be added as detached applications in Sunshine's web UI on the PC, named e.g. “Sleep PC”."
+            } else {
+                for (kind, app) in powerApps {
+                    sheet.addAction(UIAlertAction(
+                        title: "\(kind.rawValue) PC",
+                        style: kind == .shutdown ? .destructive : .default) { [weak self] _ in
+                        self?.confirmPower(kind: kind, app: app)
+                    })
+                }
+            }
+        }
+        sheet.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        sheet.popoverPresentationController?.sourceView = sender
+        sheet.popoverPresentationController?.sourceRect = sender.bounds
+        gpPresentOnce(sheet)
+    }
+
+    private var powerLaunchInFlight = false
+
+    private func confirmPower(kind: GPPowerApps.Kind, app: TemporaryApp) {
+        guard resolveMembership(), !powerLaunchInFlight else { return }
+        let hostName = host.gpDisplayName(fallback: "your PC")
+        let running = GPSessionController.shared().runningApp(for: host)
+        let runningNote = running != nil && running?.id != app.id
+            ? " \(running!.gpDisplayName(fallback: "The running game")) will be quit first."
+            : ""
+        let alert = UIAlertController(
+            title: "\(kind.rawValue) \(hostName)?",
+            message: "This runs the “\(app.gpDisplayName())” entry in Sunshine on the PC and ends any stream session.\(runningNote) The PC will \(kind == .sleep ? "sleep" : kind == .shutdown ? "shut down" : "restart") — unsaved work on the PC may be lost.",
+            preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        alert.addAction(UIAlertAction(
+            title: kind.rawValue,
+            style: kind == .shutdown ? .destructive : .default) { [weak self] _ in
+            guard let self = self, self.resolveMembership(),
+                  !self.powerLaunchInFlight else { return }
+            // Re-resolve the power entry on the live host.
+            guard let live = GPPowerApps.powerApps(for: self.host)
+                    .first(where: { $0.kind == kind })?.app else {
+                self.presentAlert(title: "Power entry gone",
+                                  message: "That power entry is no longer in Sunshine's app list on the PC.")
+                return
+            }
+            self.powerLaunchInFlight = true
+            let launch = { [weak self] in
+                guard let self = self else { return }
+                self.powerLaunchInFlight = false
+                guard self.navigationController?.topViewController === self
+                else { return }
+                self.gpPushOnce(GPConnectingViewController(host: self.host, app: live))
+            }
+            if let running = GPSessionController.shared().runningApp(for: self.host),
+               running.id != live.id {
+                GPSessionController.shared().quitApp(running, on: self.host) { [weak self] success in
+                    guard let self = self else { return }
+                    if success {
+                        launch()
+                    } else {
+                        self.powerLaunchInFlight = false
+                        self.presentAlert(
+                            title: "Couldn't end the session",
+                            message: "The running game couldn't be quit, so the power action wasn't sent. End the stream first, then try again.")
+                    }
+                }
+            } else {
+                launch()
+            }
+        })
+        gpPresentOnce(alert)
     }
 
     @objc private func addGameTapped() {

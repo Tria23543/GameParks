@@ -638,15 +638,21 @@ final class GPLibraryViewController: GPBaseViewController {
             // v2.60: a pinned favourite says so in the list;
             // long-press pins/unpins it on Home.
             let isFavourite = GPCatalog.isFavourite(host: host, app: app)
-            let subtitle = isFavourite
-                ? ["★ Pinned on Home", info.sourceTag].compactMap { $0 }.joined(separator: " · ")
-                : info.sourceTag
+            // v2.60 group C: per-game settings badge.
+            let perGame = GPPerGameSettings.override(host: host, app: app)
+            let subtitleParts = [
+                isFavourite ? "★ Pinned on Home" : nil,
+                perGame.map { "Per-game: \($0.summary)" },
+                info.sourceTag,
+            ].compactMap { $0 }
+            let subtitle = subtitleParts.isEmpty
+                ? nil : subtitleParts.joined(separator: " · ")
             row.configure(name: app.gpDisplayName(),
                           subtitle: subtitle,
                           cover: GPCatalog.coverImage(for: app, host: host))
             row.accessibilityIdentifier = GPCatalog.appKey(host: host, app: app)
             row.appKey = GPCatalog.appKey(host: host, app: app)
-            row.accessibilityHint = "Double tap to open. Long press to pin or unpin on Home."
+            row.accessibilityHint = "Double tap to open. Long press to pin or unpin on Home, or set per-game settings."
             row.addInteraction(UIContextMenuInteraction(delegate: self))
             row.addTarget(self, action: #selector(appRowTapped(_:)), for: .touchUpInside)
             dynamicStack.addArrangedSubview(row)
@@ -805,6 +811,19 @@ final class GPLibraryViewController: GPBaseViewController {
         else { return false }
         return GPCatalog.isFavourite(host: host, app: app)
     }
+
+    /// v2.60 group C: per-game settings from the long-press
+    /// menu, resolved against the live rendering host.
+    fileprivate func openPerGameSettings(appKey key: String) {
+        guard let host = currentActionHost(),
+              let app = GPAppPrefs.visibleApps(for: host).first(where: { GPCatalog.appKey(host: host, app: $0) == key })
+        else { return }
+        let sheet = GPPerGameSettingsViewController(host: host, app: app)
+        sheet.onChange = { [weak self] in
+            self?.performContentRebuild()
+        }
+        gpPresentOnce(sheet)
+    }
 }
 
 // MARK: - Pin/unpin long-press (v2.60)
@@ -822,7 +841,12 @@ extension GPLibraryViewController: UIContextMenuInteractionDelegate {
                 image: UIImage(systemName: pinned ? "pin.slash" : "pin")) { _ in
                 self?.toggleFavourite(appKey: key)
             }
-            return UIMenu(children: [toggle])
+            let perGame = UIAction(
+                title: "Per-game settings…",
+                image: UIImage(systemName: "slider.horizontal.3")) { _ in
+                self?.openPerGameSettings(appKey: key)
+            }
+            return UIMenu(children: [toggle, perGame])
         }
     }
 }

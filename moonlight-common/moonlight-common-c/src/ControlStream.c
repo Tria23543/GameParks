@@ -1701,6 +1701,35 @@ int sendInputPacketOnControlStream(unsigned char* data, int length, uint8_t chan
     return 0;
 }
 
+// GameParks v2.60: Apollo server command (protocol
+// extension of the Sunshine fork). The host advertises
+// command names as repeated ServerCommand elements in
+// paired HTTPS serverinfo; executing one is control
+// message 0x3000 with a four-byte payload whose first
+// byte is the command index. The host checks the
+// client's server_cmd permission and sends no completion
+// reply, so success here means "sent", nothing more.
+int LiSendExecServerCmd(uint8_t index) {
+    unsigned char payload[4] = { index, 0, 0, 0 };
+
+    // Apollo is a Sunshine fork (negative version quad);
+    // anything else has no such message.
+    if (!IS_SUNSHINE() || AppVersionQuad[0] < 5) {
+        return LI_ERR_UNSUPPORTED;
+    }
+    if (client == NULL || peer == NULL
+            || peer->state != ENET_PEER_STATE_CONNECTED) {
+        return -1;
+    }
+
+    if (!sendMessageAndForget(0x3000, sizeof(payload), payload,
+                              CTRL_CHANNEL_GENERIC,
+                              ENET_PACKET_FLAG_RELIABLE, false)) {
+        return -1;
+    }
+    return 0;
+}
+
 // Called by the input stream to flush queued packets before a batching wait
 void flushInputOnControlStream(void) {
     if (AppVersionQuad[0] >= 5) {

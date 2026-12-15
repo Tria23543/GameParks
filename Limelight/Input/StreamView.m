@@ -854,7 +854,15 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
     // picked (Settings or the stream menu write the same key);
     // the menu can change it live via setOnScreenControllerLayout:.
     // Review-3 B8: clamp the stored layout to the known values.
-    NSInteger gpLayout = [[NSUserDefaults standardUserDefaults] integerForKey:@"GPControllerLayout"];
+    // v2.60 group C: a per-game layout override published
+    // at stream build wins over the global for this stream
+    // only; absent, the global rules exactly as before.
+    NSUserDefaults *gpLayoutDefaults = [NSUserDefaults standardUserDefaults];
+    NSNumber *gpPerGameLayout =
+        [gpLayoutDefaults objectForKey:@"GPActiveStreamLayout"];
+    NSInteger gpLayout = gpPerGameLayout != nil
+        ? gpPerGameLayout.integerValue
+        : [gpLayoutDefaults integerForKey:@"GPControllerLayout"];
     [onScreenControls setControllerLayout:MIN(MAX(gpLayout, 0), 1)];
     // GameParks v2.59: controller opacity (70 = shipped look
     // when unset); the stream menu changes it live via

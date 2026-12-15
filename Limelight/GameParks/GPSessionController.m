@@ -3301,6 +3301,120 @@ launchGeneration:(NSNumber *)launchGeneration
     }
 }
 
+/// v2.60 group C: certificate match, like the restart
+/// lookup — addresses change, the pinned cert is the
+/// host identity.
+- (TemporaryHost *)hostForConfig:(StreamConfiguration *)config {
+    if (config == nil || config.serverCert == nil) {
+        return nil;
+    }
+    for (TemporaryHost *host in self.hosts) {
+        if (host.serverCert != nil
+            && [host.serverCert isEqual:config.serverCert]) {
+            return host;
+        }
+    }
+    return nil;
+}
+
+/// v2.60 group C: Copy from PC (Apollo clipboard read).
+/// Fresh paired-HTTPS serverinfo first: the Permission
+/// tag decides supported vs no-permission before the
+/// clipboard endpoint is touched, and its absence is
+/// stock Sunshine — reported honestly, never faked.
+/// clipboard_read is PERM bit 17 (0x20000).
+- (void)fetchClipboardTextFromHost:(TemporaryHost *)host
+                        completion:(void (^)(GPClipboardResult,
+                                             NSString *_Nullable,
+                                             NSString *_Nullable))completion {
+    if (completion == nil) {
+        return;
+    }
+    if (host == nil || host.serverCert.length == 0
+        || host.activeAddress.length == 0
+        || host.pairState != PairStatePaired) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            completion(GPClipboardResultFailed, nil,
+                       @"This phone isn't paired with the PC, so its clipboard can't be read.");
+        });
+        return;
+    }
+    NSString *hostUUID = [host.uuid copy];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        GPClipboardResult result = GPClipboardResultFailed;
+        NSString *text = nil;
+        NSString *message = nil;
+        HttpManager *httpManager = [[HttpManager alloc] initWithHost:host];
+
+        ServerInfoResponse *serverInfo = [[ServerInfoResponse alloc] init];
+        [httpManager executeRequestSynchronously:
+            [HttpRequest requestForResponse:serverInfo
+                             withUrlRequest:[httpManager newServerInfoRequest:NO]]];
+        if (![serverInfo isStatusOk]
+            || ![serverInfo gpIsForHostUUID:hostUUID]) {
+            message = @"The PC didn't answer, so its clipboard couldn't be read. Check the PC and your Wi-Fi, then try again.";
+        } else {
+            // Keep the host's Apollo view fresh for the
+            // Power menu too.
+            [serverInfo populateHost:host];
+            NSNumber *permission = [serverInfo gpApolloPermission];
+            if (permission == nil) {
+                result = GPClipboardResultNotSupported;
+                message = @"Copy from PC needs Apollo on the PC — stock Sunshine doesn't share its clipboard. Paste clipboard (phone to PC) still works.";
+            } else if ((permission.unsignedIntValue & 0x20000) == 0) {
+                result = GPClipboardResultNoPermission;
+                message = @"Apollo hasn't given this phone clipboard-read permission. On the PC, open Apollo's web UI, find this device under paired clients, and grant it the clipboard permission.";
+            } else {
+                GPClipboardResponse *clipboard = [[GPClipboardResponse alloc] init];
+                [httpManager executeRequestSynchronously:
+                    [HttpRequest requestForResponse:clipboard
+                                     withUrlRequest:[httpManager newClipboardRequest]]];
+                if (clipboard.statusCode == 403) {
+                    result = GPClipboardResultNoPermission;
+                    message = @"Apollo refused clipboard access for this phone. Grant this device the clipboard permission in Apollo's web UI on the PC.";
+                } else if (clipboard.statusCode == 404) {
+                    result = GPClipboardResultNotSupported;
+                    message = @"This PC's server software doesn't offer clipboard copy. Paste clipboard (phone to PC) still works.";
+                } else if (clipboard.statusCode != 200) {
+                    message = @"The PC couldn't send its clipboard. Try again in a moment.";
+                } else if (clipboard.data.length == 0) {
+                    result = GPClipboardResultEmpty;
+                    message = @"The PC's clipboard is empty — copy something on the PC first.";
+                } else if (clipboard.data.length > 256 * 1024) {
+                    message = @"The PC's clipboard is too large to copy here (over 256 KB of text).";
+                } else {
+                    NSString *decoded = [[NSString alloc]
+                        initWithData:clipboard.data
+                            encoding:NSUTF8StringEncoding];
+                    // Validate: real text only — NUL and
+                    // other controls (bar tab/newline/CR)
+                    // mean the body wasn't clipboard text.
+                    BOOL valid = decoded != nil;
+                    if (valid) {
+                        NSMutableCharacterSet *bad =
+                            [[NSCharacterSet controlCharacterSet] mutableCopy];
+                        [bad removeCharactersInString:@"\t\n\r"];
+                        valid = [decoded rangeOfCharacterFromSet:bad].location
+                            == NSNotFound;
+                    }
+                    if (!valid) {
+                        message = @"The PC sent something that isn't text, so nothing was copied.";
+                    } else if (decoded.length == 0) {
+                        result = GPClipboardResultEmpty;
+                        message = @"The PC's clipboard is empty — copy something on the PC first.";
+                    } else {
+                        result = GPClipboardResultSuccess;
+                        text = decoded;
+                    }
+                }
+            }
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            completion(result, text, message);
+        });
+    });
+}
+
 /// Upstream prepareToStreamApp:, verbatim apart from building and
 /// returning a local configuration instead of setting an ivar.
 - (StreamConfiguration *)streamConfigForApp:(TemporaryApp *)app {
@@ -3326,9 +3440,27 @@ launchGeneration:(NSNumber *)launchGeneration
     streamConfig.appName = app.name;
     streamConfig.serverCert = app.host.serverCert;
 
+    // v2.60 group C: per-game override (bitrate /
+    // resolution / frame rate / layout for this game
+    // only). The bridge also publishes the transient
+    // active-stream keys (panel edits + layout) and
+    // clears them when this game has no override, so the
+    // globals rule exactly as before. Values are
+    // re-validated here — the store is user defaults,
+    // not a trusted source.
+    NSDictionary<NSString *, NSNumber *> *perGame =
+        [GPGroupCBridge perGameOverrideWithHost:app.host app:app];
+    NSNumber *perGameFps = perGame[@"fps"];
+    NSNumber *perGameWidth = perGame[@"width"];
+    NSNumber *perGameHeight = perGame[@"height"];
+    NSNumber *perGameBitrate = perGame[@"bitrateKbps"];
+
     // streamSettings was fetched (and nil-checked) at the top —
     // GP v2.6 (B-28).
-    streamConfig.frameRate = [streamSettings.framerate intValue];
+    streamConfig.frameRate = (perGameFps != nil
+        && perGameFps.intValue >= 1 && perGameFps.intValue <= 240)
+        ? perGameFps.intValue
+        : [streamSettings.framerate intValue];
     if (@available(iOS 10.3, *)) {
         // Don't stream more FPS than the display can show
         if (streamConfig.frameRate > [UIScreen mainScreen].maximumFramesPerSecond) {
@@ -3337,8 +3469,15 @@ launchGeneration:(NSNumber *)launchGeneration
         }
     }
 
-    streamConfig.height = [streamSettings.height intValue];
-    streamConfig.width = [streamSettings.width intValue];
+    if (perGameWidth != nil && perGameHeight != nil
+        && perGameWidth.intValue >= 320 && perGameWidth.intValue <= 7680
+        && perGameHeight.intValue >= 240 && perGameHeight.intValue <= 4320) {
+        streamConfig.width = perGameWidth.intValue;
+        streamConfig.height = perGameHeight.intValue;
+    } else {
+        streamConfig.height = [streamSettings.height intValue];
+        streamConfig.width = [streamSettings.width intValue];
+    }
 #if TARGET_OS_TV
     // Don't allow streaming 4K on the Apple TV HD
     struct utsname systemInfo;
@@ -3350,7 +3489,11 @@ launchGeneration:(NSNumber *)launchGeneration
     }
 #endif
 
-    streamConfig.bitRate = [streamSettings.bitrate intValue];
+    streamConfig.bitRate = (perGameBitrate != nil
+        && perGameBitrate.intValue >= 1000
+        && perGameBitrate.intValue <= 200000)
+        ? perGameBitrate.intValue
+        : [streamSettings.bitrate intValue];
     streamConfig.optimizeGameSettings = streamSettings.optimizeGames;
     streamConfig.playAudioOnPC = streamSettings.playAudioOnPC;
     streamConfig.useFramePacing = streamSettings.useFramePacing;

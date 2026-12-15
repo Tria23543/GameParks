@@ -22,6 +22,10 @@
 // Sunshine extension
 #define TAG_EXTERNAL_PORT @"ExternalPort"
 
+// Apollo extensions (v2.60 group C), paired HTTPS only
+#define TAG_APOLLO_PERMISSION @"Permission"
+#define TAG_APOLLO_SERVER_COMMAND @"ServerCommand"
+
 @interface ServerInfoResponse : HttpResponse <Response>
 
 - (void) populateWithData:(NSData *)data;
@@ -35,6 +39,13 @@
 // A UUID-less known host is proved by any identified
 // response (populateHost: then assigns the UUID).
 - (BOOL) gpIsForHostUUID:(nullable NSString*)hostUUID;
+// v2.60 group C: Apollo Permission bitmask, or nil when
+// the tag is absent/junk (stock Sunshine sends none).
+- (nullable NSNumber*) gpApolloPermission;
+// v2.60 group C: every ServerCommand element in order
+// (the tag repeats, so the first-duplicate-wins element
+// map cannot hold it), or nil when none is present.
+- (nullable NSArray<NSString*>*) gpServerCommands;
 
 @end
 

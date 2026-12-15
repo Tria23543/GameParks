@@ -370,6 +370,239 @@ enum GPSettingsStore {
     }
 }
 
+/// Per-host settings bundles (v2.60 group C): bitrate,
+/// resolution, frame rate, controller layout, touch mode,
+/// controller opacity/size and Optimize, remembered per
+/// PC and applied when the user switches to it.
+///
+/// The bundle is applied INTO the one global settings
+/// record (that is what the stream configuration is built
+/// from), and the active host's key is remembered
+/// alongside. Edits made while a host's profile is active
+/// are captured by snapshotting the globals back into
+/// that profile at the next switch — so every edit route
+/// (Settings, the stream panel, presets) is captured
+/// without hooking each writer. First switch to a host
+/// seeds its profile from the current globals and
+/// changes nothing; switching back restores its bundle.
+///
+/// Seeding/migrations are untouched: this only reads and
+/// writes through GPSettingsStore.save and the device
+/// preferences, exactly like the Settings screens, and
+/// only at an explicit host switch.
+enum GPHostProfiles {
+    private static let storeKey = "GPHostProfilesV1"
+    private static let activeKeyKey = "GPHostProfileActiveKeyV1"
+
+    /// The host key whose bundle the globals currently
+    /// hold, or nil before the first switch.
+    static var activeProfileKey: String? {
+        let key = UserDefaults.standard.string(forKey: activeKeyKey)
+        return (key?.isEmpty ?? true) ? nil : key
+    }
+
+    private static func store() -> [String: [String: Double]] {
+        UserDefaults.standard.dictionary(forKey: storeKey)
+            as? [String: [String: Double]] ?? [:]
+    }
+
+    /// The current globals as a bundle. Falls back to the
+    /// shipped defaults for any field a missing settings
+    /// record cannot supply (the A-18 state), so seeding
+    /// still records a complete bundle.
+    private static func currentBundle() -> [String: Double] {
+        let cur = GPSettingsStore.current()
+        return [
+            "width": Double(cur?.width?.intValue ?? 1920),
+            "height": Double(cur?.height?.intValue ?? 1080),
+            "fps": Double(cur?.framerate?.intValue ?? 60),
+            "bitrateKbps": Double(cur?.bitrate?.intValue ?? 20000),
+            "layout": Double(GPSettingsStore.controllerLayout),
+            "touchAbsolute": (cur?.absoluteTouchMode ?? false) ? 1 : 0,
+            "opacity": GPSettingsStore.controllerOpacityPercent,
+            "size": GPSettingsStore.controllerSizePercent,
+            "optimize": (cur?.optimizeGames ?? true) ? 1 : 0,
+        ]
+    }
+
+    /// Apply a bundle to the globals, clamped to the same
+    /// ranges the Settings controls offer. Returns false
+    /// only when the settings record itself is missing
+    /// (the device preferences are still applied).
+    @discardableResult
+    private static func applyBundle(_ bundle: [String: Double]) -> Bool {
+        func intField(_ name: String, _ fallback: Int,
+                      _ range: ClosedRange<Int>) -> Int {
+            guard let value = bundle[name], value.isFinite
+            else { return fallback }
+            return min(max(Int(value.rounded()), range.lowerBound),
+                       range.upperBound)
+        }
+        let saved = GPSettingsStore.save(
+            width: intField("width", 1920, 320...7680),
+            height: intField("height", 1080, 240...4320),
+            fps: intField("fps", 60, 1...240),
+            bitrateKbps: intField("bitrateKbps", 20000, 1000...200000),
+            optimizeGames: (bundle["optimize"] ?? 1) != 0,
+            absoluteTouchMode: (bundle["touchAbsolute"] ?? 0) != 0)
+        GPSettingsStore.controllerLayout =
+            intField("layout", GPSettingsStore.controllerLayout, 0...1)
+        if let opacity = bundle["opacity"], opacity.isFinite {
+            GPSettingsStore.controllerOpacityPercent = opacity
+        }
+        if let size = bundle["size"], size.isFinite {
+            GPSettingsStore.controllerSizePercent = size
+        }
+        return saved
+    }
+
+    /// The explicit-switch hook (Home/Settings host
+    /// switcher, Manage row, Settings host row). `previous`
+    /// is the host selected before the switch, when known:
+    /// on the first switch ever, the current globals are
+    /// that host's settings and are snapshotted to it
+    /// before the new host's bundle is applied or seeded.
+    static func switchTo(host: TemporaryHost, previous: TemporaryHost?) {
+        let newKey = gpHostProfileKey(host)
+        var all = store()
+        let active = activeProfileKey
+
+        // Snapshot the globals into the profile they
+        // currently belong to (the active one, else the
+        // previously selected host on the first switch).
+        let snapshotKey = active
+            ?? previous.map { gpHostProfileKey($0) }
+        if let snapshotKey = snapshotKey, snapshotKey != newKey {
+            all[snapshotKey] = currentBundle()
+        }
+
+        if active == newKey, all[newKey] != nil {
+            // Already on this host's profile; the snapshot
+            // above (skipped for the same key) and the
+            // globals already agree.
+            UserDefaults.standard.set(all, forKey: storeKey)
+            return
+        }
+
+        // Claim a profile stored under a UUID-less alias
+        // form (the host gained a UUID since), migrating
+        // it onto the current key.
+        var bundle = all[newKey]
+        if bundle == nil {
+            for alias in gpHostProfileAliasKeys(host) where alias != newKey {
+                if let found = all[alias] {
+                    bundle = found
+                    all.removeValue(forKey: alias)
+                    break
+                }
+            }
+        }
+
+        if let bundle = bundle {
+            all[newKey] = bundle
+            UserDefaults.standard.set(all, forKey: storeKey)
+            // Only mark the profile active once its bundle
+            // actually landed; a missing settings record
+            // keeps the old active key so the next switch
+            // retries instead of snapshotting globals that
+            // were never this host's into its profile.
+            if applyBundle(bundle) {
+                UserDefaults.standard.set(newKey, forKey: activeKeyKey)
+            }
+        } else {
+            // First switch to this host: seed from the
+            // current globals, change nothing.
+            all[newKey] = currentBundle()
+            UserDefaults.standard.set(all, forKey: storeKey)
+            UserDefaults.standard.set(newKey, forKey: activeKeyKey)
+        }
+    }
+
+    /// Settings note: which PC's profile the globals hold.
+    /// Nil before the first switch (no profile yet).
+    static func activeProfileHostName(in hosts: [TemporaryHost]) -> String? {
+        guard let active = activeProfileKey else { return nil }
+        if let host = hosts.first(where: {
+            gpHostProfileKey($0) == active
+                || gpHostProfileAliasKeys($0).contains(active)
+        }) {
+            return host.gpDisplayName()
+        }
+        return "another PC"
+    }
+}
+
+/// The Objective-C bridge for group C (GPSessionController
+/// and StreamFrameViewController): per-game override
+/// lookup at stream build, power-app detection, and the
+/// Connecting screen for a power-app launch.
+@objc(GPGroupCBridge)
+final class GPGroupCBridge: NSObject {
+    /// The per-game override as a dictionary of NSNumbers
+    /// (width/height/fps/bitrateKbps/layout, only the
+    /// fields set), or nil for no override. Also publishes
+    /// the transient active-stream keys: the app key the
+    /// panel edits, and the layout override (removed when
+    /// the game has none, so the global layout rules).
+    @objc static func perGameOverride(host: TemporaryHost,
+                                      app: TemporaryApp) -> NSDictionary? {
+        let defaults = UserDefaults.standard
+        guard let override = GPPerGameSettings.override(host: host, app: app)
+        else {
+            defaults.removeObject(forKey: GPPerGameSettings.activeAppKeyKey)
+            defaults.removeObject(forKey: GPPerGameSettings.activeLayoutKey)
+            return nil
+        }
+        defaults.set(GPCatalog.appKey(host: host, app: app),
+                     forKey: GPPerGameSettings.activeAppKeyKey)
+        if let layout = override.layout {
+            defaults.set(layout, forKey: GPPerGameSettings.activeLayoutKey)
+        } else {
+            defaults.removeObject(forKey: GPPerGameSettings.activeLayoutKey)
+        }
+        var result: [String: NSNumber] = [:]
+        if let width = override.width { result["width"] = NSNumber(value: width) }
+        if let height = override.height { result["height"] = NSNumber(value: height) }
+        if let fps = override.fps { result["fps"] = NSNumber(value: fps) }
+        if let bitrate = override.bitrateKbps {
+            result["bitrateKbps"] = NSNumber(value: bitrate)
+        }
+        if let layout = override.layout { result["layout"] = NSNumber(value: layout) }
+        return result as NSDictionary
+    }
+
+    /// Power entries as parallel arrays for the stream
+    /// panel's Power menu: kinds ("Sleep"/"Shut down"/
+    /// "Restart") and the apps themselves.
+    @objc static func powerAppKinds(host: TemporaryHost) -> [String] {
+        GPPowerApps.powerApps(for: host).map { $0.kind.rawValue }
+    }
+
+    @objc static func powerApps(host: TemporaryHost) -> [TemporaryApp] {
+        GPPowerApps.powerApps(for: host).map { $0.app }
+    }
+
+    /// Position-editor save: a per-game layout absorbs
+    /// the choice (returns true), else the caller writes
+    /// the global layout as before.
+    @objc static func updateActivePerGameLayout(_ layout: Int) -> Bool {
+        guard GPPerGameSettings.updateActiveStreamOverride(layout: layout)
+        else { return false }
+        UserDefaults.standard.set(
+            layout, forKey: GPPerGameSettings.activeLayoutKey)
+        return true
+    }
+
+    @objc static func isPowerCommandName(_ name: String) -> Bool {
+        GPPowerApps.isPowerCommandName(name)
+    }
+
+    @objc static func connectingViewController(host: TemporaryHost,
+                                               app: TemporaryApp) -> UIViewController {
+        GPConnectingViewController(host: host, app: app)
+    }
+}
+
 final class GPSettingsViewController: GPBaseViewController {
     private var session: GPSessionController { GPSessionController.shared() }
 
@@ -460,6 +693,19 @@ final class GPSettingsViewController: GPBaseViewController {
         // A-18: say so plainly when saves cannot land.
         if GPSettingsStore.current() == nil {
             dynamicStack.addArrangedSubview(GPSettingsStore.settingsUnavailableView())
+        }
+
+        // v2.60 group C: per-host profile note — these
+        // settings belong to one PC and are remembered for
+        // it when switching.
+        if let profileHost = GPHostProfiles.activeProfileHostName(in: session.hosts) {
+            dynamicStack.addArrangedSubview(gpLabel(
+                "Settings profile active for \(profileHost) — bitrate, resolution, frame rate, layout, touch mode, opacity, size and Optimize are remembered for this PC and restored when you switch back to it.",
+                font: GPFont.body(13), color: GPColor.textSecondary, lines: 0))
+        } else if session.hosts.count > 1 {
+            dynamicStack.addArrangedSubview(gpLabel(
+                "Each PC keeps its own settings profile — switch computer and GameParks remembers bitrate, resolution, frame rate, layout, touch mode, opacity, size and Optimize per PC.",
+                font: GPFont.body(13), color: GPColor.textSecondary, lines: 0))
         }
 
         // Stream presets
@@ -690,8 +936,8 @@ final class GPSettingsViewController: GPBaseViewController {
         // Hosts
         dynamicStack.addArrangedSubview(gpSectionHeader("Hosts"))
         // v2.60: the same switcher sheet Home's computer
-        // chip opens. (Per-host settings bundle: group C —
-        // the switch point itself is in the sheet.)
+        // chip opens; switching there applies the PC's
+        // settings profile (group C).
         let switchRow = GPRow()
         switchRow.titleLabel.text = "Switch computer"
         switchRow.subtitle = "Pick which PC Home and Library follow"
@@ -785,7 +1031,9 @@ final class GPSettingsViewController: GPBaseViewController {
             performContentRebuild()
             return
         }
+        let previous = GPSessionController.shared().selectedHost
         GPSessionController.shared().selectHost(host)
+        GPHostProfiles.switchTo(host: host, previous: previous)
         gpPushOnce(GPHostViewController(host: host)) // Review-13 B-L10
     }
 
@@ -1173,6 +1421,12 @@ func gpSegmented(items: [String]) -> UISegmentedControl {    let segmented = GPG
     func streamPanelDidChangeControllerSize(_ percent: Double)
     func streamPanelRequestsKeyboard()
     func streamPanelRequestsPaste()
+    /// v2.60 group C: copy the PC clipboard to this phone
+    /// (Apollo only; the stream screen explains honestly
+    /// when the host cannot do it).
+    func streamPanelRequestsCopyFromPC()
+    /// v2.60 group C: open the Power menu over the stream.
+    func streamPanelRequestsPower()
     /// v2.60: touch mode already saved by the panel; apply
     /// it to the live stream (handler + controls + zoom).
     func streamPanelDidChangeTouchMode(_ absolute: Bool)
@@ -1329,7 +1583,13 @@ final class GPStreamPanelViewController: UIViewController {
         // even when that record is missing.
         stack.addArrangedSubview(gpSectionHeader("Controller"))
         let layout = gpSegmented(items: ["PS5", "Xbox"])
-        layout.selectedSegmentIndex = min(max(GPSettingsStore.controllerLayout, 0), 1)
+        // v2.60 group C: a per-game layout override is what
+        // this stream started with — show that, not the
+        // global the override deliberately left alone.
+        let activeLayout = UserDefaults.standard
+            .object(forKey: GPPerGameSettings.activeLayoutKey) as? NSNumber
+        layout.selectedSegmentIndex = min(max(
+            activeLayout?.intValue ?? GPSettingsStore.controllerLayout, 0), 1)
         layout.addTarget(self, action: #selector(layoutChanged(_:)), for: .valueChanged)
         stack.addArrangedSubview(gpStreamPanelCard(title: "Controller layout", control: layout))
 
@@ -1373,6 +1633,28 @@ final class GPStreamPanelViewController: UIViewController {
         pasteButton.heightAnchor.constraint(equalToConstant: 48).isActive = true
         stack.addArrangedSubview(pasteButton)
 
+        // Copy from PC (v2.60 group C): the other direction.
+        // Apollo hosts can serve their clipboard; stock
+        // Sunshine cannot, and the stream screen says so
+        // plainly instead of pretending.
+        let copyButton = gpSecondaryButton("Copy from PC")
+        copyButton.addTarget(self, action: #selector(copyFromPCTapped), for: .touchUpInside)
+        copyButton.heightAnchor.constraint(equalToConstant: 48).isActive = true
+        stack.addArrangedSubview(copyButton)
+        stack.addArrangedSubview(gpLabel(
+            "Paste types this phone's clipboard into the PC. Copy from PC brings the PC's clipboard here (Apollo hosts only).",
+            font: GPFont.body(13), color: GPColor.textSecondary, lines: 0))
+
+        // Power (v2.60 group C): sleep/shutdown/restart via
+        // the PC's own power entries or Apollo server
+        // commands; the stream screen builds the menu and
+        // confirms before anything is sent.
+        stack.addArrangedSubview(gpSectionHeader("Power"))
+        let powerButton = gpSecondaryButton("Power…")
+        powerButton.addTarget(self, action: #selector(powerTapped), for: .touchUpInside)
+        powerButton.heightAnchor.constraint(equalToConstant: 48).isActive = true
+        stack.addArrangedSubview(powerButton)
+
         // A-18, same as the Settings screens: no settings record,
         // no silent no-op saves — say so and offer only what works
         // without the record (the aspect mode above).
@@ -1391,11 +1673,27 @@ final class GPStreamPanelViewController: UIViewController {
         savedHeight = runningHeight > 0 ? runningHeight : (cur.height?.intValue ?? 1080)
         savedBitrateKbps = min(max(runningBitrateKbps > 0
             ? runningBitrateKbps : (cur.bitrate?.intValue ?? 20000), 1000), 200000)
-        stagedWidth = cur.width?.intValue ?? savedWidth
-        stagedHeight = cur.height?.intValue ?? savedHeight
+        // v2.60 group C: with a per-game override running,
+        // the store holds the GLOBAL values this game
+        // deliberately does not use — staging from the
+        // store lit Apply on open and Apply would have
+        // overwritten the override with the globals. Stage
+        // from the running values instead; Apply then
+        // edits the override (see applyTapped).
+        let perGameActive = GPPerGameSettings.activeStreamHasOverride
+        stagedWidth = perGameActive ? savedWidth
+            : (cur.width?.intValue ?? savedWidth)
+        stagedHeight = perGameActive ? savedHeight
+            : (cur.height?.intValue ?? savedHeight)
 
         // Stream: resolution + bitrate, staged behind Apply.
         stack.addArrangedSubview(gpSectionHeader("Stream"))
+        if perGameActive {
+            stack.addArrangedSubview(gpLabel(
+                "Per-game settings are active for this game — resolution and bitrate changes here update this game's settings, not the global ones.",
+                font: GPFont.body(13, weight: .semibold),
+                color: GPColor.accent, lines: 0))
+        }
         resolutionSizes = [(1280, 720), (1920, 1080), (2560, 1440), (3840, 2160)]
         let standardSizes = resolutionSizes
         // Review-16 L2: the staged (store) pair gets its own
@@ -1427,7 +1725,9 @@ final class GPStreamPanelViewController: UIViewController {
         // range so stepper/label/staged/Apply all agree.
         // Review-16 L2: staged bitrate starts at the store
         // value, like the staged resolution above.
-        let clampedStagedKbps = min(max(cur.bitrate?.intValue ?? savedBitrateKbps, 1000), 200000)
+        let clampedStagedKbps = min(max(perGameActive
+            ? savedBitrateKbps
+            : (cur.bitrate?.intValue ?? savedBitrateKbps), 1000), 200000)
         stepper.value = Double(clampedStagedKbps) / 1000.0
         stepper.tintColor = GPColor.accent
         stepper.addTarget(self, action: #selector(bitrateChanged(_:)), for: .valueChanged)
@@ -1559,8 +1859,31 @@ final class GPStreamPanelViewController: UIViewController {
     }
 
     @objc private func layoutChanged(_ sender: UISegmentedControl) {
-        GPSettingsStore.controllerLayout = sender.selectedSegmentIndex
+        // v2.60 group C: with a per-game override running,
+        // the layout choice belongs to that game (and the
+        // transient key the next stream build reads), not
+        // the global layout every other game uses.
+        if GPPerGameSettings.updateActiveStreamOverride(
+            layout: sender.selectedSegmentIndex) {
+            UserDefaults.standard.set(
+                sender.selectedSegmentIndex,
+                forKey: GPPerGameSettings.activeLayoutKey)
+        } else {
+            GPSettingsStore.controllerLayout = sender.selectedSegmentIndex
+        }
         delegate?.streamPanelDidChangeControllerLayout(sender.selectedSegmentIndex)
+    }
+
+    @objc private func copyFromPCTapped() {
+        dismiss(animated: true) { [weak self] in
+            self?.delegate?.streamPanelRequestsCopyFromPC()
+        }
+    }
+
+    @objc private func powerTapped() {
+        dismiss(animated: true) { [weak self] in
+            self?.delegate?.streamPanelRequestsPower()
+        }
     }
 
     @objc private func openKeyboardTapped() {
@@ -1648,8 +1971,15 @@ final class GPStreamPanelViewController: UIViewController {
                 || stagedBitrateKbps != savedBitrateKbps else { return }
         applyInFlight = true
         applyButton?.isEnabled = false
-        guard GPSettingsStore.save(width: stagedWidth, height: stagedHeight,
-                                   bitrateKbps: stagedBitrateKbps) else {
+        // v2.60 group C: a per-game override absorbs the
+        // change; the globals are written only when this
+        // game has no override, exactly as before.
+        let saved = GPPerGameSettings.updateActiveStreamOverride(
+                width: stagedWidth, height: stagedHeight,
+                bitrateKbps: stagedBitrateKbps)
+            || GPSettingsStore.save(width: stagedWidth, height: stagedHeight,
+                                    bitrateKbps: stagedBitrateKbps)
+        guard saved else {
             applyInFlight = false
             refreshApply()
             let alert = UIAlertController(
@@ -2062,5 +2392,242 @@ final class GPPositionEditorViewController: UIViewController,
         default:
             break
         }
+    }
+}
+
+// MARK: - Per-game settings sheet (v2.60 group C)
+
+/// One game's stream overrides, edited in place: every
+/// control saves immediately (like Settings), "Global"
+/// clears that field back to the global setting, and
+/// Reset clears the whole override. The global settings
+/// are never written here.
+final class GPPerGameSettingsViewController: GPBaseViewController {
+    private let host: TemporaryHost
+    private let app: TemporaryApp
+    private let dynamicStack = UIStackView()
+    /// Called after every change so the presenting screen
+    /// can refresh its per-game badge.
+    var onChange: (() -> Void)?
+
+    private let resolutionSizes: [(width: Int, height: Int)] = [
+        (1280, 720), (1920, 1080), (2560, 1440), (3840, 2160),
+    ]
+    private let frameRates = [30, 60, 90, 120]
+
+    init(host: TemporaryHost, app: TemporaryApp) {
+        self.host = host
+        self.app = app
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        contentStack.addArrangedSubview(makeHeader(
+            title: "Per-game settings",
+            subtitle: app.gpDisplayName(), showsBack: false))
+        dynamicStack.axis = .vertical
+        dynamicStack.spacing = 16
+        contentStack.addArrangedSubview(dynamicStack)
+        let done = gpPrimaryButton("Done")
+        done.addTarget(self, action: #selector(doneTapped), for: .touchUpInside)
+        contentStack.addArrangedSubview(done)
+        rebuildContent()
+    }
+
+    @objc private func doneTapped() {
+        dismiss(animated: true)
+    }
+
+    private var current: GPPerGameOverride {
+        GPPerGameSettings.override(host: host, app: app)
+            ?? GPPerGameOverride()
+    }
+
+    private func save(_ override: GPPerGameOverride) {
+        GPPerGameSettings.save(override, host: host, app: app)
+        onChange?()
+        performContentRebuild()
+    }
+
+    override func rebuildContent() {
+        dynamicStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        let override = current
+        let global = GPSettingsStore.current()
+
+        if override.isEmpty {
+            dynamicStack.addArrangedSubview(gpLabel(
+                "This game uses your global stream settings. Pick a value below to give it its own — it applies automatically every time this game launches, and the global settings stay untouched.",
+                font: GPFont.body(13), color: GPColor.textSecondary, lines: 0))
+        } else {
+            dynamicStack.addArrangedSubview(gpLabel(
+                "Per-game settings active for this game: \(override.summary). Fields set to Global follow your global stream settings.",
+                font: GPFont.body(13, weight: .semibold),
+                color: GPColor.accent, lines: 0))
+        }
+
+        // Resolution: Global + the standard sizes (plus the
+        // stored pair when it sits outside the list).
+        var sizes = resolutionSizes
+        if let width = override.width, let height = override.height,
+           !sizes.contains(where: { $0.width == width && $0.height == height }) {
+            sizes.append((width, height))
+        }
+        let resolutionItems = ["Global"] + sizes.map {
+            $0.height == 2160 ? "4K" : "\($0.height)p"
+        }
+        let resolution = gpSegmented(items: resolutionItems)
+        if let width = override.width, let height = override.height,
+           let index = sizes.firstIndex(where: {
+               $0.width == width && $0.height == height }) {
+            resolution.selectedSegmentIndex = index + 1
+        } else {
+            resolution.selectedSegmentIndex = 0
+        }
+        resolution.tag = sizes.count
+        resolution.addTarget(self, action: #selector(resolutionChanged(_:)),
+                             for: .valueChanged)
+        // The segment table travels with the control.
+        objc_setAssociatedObject(resolution, &Self.sizesKey,
+                                 sizes.map { [$0.width, $0.height] },
+                                 .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+        dynamicStack.addArrangedSubview(gpStreamPanelCard(
+            title: "Resolution (global: \(global?.width?.intValue ?? 1920)×\(global?.height?.intValue ?? 1080))",
+            control: resolution))
+
+        // Frame rate.
+        var rates = frameRates
+        if let fps = override.fps, !rates.contains(fps) {
+            rates.append(fps)
+            rates.sort()
+        }
+        let fpsControl = gpSegmented(items: ["Global"] + rates.map { "\($0)" })
+        fpsControl.selectedSegmentIndex = override.fps
+            .flatMap { rates.firstIndex(of: $0) }.map { $0 + 1 } ?? 0
+        objc_setAssociatedObject(fpsControl, &Self.ratesKey, rates,
+                                 .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+        fpsControl.addTarget(self, action: #selector(fpsChanged(_:)),
+                             for: .valueChanged)
+        dynamicStack.addArrangedSubview(gpStreamPanelCard(
+            title: "Frame rate (global: \(GPSettingsStore.fpsSummary(stored: global?.framerate?.intValue ?? 60)))",
+            control: fpsControl))
+
+        // Bitrate: a Global switch plus the panel's stepper.
+        let bitrateRow = GPSwitchRow()
+        bitrateRow.titleLabel.text = "Use global bitrate"
+        bitrateRow.subtitle = "Global is \(gpFormatBitrate(global?.bitrate?.intValue ?? 20000))"
+        bitrateRow.isOn = override.bitrateKbps == nil
+        bitrateRow.onToggle = { [weak self] useGlobal in
+            guard let self = self else { return }
+            var value = self.current
+            value.bitrateKbps = useGlobal
+                ? nil
+                : (GPSettingsStore.current()?.bitrate?.intValue ?? 20000)
+            self.save(value)
+        }
+        dynamicStack.addArrangedSubview(bitrateRow)
+        if let bitrateKbps = override.bitrateKbps {
+            let card = UIView()
+            card.backgroundColor = GPColor.panelRaised
+            card.layer.cornerRadius = 16
+            let stepper = GPGuardedStepper()
+            stepper.minimumValue = 1
+            stepper.maximumValue = 200
+            stepper.stepValue = 1
+            stepper.value = Double(min(max(bitrateKbps, 1000), 200000)) / 1000.0
+            stepper.tintColor = GPColor.accent
+            stepper.addTarget(self, action: #selector(bitrateChanged(_:)),
+                              for: .valueChanged)
+            let row = UIStackView(arrangedSubviews: [
+                gpLabel("Bitrate for this game",
+                        font: GPFont.body(16, weight: .semibold),
+                        color: GPColor.textPrimary, lines: 1),
+                gpLabel(gpFormatBitrate(bitrateKbps),
+                        font: GPFont.body(15, weight: .semibold),
+                        color: GPColor.textPrimary, lines: 1),
+                stepper,
+            ])
+            row.axis = .horizontal
+            row.alignment = .center
+            row.spacing = 10
+            row.translatesAutoresizingMaskIntoConstraints = false
+            card.addSubview(row)
+            NSLayoutConstraint.activate([
+                row.topAnchor.constraint(equalTo: card.topAnchor, constant: 12),
+                row.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -12),
+                row.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 16),
+                row.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -16),
+            ])
+            dynamicStack.addArrangedSubview(card)
+        }
+
+        // Controller layout.
+        let layout = gpSegmented(items: ["Global", "PS5", "Xbox"])
+        layout.selectedSegmentIndex = override.layout.map { $0 + 1 } ?? 0
+        layout.addTarget(self, action: #selector(layoutChanged(_:)),
+                         for: .valueChanged)
+        dynamicStack.addArrangedSubview(gpStreamPanelCard(
+            title: "Controller layout (global: \(GPSettingsStore.controllerLayout == 1 ? "Xbox" : "PS5"))",
+            control: layout))
+
+        if !override.isEmpty {
+            let reset = gpSecondaryButton("Reset to global settings")
+            reset.addTarget(self, action: #selector(resetTapped),
+                            for: .touchUpInside)
+            dynamicStack.addArrangedSubview(reset)
+        }
+    }
+
+    private static var sizesKey: UInt8 = 0
+    private static var ratesKey: UInt8 = 0
+
+    @objc private func resolutionChanged(_ sender: UISegmentedControl) {
+        var value = current
+        if sender.selectedSegmentIndex <= 0 {
+            value.width = nil
+            value.height = nil
+        } else if let sizes = objc_getAssociatedObject(
+                    sender, &Self.sizesKey) as? [[Int]],
+                  sizes.indices.contains(sender.selectedSegmentIndex - 1) {
+            let size = sizes[sender.selectedSegmentIndex - 1]
+            value.width = size[0]
+            value.height = size[1]
+        }
+        save(value)
+    }
+
+    @objc private func fpsChanged(_ sender: UISegmentedControl) {
+        var value = current
+        if sender.selectedSegmentIndex <= 0 {
+            value.fps = nil
+        } else if let rates = objc_getAssociatedObject(
+                    sender, &Self.ratesKey) as? [Int],
+                  rates.indices.contains(sender.selectedSegmentIndex - 1) {
+            value.fps = rates[sender.selectedSegmentIndex - 1]
+        }
+        save(value)
+    }
+
+    @objc private func bitrateChanged(_ sender: UIStepper) {
+        var value = current
+        value.bitrateKbps = Int((sender.value * 1000).rounded())
+        save(value)
+    }
+
+    @objc private func layoutChanged(_ sender: UISegmentedControl) {
+        var value = current
+        value.layout = sender.selectedSegmentIndex <= 0
+            ? nil : sender.selectedSegmentIndex - 1
+        save(value)
+    }
+
+    @objc private func resetTapped() {
+        GPPerGameSettings.clear(host: host, app: app)
+        onChange?()
+        performContentRebuild()
     }
 }

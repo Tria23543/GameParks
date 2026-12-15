@@ -168,6 +168,15 @@ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
 }
 @end
 
+@implementation GPClipboardResponse
+@synthesize data, statusCode, statusMessage;
+- (void) populateWithData:(NSData *)data {
+    // Raw clipboard text: no XML parse, no transcoding.
+    // HttpManager sets statusCode from the HTTP response.
+    self.data = data;
+}
+@end
+
 @implementation HttpManager {
     NSString* _urlSafeHostName;
     NSString* _baseHTTPURL;
@@ -490,8 +499,9 @@ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
         httpStatusCode = taskDelegate.httpStatusCode;
         httpStatusMessage = taskDelegate.httpStatusMessage;
         NSData *data = taskDelegate.data;
-        if ([request.response isKindOfClass:[AppAssetResponse class]]) {
-            requestResp = data; // binary box art, never XML-fixed
+        if ([request.response isKindOfClass:[AppAssetResponse class]]
+            || [request.response isKindOfClass:[GPClipboardResponse class]]) {
+            requestResp = data; // binary box art / raw clipboard text, never XML-fixed
         } else {
             // Unconditional: fixXmlVersion: itself decides —
             // genuine UTF-16 is transcoded, the lying UTF-16
@@ -512,7 +522,9 @@ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
         // status can only come from the HTTP response itself. Populate
         // it here so the retriever can refuse non-200 bodies instead of
         // caching an error page as box art.
-        if ([request.response isKindOfClass:[AppAssetResponse class]] && httpStatusCode != -1) {
+        if (([request.response isKindOfClass:[AppAssetResponse class]]
+             || [request.response isKindOfClass:[GPClipboardResponse class]])
+            && httpStatusCode != -1) {
             request.response.statusCode = httpStatusCode;
             request.response.statusMessage = httpStatusMessage;
         }
@@ -704,6 +716,15 @@ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
     
     NSString* urlString = [NSString stringWithFormat:@"%@/cancel?uniqueid=%@", _baseHTTPSURL, _uniqueId];
     return [self createRequestFromString:urlString timeout:LONG_TIMEOUT_SEC];
+}
+
+- (NSURLRequest*) newClipboardRequest {
+    if (![self ensureHttpsUrlPopulated:NO]) {
+        return nil;
+    }
+
+    NSString* urlString = [NSString stringWithFormat:@"%@/actions/clipboard?uniqueid=%@&type=text", _baseHTTPSURL, _uniqueId];
+    return [self createRequestFromString:urlString timeout:NORMAL_TIMEOUT_SEC];
 }
 
 - (NSURLRequest*) newAppAssetRequestWithAppId:(NSString *)appId {

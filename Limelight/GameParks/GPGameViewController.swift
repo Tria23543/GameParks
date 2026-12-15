@@ -277,10 +277,15 @@ final class GPGameViewController: GPBaseViewController {
 
         // Stats row. B-41: the height goes through the same label
         // mapping Stream settings uses — 2160 is "4K", not "2160p".
+        // v2.60 group C: the tile shows what THIS game will
+        // actually stream at (per-game override over global).
         let currentSettings = DataManager().getSettings()
-        let settingsHeight = currentSettings?.height?.intValue ?? 1080
+        let perGameOverride = GPPerGameSettings.override(host: host, app: app)
+        let settingsHeight = perGameOverride?.height
+            ?? currentSettings?.height?.intValue ?? 1080
         let settingsFps = GPSettingsStore.effectiveFps(
-            stored: currentSettings?.framerate?.intValue ?? 60) // Round-30: display clamp
+            stored: perGameOverride?.fps
+                ?? currentSettings?.framerate?.intValue ?? 60) // Round-30: display clamp
         let streamSummary = "\(settingsHeight == 2160 ? "4K" : "\(settingsHeight)p")\(settingsFps)"
         let statsRow = UIStackView(arrangedSubviews: [
             statTile(title: "Played", value: gpFormatPlaytime(GPStats.shared.seconds(forAppKey: key))),
@@ -331,10 +336,18 @@ final class GPGameViewController: GPBaseViewController {
             dynamicStack.addArrangedSubview(showRow)
         }
 
-        let perGameRow = GPRow(showsChevron: false)
+        // v2.60 group C: real per-game settings, with the
+        // active badge in the row itself.
+        let perGameRow = GPRow()
         perGameRow.titleLabel.text = "Per-game settings"
-        perGameRow.subtitle = "One stream setup for every game"
-        perGameRow.valueLabel.text = "Info"
+        if let perGameOverride = perGameOverride {
+            perGameRow.subtitle = "Active for this game · \(perGameOverride.summary)"
+            perGameRow.valueLabel.text = "On"
+            perGameRow.valueLabel.textColor = GPColor.accent
+        } else {
+            perGameRow.subtitle = "Bitrate, resolution, frame rate and layout for this game only"
+            perGameRow.valueLabel.text = "Off"
+        }
         perGameRow.addTarget(self, action: #selector(perGameSettingsTapped), for: .touchUpInside)
         dynamicStack.addArrangedSubview(perGameRow)
 
@@ -504,8 +517,11 @@ final class GPGameViewController: GPBaseViewController {
     }
 
     @objc private func perGameSettingsTapped() {
-        presentAlert(title: "Per-game settings",
-                     message: "GameParks uses one stream setup for every game, so the picture behaves the same everywhere. Change it any time in Settings → Stream settings.")
+        let sheet = GPPerGameSettingsViewController(host: host, app: app)
+        sheet.onChange = { [weak self] in
+            self?.requestContentRebuild()
+        }
+        gpPresentOnce(sheet)
     }
 
     @objc private func launchOptionsTapped() {

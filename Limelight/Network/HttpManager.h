@@ -11,6 +11,12 @@
 #import "StreamConfiguration.h"
 #import "TemporaryHost.h"
 
+// v2.60 group C: Apollo clipboard body — raw text, never
+// XML. populateWithData: stores the bytes verbatim; the
+// HTTP status is filled in by HttpManager (like box art).
+@interface GPClipboardResponse : HttpResponse
+@end
+
 @interface HttpManager : NSObject <NSURLSessionDelegate>
 
 - (id) initWithHost:(TemporaryHost*) host;
@@ -33,6 +39,9 @@
 - (NSURLRequest*) newHttpServerInfoRequest;
 - (NSURLRequest*) newLaunchOrResumeRequest:(NSString*)verb config:(StreamConfiguration*)config;
 - (NSURLRequest*) newQuitAppRequest;
+// v2.60 group C: Apollo GET /actions/clipboard?type=text
+// over paired HTTPS (nil without an HTTPS URL).
+- (NSURLRequest*) newClipboardRequest;
 - (NSURLRequest*) newAppAssetRequestWithAppId:(NSString*)appId;
 - (void) executeRequestSynchronously:(HttpRequest*)request;
 

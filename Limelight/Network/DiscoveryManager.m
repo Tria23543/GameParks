@@ -1036,6 +1036,16 @@
                 existingHost.gpLocalAddressCandidates = nil;
             }
         }
+        // v2.60 group C: Apollo extensions merge only
+        // when the sighting actually carried them — a
+        // sighting without the tags (HTTP, mDNS) must not
+        // clear what paired HTTPS reported.
+        if (host.gpApolloPermission != nil) {
+            existingHost.gpApolloPermission = host.gpApolloPermission;
+        }
+        if (host.gpServerCommands != nil) {
+            existingHost.gpServerCommands = host.gpServerCommands;
+        }
         if (host.gpClearedAddressFields.count > 0) {
             NSMutableSet<NSString*> *cleared = [NSMutableSet
                 setWithSet:existingHost.gpClearedAddressFields ?: [NSSet set]];

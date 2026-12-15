@@ -60,6 +60,8 @@ static const float POLL_RATE = 2.0f; // Poll every 2 seconds
     snapshot.gpClearedAddressFields = source.gpClearedAddressFields;
     snapshot.mac = source.mac;
     snapshot.serverCodecModeSupport = source.serverCodecModeSupport;
+    snapshot.gpApolloPermission = source.gpApolloPermission; // v2.60 group C
+    snapshot.gpServerCommands = source.gpServerCommands;
     snapshot.name = source.name;
     snapshot.uuid = source.uuid;
     return snapshot;

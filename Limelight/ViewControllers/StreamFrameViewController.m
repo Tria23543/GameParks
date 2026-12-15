@@ -127,6 +127,12 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
     // this screen is free.
     NSMutableArray<NSDictionary *> *_gpPendingStreamAlerts;
     BOOL _gpAlertDrainScheduled;
+    // v2.60 group C: a deliberate power action is ending
+    // this session (quit-then-launch power entry, or an
+    // Apollo power command). The termination that follows
+    // is expected — no failure alert, no pop to root; the
+    // power flow itself moves the stack.
+    BOOL _gpPowerActionInFlight;
     // Review-31: a failure alert has been queued — the
     // session is dead and only its OK (exit) remains, so
     // the menu suspension must never be released again
@@ -919,6 +925,288 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
     [_streamView pasteText:text];
 }
 
+// v2.60 group C: Copy from PC — Apollo clipboard read
+// over paired HTTPS, manual tap only. Stock Sunshine
+// and missing permission are distinct, honest answers.
+- (void)streamPanelRequestsCopyFromPC {
+    TemporaryHost *host = [[GPSessionController sharedController]
+        hostForConfig:self.streamConfig];
+    if (host == nil) {
+        UIAlertController *alert = [UIAlertController
+            alertControllerWithTitle:@"Couldn't copy from the PC"
+            message:@"GameParks couldn't tell which PC this stream belongs to, so nothing was copied."
+            preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"OK"
+            style:UIAlertActionStyleDefault handler:nil]];
+        [self gpEnqueueStreamAlert:alert failure:NO];
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
+    [[GPSessionController sharedController]
+        fetchClipboardTextFromHost:host
+        completion:^(GPClipboardResult result, NSString *text,
+                     NSString *message) {
+        StreamFrameViewController *strongSelf = weakSelf;
+        if (strongSelf == nil || strongSelf->_gpTornDown) {
+            return;
+        }
+        UIAlertController *alert;
+        if (result == GPClipboardResultSuccess && text.length > 0) {
+            [UIPasteboard generalPasteboard].string = text;
+            alert = [UIAlertController
+                alertControllerWithTitle:@"Copied from PC"
+                message:[NSString stringWithFormat:
+                    @"%lu characters are now on this phone's clipboard — paste them anywhere.",
+                    (unsigned long)text.length]
+                preferredStyle:UIAlertControllerStyleAlert];
+        } else {
+            NSString *title = result == GPClipboardResultNotSupported
+                ? @"Copy from PC isn't available"
+                : result == GPClipboardResultNoPermission
+                    ? @"Clipboard permission needed"
+                    : result == GPClipboardResultEmpty
+                        ? @"PC clipboard is empty"
+                        : @"Couldn't copy from the PC";
+            alert = [UIAlertController alertControllerWithTitle:title
+                message:message ?: @"Nothing was copied."
+                preferredStyle:UIAlertControllerStyleAlert];
+        }
+        [alert addAction:[UIAlertAction actionWithTitle:@"OK"
+            style:UIAlertActionStyleDefault handler:nil]];
+        [strongSelf gpEnqueueStreamAlert:alert failure:NO];
+    }];
+}
+
+// v2.60 group C: the in-stream Power menu. Sleep /
+// shutdown / restart run through the PC's own Sunshine
+// power entries (detached apps the user created) or
+// Apollo server commands the host advertised; stock
+// Sunshine with neither gets setup steps, not a fake
+// button. Every action confirms first and says the
+// session ends.
+- (void)streamPanelRequestsPower {
+    if (_gpTornDown || _gpStreamFailed || _gpPowerActionInFlight) {
+        return;
+    }
+    TemporaryHost *host = [[GPSessionController sharedController]
+        hostForConfig:self.streamConfig];
+    NSArray<NSString *> *kinds = host != nil
+        ? [GPGroupCBridge powerAppKindsWithHost:host] : @[];
+    NSArray<TemporaryApp *> *apps = host != nil
+        ? [GPGroupCBridge powerAppsWithHost:host] : @[];
+    NSArray<NSString *> *commands = host.gpServerCommands ?: @[];
+    BOOL canServerCmd = host.gpApolloPermission != nil
+        && (host.gpApolloPermission.unsignedIntValue & 0x100000) != 0;
+
+    UIAlertController *sheet = [UIAlertController
+        alertControllerWithTitle:@"Power"
+        message:nil preferredStyle:UIAlertControllerStyleActionSheet];
+    __weak typeof(self) weakSelf = self;
+    for (NSUInteger i = 0; i < kinds.count && i < apps.count; i++) {
+        NSString *kind = kinds[i];
+        TemporaryApp *app = apps[i];
+        [sheet addAction:[UIAlertAction
+            actionWithTitle:[NSString stringWithFormat:@"%@ PC", kind]
+            style:[kind isEqualToString:@"Shut down"]
+                ? UIAlertActionStyleDestructive
+                : UIAlertActionStyleDefault
+            handler:^(UIAlertAction *action) {
+                [weakSelf gpConfirmPowerApp:app kind:kind host:host];
+            }]];
+    }
+    if (canServerCmd) {
+        for (NSUInteger i = 0; i < commands.count && i <= 255; i++) {
+            NSString *name = commands[i];
+            if (name.length == 0) {
+                continue; // index alignment kept; nothing to label
+            }
+            [sheet addAction:[UIAlertAction
+                actionWithTitle:name
+                style:UIAlertActionStyleDefault
+                handler:^(UIAlertAction *action) {
+                    [weakSelf gpConfirmServerCommand:name
+                                                 index:(uint8_t)i];
+                }]];
+        }
+    }
+    if (sheet.actions.count == 0) {
+        sheet.message = commands.count > 0 && !canServerCmd
+            ? @"This Apollo PC advertises server commands, but hasn't given this phone server-command permission. Grant it in Apollo's web UI on the PC, under this device's permissions."
+            : @"Sunshine has no built-in sleep, shutdown or restart button. To add one: in Sunshine's web UI on the PC, add an application named e.g. “Sleep PC” (or “Shutdown PC” / “Restart PC”), set it to run detached, with the PC's sleep/shutdown/restart command. It then appears here by itself.";
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel"
+        style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.sourceView = self.view;
+    sheet.popoverPresentationController.sourceRect =
+        CGRectMake(CGRectGetMidX(self.view.bounds),
+                   CGRectGetMidY(self.view.bounds), 1, 1);
+    [self gpEnqueueStreamAlert:sheet failure:NO];
+}
+
+- (void)gpConfirmPowerApp:(TemporaryApp *)app
+                     kind:(NSString *)kind
+                     host:(TemporaryHost *)host {
+    if (_gpTornDown || _gpPowerActionInFlight || host == nil) {
+        return;
+    }
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:
+            [NSString stringWithFormat:@"%@ the PC?", kind]
+        message:[NSString stringWithFormat:
+            @"This ends this stream and your game session, then runs the “%@” entry in Sunshine on the PC. Unsaved work on the PC may be lost.",
+            app.name.length > 0 ? app.name : kind]
+        preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel"
+        style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:kind
+        style:[kind isEqualToString:@"Shut down"]
+            ? UIAlertActionStyleDestructive
+            : UIAlertActionStyleDefault
+        handler:^(UIAlertAction *action) {
+            [weakSelf gpRunPowerApp:app host:host];
+        }]];
+    [self gpEnqueueStreamAlert:alert failure:NO];
+}
+
+// Quit the running session first (launching a different
+// app over a live session is refused by the host), then
+// swap this screen for the Connecting screen launching
+// the power entry — the restart swap's shape.
+- (void)gpRunPowerApp:(TemporaryApp *)powerApp
+                 host:(TemporaryHost *)host {
+    if (_gpTornDown || _gpPowerActionInFlight) {
+        return;
+    }
+    _gpPowerActionInFlight = YES;
+    GPSessionController *session = [GPSessionController sharedController];
+    TemporaryApp *running = [session runningAppForHost:host];
+    __weak typeof(self) weakSelf = self;
+    void (^launch)(void) = ^{
+        StreamFrameViewController *strongSelf = weakSelf;
+        if (strongSelf == nil) {
+            return;
+        }
+        UINavigationController *nav = strongSelf.navigationController;
+        NSMutableArray *stack = [nav.viewControllers mutableCopy];
+        NSUInteger index = [stack indexOfObject:strongSelf];
+        if (index == NSNotFound) {
+            strongSelf->_gpPowerActionInFlight = NO;
+            return;
+        }
+        powerApp.host = host;
+        UIViewController *connecting = [GPGroupCBridge
+            connectingViewControllerWithHost:host app:powerApp];
+        [strongSelf->_statsUpdateTimer invalidate];
+        strongSelf->_statsUpdateTimer = nil;
+        if (strongSelf->_inactivityTimer != nil) {
+            [strongSelf->_inactivityTimer invalidate];
+            strongSelf->_inactivityTimer = nil;
+        }
+        stack[index] = connecting;
+        [nav setViewControllers:stack animated:NO];
+    };
+    if (running != nil && ![running.id isEqualToString:powerApp.id]) {
+        running.host = host;
+        [session quitApp:running onHost:host
+              completion:^(BOOL success) {
+            StreamFrameViewController *strongSelf = weakSelf;
+            if (strongSelf == nil) {
+                return;
+            }
+            if (success) {
+                launch();
+            } else {
+                strongSelf->_gpPowerActionInFlight = NO;
+                UIAlertController *alert = [UIAlertController
+                    alertControllerWithTitle:@"Couldn't end the session"
+                    message:@"The running game couldn't be quit, so the power action wasn't sent. End the stream first, then use Power on the PC page."
+                    preferredStyle:UIAlertControllerStyleAlert];
+                [alert addAction:[UIAlertAction actionWithTitle:@"OK"
+                    style:UIAlertActionStyleDefault handler:nil]];
+                [strongSelf gpEnqueueStreamAlert:alert failure:NO];
+            }
+        }];
+    } else {
+        launch();
+    }
+}
+
+- (void)gpConfirmServerCommand:(NSString *)name index:(uint8_t)index {
+    if (_gpTornDown || _gpPowerActionInFlight) {
+        return;
+    }
+    BOOL powerLike = [GPGroupCBridge isPowerCommandName:name];
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:
+            [NSString stringWithFormat:@"Run “%@” on the PC?", name]
+        message:powerLike
+            ? @"This sends the command to the PC and ends this stream session. Unsaved work on the PC may be lost."
+            : @"This sends the command to the PC. Apollo gives no confirmation back, so GameParks can only tell you it was sent."
+        preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel"
+        style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Run"
+        style:powerLike ? UIAlertActionStyleDestructive
+                        : UIAlertActionStyleDefault
+        handler:^(UIAlertAction *action) {
+            [weakSelf gpRunServerCommand:name index:index
+                                powerLike:powerLike];
+        }]];
+    [self gpEnqueueStreamAlert:alert failure:NO];
+}
+
+- (void)gpRunServerCommand:(NSString *)name
+                     index:(uint8_t)index
+                 powerLike:(BOOL)powerLike {
+    if (_gpTornDown || _gpPowerActionInFlight) {
+        return;
+    }
+    if (powerLike) {
+        _gpPowerActionInFlight = YES;
+    }
+    int result = LiSendExecServerCmd(index);
+    if (result != 0) {
+        _gpPowerActionInFlight = NO;
+        UIAlertController *alert = [UIAlertController
+            alertControllerWithTitle:@"Couldn't send the command"
+            message:result == LI_ERR_UNSUPPORTED
+                ? @"This PC's server software doesn't accept server commands."
+                : @"The command couldn't be sent — the stream connection may have dropped. Nothing was run on the PC."
+            preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"OK"
+            style:UIAlertActionStyleDefault handler:nil]];
+        [self gpEnqueueStreamAlert:alert failure:NO];
+        return;
+    }
+    if (powerLike) {
+        // Give the reliable control message a beat to
+        // land, then leave — the PC is going away and
+        // the termination is expected (flag above).
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                     (int64_t)(1.5 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            StreamFrameViewController *strongSelf = weakSelf;
+            if (strongSelf != nil && !strongSelf->_gpTornDown
+                && strongSelf.navigationController.topViewController
+                    == strongSelf) {
+                [strongSelf returnToMainFrame];
+            }
+        });
+    } else {
+        UIAlertController *alert = [UIAlertController
+            alertControllerWithTitle:@"Command sent"
+            message:[NSString stringWithFormat:
+                @"“%@” was sent to the PC. Apollo doesn't report back whether it ran.", name]
+            preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"OK"
+            style:UIAlertActionStyleDefault handler:nil]];
+        [self gpEnqueueStreamAlert:alert failure:NO];
+    }
+}
+
 // Review-9 B-L4: YES only when the swap actually happened, so
 // the panel moves the stats bitrate after a confirmed restart.
 // GameParks v2.60: touchpad mode applies live. The setting
@@ -970,8 +1258,14 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
     GPPositionEditorViewController *editor =
         [[GPPositionEditorViewController alloc] init];
     editor.standalonePreview = NO;
-    NSInteger layout = [[NSUserDefaults standardUserDefaults]
-        integerForKey:@"GPControllerLayout"];
+    // v2.60 group C: edit the layout this stream is
+    // actually using (per-game override when present).
+    NSNumber *perGameLayout = [[NSUserDefaults standardUserDefaults]
+        objectForKey:@"GPActiveStreamLayout"];
+    NSInteger layout = perGameLayout != nil
+        ? perGameLayout.integerValue
+        : [[NSUserDefaults standardUserDefaults]
+            integerForKey:@"GPControllerLayout"];
     editor.initialLayout = MIN(MAX(layout, 0), 1);
     NSInteger level = [_streamView gpOnScreenControlsLevelRaw];
     editor.initialLevel = (level == 2 || level == 3) ? level : 3;
@@ -1017,14 +1311,23 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
             return;
         }
         if (saved) {
-            [[NSUserDefaults standardUserDefaults]
-                setInteger:MIN(MAX(editorLayout, 0), 1)
-                    forKey:@"GPControllerLayout"];
+            // v2.60 group C: per-game layout absorbs the
+            // choice; otherwise the global, as before.
+            if (![GPGroupCBridge updateActivePerGameLayout:
+                    MIN(MAX(editorLayout, 0), 1)]) {
+                [[NSUserDefaults standardUserDefaults]
+                    setInteger:MIN(MAX(editorLayout, 0), 1)
+                        forKey:@"GPControllerLayout"];
+            }
             [strongSelf->_streamView
                 setOnScreenControllerLayout:MIN(MAX(editorLayout, 0), 1)];
         } else {
-            NSInteger stored = [[NSUserDefaults standardUserDefaults]
-                integerForKey:@"GPControllerLayout"];
+            NSNumber *perGameLayout = [[NSUserDefaults standardUserDefaults]
+                objectForKey:@"GPActiveStreamLayout"];
+            NSInteger stored = perGameLayout != nil
+                ? perGameLayout.integerValue
+                : [[NSUserDefaults standardUserDefaults]
+                    integerForKey:@"GPControllerLayout"];
             [strongSelf->_streamView
                 setOnScreenControllerLayout:MIN(MAX(stored, 0), 1)];
         }
@@ -1675,6 +1978,11 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
         // late termination from a swapped-out screen cannot
         // end its successor's session.
         [[GPStats shared] endSession];
+        // v2.60 group C: deliberate power action — this
+        // termination is the point, not a failure.
+        if (self->_gpPowerActionInFlight) {
+            return;
+        }
         // Allow the display to go to sleep now (Review-30:
         // only if this screen still owns the chrome).
         [self gpReleaseIdleTimer];
@@ -1800,6 +2108,9 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
         // connectionTerminated:). A merely pending session
         // records nothing.
         [[GPStats shared] endSession];
+        if (self->_gpPowerActionInFlight) {
+            return; // v2.60 group C: see connectionTerminated:
+        }
         // Allow the display to go to sleep now (Review-30:
         // only if this screen still owns the chrome).
         [self gpReleaseIdleTimer];

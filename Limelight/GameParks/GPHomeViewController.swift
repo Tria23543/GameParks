@@ -763,15 +763,17 @@ final class GPHostSwitcherViewController: GPBaseViewController {
             return
         }
         let session = GPSessionController.shared()
+        let previous = session.selectedHost
         session.selectHost(host)
+        // v2.60 group C: apply the newly selected host's
+        // settings profile (seeding it from the current
+        // globals on first switch) — this is the one
+        // switch point both the Home chip and Settings
+        // route through.
+        GPHostProfiles.switchTo(host: host, previous: previous)
         // Same activation the old Home switcher chips used:
         // probe/fetch the newly selected PC, never pair
         // unprompted.
-        // TODO(group C, per-host settings): when the
-        // per-host settings bundle lands, apply the newly
-        // selected host's bundle here, right after
-        // selectHost — this is the one switch point both
-        // the Home chip and Settings route through.
         session.activateHost(host, userInitiated: false,
                              skipFastPath: false, mayPair: false)
         let onSwitched = self.onSwitched
@@ -783,7 +785,11 @@ final class GPHostSwitcherViewController: GPBaseViewController {
             performContentRebuild()
             return
         }
+        // Selecting is switching: the host's settings
+        // profile follows, like the switch rows above.
+        let previous = GPSessionController.shared().selectedHost
         GPSessionController.shared().selectHost(host)
+        GPHostProfiles.switchTo(host: host, previous: previous)
         let onManageHost = self.onManageHost
         dismiss(animated: true) { onManageHost?(host) }
     }

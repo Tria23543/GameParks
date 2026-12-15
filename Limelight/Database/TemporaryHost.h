@@ -37,6 +37,15 @@
 @property (atomic, nullable, retain) NSSet<NSString*> *gpClearedAddressFields;
 @property (atomic, nullable, retain) NSString *mac;
 @property (atomic)                   int serverCodecModeSupport;
+// v2.60 group C: Apollo extensions from paired HTTPS
+// serverinfo. Transient — never persisted (propagate
+// ignores them), nil on stock Sunshine, which sends
+// neither tag. gpApolloPermission is the PERM bitmask
+// (clipboard_read 0x20000, server_cmd 0x100000);
+// gpServerCommands is the advertised ServerCommand name
+// list, index-addressed by the 0x3000 control message.
+@property (atomic, nullable, retain) NSNumber *gpApolloPermission;
+@property (atomic, nullable, retain) NSArray<NSString*> *gpServerCommands;
 
 NS_ASSUME_NONNULL_BEGIN
 
