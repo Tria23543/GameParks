@@ -114,9 +114,84 @@ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
 
 + (NSData*) fixXmlVersion:(NSData*) xmlData {
     NSString* dataString = [[NSString alloc] initWithData:xmlData encoding:NSUTF8StringEncoding];
-    NSString* xmlString = [dataString stringByReplacingOccurrencesOfString:@"UTF-16" withString:@"UTF-8" options:NSCaseInsensitiveSearch range:NSMakeRange(0, [dataString length])];
-    
-    return [xmlString dataUsingEncoding:NSUTF8StringEncoding];
+    if (dataString == nil) {
+        return xmlData;
+    }
+    // Review-16 L5: rewrite the encoding only inside the
+    // XML declaration. The old whole-body replace corrupted
+    // any payload text containing "UTF-16" (an app named
+    // "UTF-16 Tools" came back as "UTF-8 Tools"). Sunshine
+    // declares UTF-16 while sending UTF-8 bytes; only the
+    // declaration lies. Residual: a body that is not valid
+    // UTF-8 at all bypasses this fix and reaches the XML
+    // parser as-is, which then honours its declared
+    // encoding — correct for a genuinely UTF-16 body.
+    NSUInteger length = [dataString length];
+    NSUInteger start = 0;
+    if (length > 0 && [dataString characterAtIndex:0] == 0xFEFF) {
+        start = 1; // BOM
+    }
+    while (start < length) {
+        unichar c = [dataString characterAtIndex:start];
+        if (c != ' ' && c != '\t' && c != '\r' && c != '\n') {
+            break;
+        }
+        start++;
+    }
+    if (length - start < 6
+        || ![[dataString substringWithRange:NSMakeRange(start, 5)]
+                isEqualToString:@"<?xml"]
+        || ([dataString characterAtIndex:start + 5] != ' '
+            && [dataString characterAtIndex:start + 5] != '\t'
+            && [dataString characterAtIndex:start + 5] != '?')) {
+        return xmlData; // no declaration, nothing to fix
+    }
+    NSRange declarationEnd = [dataString rangeOfString:@"?>"
+                                                options:0
+                                                  range:NSMakeRange(start, MIN(length - start, 512))];
+    if (declarationEnd.location == NSNotFound) {
+        return xmlData;
+    }
+    NSRange declaration = NSMakeRange(start,
+        declarationEnd.location + declarationEnd.length - start);
+    NSString* declarationString = [dataString substringWithRange:declaration];
+    NSRange encoding = [declarationString rangeOfString:@"encoding"
+                                                 options:NSCaseInsensitiveSearch];
+    if (encoding.location == NSNotFound) {
+        return xmlData;
+    }
+    NSRange valueSearch = NSMakeRange(encoding.location + encoding.length,
+        [declarationString length] - encoding.location - encoding.length);
+    NSRange utf16 = [declarationString rangeOfString:@"UTF-16"
+                                              options:NSCaseInsensitiveSearch
+                                                range:valueSearch];
+    if (utf16.location == NSNotFound) {
+        return xmlData;
+    }
+    // Only the encoding attribute's value: between the
+    // attribute name and the value there may be only
+    // whitespace, '=' and a quote.
+    NSString* between = [declarationString substringWithRange:
+        NSMakeRange(valueSearch.location, utf16.location - valueSearch.location)];
+    NSCharacterSet* allowed = [NSCharacterSet
+        characterSetWithCharactersInString:@" \t\r\n='\""];
+    if ([between rangeOfCharacterFromSet:[allowed invertedSet]].location
+            != NSNotFound) {
+        return xmlData;
+    }
+    // The value must end at the closing quote — "UTF-16LE"
+    // is a different encoding, not a prefix to rewrite.
+    NSUInteger valueEnd = utf16.location + utf16.length;
+    if (valueEnd >= [declarationString length]
+        || ([declarationString characterAtIndex:valueEnd] != '"'
+            && [declarationString characterAtIndex:valueEnd] != '\'')) {
+        return xmlData;
+    }
+    NSMutableString* fixed = [dataString mutableCopy];
+    [fixed replaceCharactersInRange:NSMakeRange(declaration.location + utf16.location,
+                                                utf16.length)
+                         withString:@"UTF-8"];
+    return [fixed dataUsingEncoding:NSUTF8StringEncoding] ?: xmlData;
 }
 
 - (void) setServerCert:(NSData*) serverCert {
@@ -179,7 +254,10 @@ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
         else {
             // Query the host to retrieve the HTTPS port
             ServerInfoResponse* serverInfoResponse = [[ServerInfoResponse alloc] init];
-            [self executeRequestSynchronously:[HttpRequest requestForResponse:serverInfoResponse withUrlRequest:[self newHttpServerInfoRequest:false]]];
+            // Review-16 L7: pass the caller's fastFail
+            // through — discovery's fast poll waited the
+            // normal 5 s timeout for this port lookup.
+            [self executeRequestSynchronously:[HttpRequest requestForResponse:serverInfoResponse withUrlRequest:[self newHttpServerInfoRequest:fastFail]]];
             TemporaryHost* dummyHost = [[TemporaryHost alloc] init];
             if (![serverInfoResponse isStatusOk]) {
                 return NO;

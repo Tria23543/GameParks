@@ -26,6 +26,13 @@
 - (void) removeHostFromDiscovery:(TemporaryHost*)host;
 - (void) pauseDiscoveryForHost:(TemporaryHost *)host;
 - (void) resumeDiscoveryForHost:(TemporaryHost *)host;
+// Review-16 L4: pauses are refcounted per host — every
+// pause must be balanced by a resume, and polling restarts
+// only when the count reaches zero. This is the unpaired
+// "poll once more" kick: it starts a worker if none is
+// running and the host is not paused, without touching
+// the refcount.
+- (void) repollHostIfNotPaused:(TemporaryHost *)host;
 - (void) discoverHost:(NSString*)hostAddress withCallback:(void (^)(TemporaryHost*, NSString*))callback;
 // GP v2.5 (A-57): token-aware variant. shouldAddToDiscovery is consulted
 // immediately before the host would be added to the discovery queue; if

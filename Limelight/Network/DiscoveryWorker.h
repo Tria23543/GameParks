@@ -15,12 +15,25 @@
 // which queue cancellation cannot reach. Checked wherever
 // cancellation is, before populate/save.
 @property (nonatomic, copy) BOOL (^gpShouldContinue)(void);
-// Review-10 B-L6: the manager's host-queue lock object. The
-// populate+save runs under it, mutually exclusive with host
-// removal (which cancels this worker / bumps the removal
-// generation under the same lock), so a save that passed its
-// abort check cannot resurrect a host removed right after.
+// Review-10 B-L6 / Review-16 H1: the manager's host-queue
+// lock object. Only the abort check + populate + snapshot
+// run under it. The Core Data save itself must NOT: it
+// synchronously hops to the main queue (DataManager init +
+// main-queue context), and the main thread can be blocked
+// waiting for this lock (pause/remove/start from the UI)
+// — holding it across the save deadlocked.
+// The save runs outside the lock from the snapshot, with a
+// per-host removal-generation recheck afterwards (below)
+// so a host removed mid-save is not resurrected.
 @property (nonatomic, strong) id gpRemovalLock;
+// Review-16 H1: the manager's per-UUID removal generation
+// (0 = never removed / re-added since), and whether a UUID
+// is currently in the discovery queue. Used to tell "this
+// host was removed while its save was in flight" (roll the
+// save back) apart from "discovery merely stopped" (the
+// record must stay).
+@property (nonatomic, copy) NSUInteger (^gpRemovalGenerationForUUID)(NSString *uuid);
+@property (nonatomic, copy) BOOL (^gpHostIsQueued)(NSString *uuid);
 
 - (id) initWithHost:(TemporaryHost*)host uniqueId:(NSString*)uniqueId;
 - (void) discoverHost;

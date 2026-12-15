@@ -30,6 +30,13 @@
     // matched by pointer identity.
     NSMutableDictionary* _pausedHostsByUUID;
     NSMutableArray* _pausedUUIDlessHosts;
+    // Review-16 L4: pause refcounts, keyed like the paused
+    // entries above (UUID string, or pointer for UUID-less
+    // hosts). Overlapping operations (activation, app-list
+    // fetch, quit) each pause the same host; the first to
+    // finish used to resume polling under the others.
+    NSMutableDictionary* _pausedCountsByUUID;
+    NSMutableDictionary* _pausedUUIDlessCounts;
     id<DiscoveryCallback> _callback;
     MDNSManager* _mdnsMan;
     NSOperationQueue* _opQueue;
@@ -40,6 +47,12 @@
     // mDNS updateHost: poll that was in flight across a
     // removal can tell and not re-add the removed host.
     NSUInteger _removalGeneration;
+    // Review-16 H1: per-UUID removal generation, bumped
+    // when that host is removed and cleared when it is
+    // (re-)added. A discovery worker compares it across
+    // its out-of-lock Core Data save to tell removal apart
+    // from a plain discovery stop.
+    NSMutableDictionary* _removalGenerationsByUUID;
 }
 
 - (id)initWithHosts:(NSArray *)hosts andCallback:(id<DiscoveryCallback>)callback {
@@ -52,6 +65,9 @@
     _hostQueue = [NSMutableArray array];
     _pausedHostsByUUID = [NSMutableDictionary dictionary];
     _pausedUUIDlessHosts = [NSMutableArray array];
+    _pausedCountsByUUID = [NSMutableDictionary dictionary];
+    _pausedUUIDlessCounts = [NSMutableDictionary dictionary];
+    _removalGenerationsByUUID = [NSMutableDictionary dictionary];
     for (TemporaryHost* host in hosts)
     {
         [self addHostToDiscovery:host];
@@ -274,17 +290,79 @@
     return [_pausedUUIDlessHosts indexOfObjectIdenticalTo:host] != NSNotFound;
 }
 
+// Review-16 L4: the key an existing paused entry for this
+// host lives under — its current UUID, or the pre-rewrite
+// UUID whose entry holds this exact object. Nil if the
+// host is not paused by UUID.
+- (NSString*) pausedKeyForHost:(TemporaryHost *)host {
+    if (host.uuid.length > 0 && _pausedHostsByUUID[host.uuid] != nil) {
+        return host.uuid;
+    }
+    for (NSString* uuid in _pausedHostsByUUID) {
+        if (_pausedHostsByUUID[uuid] == host) {
+            return uuid;
+        }
+    }
+    return nil;
+}
+
 - (void) addPausedHost:(TemporaryHost *)host {
+    NSString* key = [self pausedKeyForHost:host];
+    if (key != nil) {
+        _pausedCountsByUUID[key] =
+            @([_pausedCountsByUUID[key] unsignedIntegerValue] + 1);
+        return;
+    }
+    if ([_pausedUUIDlessHosts indexOfObjectIdenticalTo:host] != NSNotFound) {
+        NSValue* pointer = [NSValue valueWithPointer:(__bridge void*)host];
+        _pausedUUIDlessCounts[pointer] =
+            @([_pausedUUIDlessCounts[pointer] unsignedIntegerValue] + 1);
+        return;
+    }
     if (host.uuid.length > 0) {
         _pausedHostsByUUID[host.uuid] = host;
-    } else if ([_pausedUUIDlessHosts indexOfObjectIdenticalTo:host] == NSNotFound) {
+        _pausedCountsByUUID[host.uuid] = @1;
+    } else {
         [_pausedUUIDlessHosts addObject:host];
+        _pausedUUIDlessCounts[[NSValue valueWithPointer:(__bridge void*)host]] = @1;
     }
 }
 
+// Review-16 L4: one resume balances one pause. Returns YES
+// while other pauses still hold the host (polling must not
+// restart yet).
+- (BOOL) decrementPausedHost:(TemporaryHost *)host {
+    NSString* key = [self pausedKeyForHost:host];
+    if (key != nil) {
+        NSUInteger count = [_pausedCountsByUUID[key] unsignedIntegerValue];
+        if (count > 1) {
+            _pausedCountsByUUID[key] = @(count - 1);
+            return YES;
+        }
+        [_pausedHostsByUUID removeObjectForKey:key];
+        [_pausedCountsByUUID removeObjectForKey:key];
+        return NO;
+    }
+    NSUInteger identityIndex = [_pausedUUIDlessHosts indexOfObjectIdenticalTo:host];
+    if (identityIndex != NSNotFound) {
+        NSValue* pointer = [NSValue valueWithPointer:(__bridge void*)host];
+        NSUInteger count = [_pausedUUIDlessCounts[pointer] unsignedIntegerValue];
+        if (count > 1) {
+            _pausedUUIDlessCounts[pointer] = @(count - 1);
+            return YES;
+        }
+        [_pausedUUIDlessHosts removeObjectAtIndex:identityIndex];
+        [_pausedUUIDlessCounts removeObjectForKey:pointer];
+    }
+    return NO;
+}
+
+// Force-clear every pause for this host (removal): the
+// refcount dies with the queue entry.
 - (void) removePausedHost:(TemporaryHost *)host {
     if (host.uuid.length > 0) {
         [_pausedHostsByUUID removeObjectForKey:host.uuid];
+        [_pausedCountsByUUID removeObjectForKey:host.uuid];
     }
     // The entry may be stored under the host's pre-rewrite UUID;
     // drop every entry whose value is this exact object.
@@ -295,10 +373,13 @@
         }
     }
     [_pausedHostsByUUID removeObjectsForKeys:staleKeys];
+    [_pausedCountsByUUID removeObjectsForKeys:staleKeys];
     NSUInteger identityIndex = [_pausedUUIDlessHosts indexOfObjectIdenticalTo:host];
     if (identityIndex != NSNotFound) {
         [_pausedUUIDlessHosts removeObjectAtIndex:identityIndex];
     }
+    [_pausedUUIDlessCounts removeObjectForKey:
+        [NSValue valueWithPointer:(__bridge void*)host]];
 }
 
 // Review-12 B-L13: shouldDiscover is read/written from main,
@@ -383,6 +464,10 @@
         return NO;
     }
     
+    // Review-16 H1: (re-)adding clears the removal
+    // generation — an in-flight save for a host that is
+    // back in the queue must not roll its record back.
+    [_removalGenerationsByUUID removeObjectForKey:host.uuid];
     TemporaryHost *existingHost = [self getHostInDiscovery:host.uuid];
     if (existingHost != nil) {
         // NB: Our logic here depends on the fact that we never propagate
@@ -446,6 +531,12 @@
 - (void) removeHostFromDiscovery:(TemporaryHost *)host {
     @synchronized (_hostQueue) {
         _removalGeneration++; // Review-9 B-M2
+        if (host.uuid.length > 0) {
+            // Review-16 H1: per-host generation for the
+            // worker save recheck.
+            _removalGenerationsByUUID[host.uuid] =
+                @([_removalGenerationsByUUID[host.uuid] unsignedIntegerValue] + 1);
+        }
         for (DiscoveryWorker* worker in [_opQueue operations]) {
             if ([self worker:worker matchesHost:host]) {
                 [worker cancel];
@@ -473,9 +564,28 @@
 
 - (void) resumeDiscoveryForHost:(TemporaryHost *)host {
     @synchronized (_hostQueue) {
-        // Remove it from the paused hosts list
-        [self removePausedHost:host];
+        // Review-16 L4: balance one pause; while other
+        // pauses still hold this host, polling stays off.
+        if ([self decrementPausedHost:host]) {
+            return;
+        }
+        [self gpStartWorkerForHostLocked:host];
+    }
+}
 
+// Review-16 L4: unpaired repoll kick (see the header) —
+// never decrements another operation's pause.
+- (void) repollHostIfNotPaused:(TemporaryHost *)host {
+    @synchronized (_hostQueue) {
+        if ([self isHostPaused:host]) {
+            return;
+        }
+        [self gpStartWorkerForHostLocked:host];
+    }
+}
+
+// Caller holds @synchronized (_hostQueue).
+- (void) gpStartWorkerForHostLocked:(TemporaryHost *)host {
         // Start discovery again. GP v2.6 (B-06): poll the queue's
         // own instance for this UUID, so the new worker updates the
         // host object the queue (and database saves) actually track,
@@ -504,7 +614,6 @@
                 }
             }
         }
-    }
 }
 
 // Override from MDNSCallback - called in a worker thread
@@ -566,16 +675,24 @@
     // recheck fails, or waits and then removes the host just
     // added. The old unlocked recheck let a removal slip
     // between check and add and the host came back.
+    NSArray *hostsSnapshot = nil;
     @synchronized (_hostQueue) {
         if (!shouldDiscover || removalGeneration != _removalGeneration) {
             return;
         }
         if ([self addHostToDiscovery:host]) {
             Log(LOG_I, @"Found new host through MDNS: %@:", host.name);
-            [_callback updateAllHosts:_hostQueue];
+            // Review-16 H1: snapshot under the lock, call
+            // back outside it — no callback (which may
+            // synchronously touch the main queue / Core
+            // Data) runs while holding the host-queue lock.
+            hostsSnapshot = [_hostQueue copy];
         } else {
             Log(LOG_D, @"Found existing host through MDNS: %@", host.name);
         }
+    }
+    if (hostsSnapshot != nil) {
+        [_callback updateAllHosts:hostsSnapshot];
     }
 }
 
@@ -593,6 +710,27 @@
 - (NSOperation*) createWorkerForHost:(TemporaryHost*)host {
     DiscoveryWorker* worker = [[DiscoveryWorker alloc] initWithHost:host uniqueId:_uniqueId];
     worker.gpRemovalLock = _hostQueue; // Review-10 B-L6
+    // Review-16 H1: weak capture — the manager owns the
+    // operation queue that owns queued workers, so a strong
+    // capture would cycle. The lock is recursive, so these
+    // are safe to call from inside the worker's locked
+    // snapshot section as well as after it.
+    __weak DiscoveryManager *weakSelf = self;
+    worker.gpRemovalGenerationForUUID = ^NSUInteger(NSString *uuid) {
+        DiscoveryManager *strongSelf = weakSelf;
+        if (strongSelf == nil || uuid.length == 0) {
+            return 0;
+        }
+        @synchronized (strongSelf->_hostQueue) {
+            return [strongSelf->_removalGenerationsByUUID[uuid]
+                unsignedIntegerValue];
+        }
+    };
+    worker.gpHostIsQueued = ^BOOL(NSString *uuid) {
+        DiscoveryManager *strongSelf = weakSelf;
+        return strongSelf != nil && uuid.length > 0
+            && [strongSelf getHostInDiscovery:uuid] != nil;
+    };
     return worker;
 }
 

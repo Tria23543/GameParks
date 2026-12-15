@@ -70,7 +70,9 @@ extern NSString * const GPHostInfoErrorMessageKey;
 - (void)start;
 
 /// Sets the selection without touching the network.
-- (void)selectHost:(TemporaryHost *)host;
+/// Review-16 L6: nil is a valid rollback target (no prior
+/// selection) when a shortcut push fails.
+- (void)selectHost:(nullable TemporaryHost *)host;
 
 /// Upstream hostClicked:view: minus the UI. Fast path when the host
 /// is online, paired and has a cached app list; otherwise a

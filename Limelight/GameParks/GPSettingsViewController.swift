@@ -767,11 +767,19 @@ final class GPStreamPanelViewController: UIViewController {
     private var resolutionSizes: [(width: Int, height: Int)] = []
 
     /// Staged stream values — written to the store only by Apply.
+    /// Review-16 L2: staged starts at the STORE values, the
+    /// baseline below is the RUNNING stream's. When the two
+    /// differ (settings changed after launch, or an earlier
+    /// Apply saved but its restart failed), Apply is lit on
+    /// open and applying restarts into the staged/store
+    /// values — staging from the running values instead
+    /// left Apply dark with no way to apply the store.
     private var stagedWidth = 0
     private var stagedHeight = 0
     private var stagedBitrateKbps = 0 // Review-5: exact kbps, not whole Mb/s
-    /// The values the running stream was built from (a stream's
-    /// configuration is built from the store, so: the saved ones).
+    /// The running stream's values (Review-13 B-L17): the
+    /// baseline Apply's changed check compares staged
+    /// against.
     private var savedWidth = 0
     private var savedHeight = 0
     private var savedBitrateKbps = 0
@@ -902,21 +910,28 @@ final class GPStreamPanelViewController: UIViewController {
             return
         }
 
-        // Review-13 B-L17: running stream wins over the store;
-        // bitrate clamped so Apply is never lit on open.
+        // Review-13 B-L17: the baseline is the running
+        // stream. Review-16 L2: staged starts at the store
+        // values, so store != running lights Apply on open
+        // (and the controls show what Apply will restart
+        // into) instead of staging the running values and
+        // leaving the store unapplyable.
         savedWidth = runningWidth > 0 ? runningWidth : (cur.width?.intValue ?? 1920)
         savedHeight = runningHeight > 0 ? runningHeight : (cur.height?.intValue ?? 1080)
         savedBitrateKbps = min(max(runningBitrateKbps > 0
             ? runningBitrateKbps : (cur.bitrate?.intValue ?? 20000), 1000), 200000)
-        stagedWidth = savedWidth
-        stagedHeight = savedHeight
+        stagedWidth = cur.width?.intValue ?? savedWidth
+        stagedHeight = cur.height?.intValue ?? savedHeight
 
         // Stream: resolution + bitrate, staged behind Apply.
         stack.addArrangedSubview(gpSectionHeader("Stream"))
         resolutionSizes = [(1280, 720), (1920, 1080), (2560, 1440), (3840, 2160)]
         let standardSizes = resolutionSizes
-        if !resolutionSizes.contains(where: { $0.width == savedWidth && $0.height == savedHeight }) {
-            resolutionSizes.append((savedWidth, savedHeight))
+        // Review-16 L2: the staged (store) pair gets its own
+        // segment when non-standard, so the selected segment
+        // is the staged size Apply would use.
+        if !resolutionSizes.contains(where: { $0.width == stagedWidth && $0.height == stagedHeight }) {
+            resolutionSizes.append((stagedWidth, stagedHeight))
         }
         let resolutionItems = resolutionSizes.map { size -> String in
             if standardSizes.contains(where: { $0.width == size.width && $0.height == size.height }) {
@@ -925,7 +940,7 @@ final class GPStreamPanelViewController: UIViewController {
             return "\(size.width)×\(size.height)"
         }
         let resolution = gpSegmented(items: resolutionItems)
-        resolution.selectedSegmentIndex = resolutionSizes.firstIndex(where: { $0.width == savedWidth && $0.height == savedHeight }) ?? 1
+        resolution.selectedSegmentIndex = resolutionSizes.firstIndex(where: { $0.width == stagedWidth && $0.height == stagedHeight }) ?? 1
         resolution.addTarget(self, action: #selector(resolutionChanged(_:)), for: .valueChanged)
         stack.addArrangedSubview(gpStreamPanelCard(title: "Resolution", control: resolution))
 
@@ -939,7 +954,9 @@ final class GPStreamPanelViewController: UIViewController {
         stepper.stepValue = 1
         // Review-12 B-L14: staged value clamped to the stepper
         // range so stepper/label/staged/Apply all agree.
-        let clampedStagedKbps = min(max(savedBitrateKbps, 1000), 200000)
+        // Review-16 L2: staged bitrate starts at the store
+        // value, like the staged resolution above.
+        let clampedStagedKbps = min(max(cur.bitrate?.intValue ?? savedBitrateKbps, 1000), 200000)
         stepper.value = Double(clampedStagedKbps) / 1000.0
         stepper.tintColor = GPColor.accent
         stepper.addTarget(self, action: #selector(bitrateChanged(_:)), for: .valueChanged)

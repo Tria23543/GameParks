@@ -84,31 +84,54 @@ static NSString* DB_NAME = @"Limelight_iOS.sqlite";
         if (completion != nil) completion(NO);
         return;
     }
+    // Review-16 L6: openability BEFORE selecting. The old
+    // order selected the shortcut's PC first and only then
+    // discovered the page could not open (modal up, stream
+    // screen on top, transition running) — the shortcut
+    // reported failure but had silently moved the
+    // selection anyway. A transition in flight also counts
+    // as not openable: pushing into it is dropped or
+    // corrupts the stack.
+    UIViewController *root = self.window.rootViewController;
+    UINavigationController *nav =
+        [root isKindOfClass:[UINavigationController class]]
+            ? (UINavigationController *)root : nil;
+    UIViewController *top = nav.topViewController;
+    BOOL alreadyOpen = [top isKindOfClass:[GPHostViewController class]]
+        && [[(GPHostViewController *)top gpHostUuid] isEqualToString:uuid];
+    BOOL canOpen = nav != nil
+        && root.presentedViewController == nil
+        && nav.transitionCoordinator == nil
+        && top.transitionCoordinator == nil
+        && ([top isKindOfClass:[GPTabBarController class]] || alreadyOpen);
+    if (!canOpen) {
+        if (completion != nil) completion(NO);
+        return;
+    }
+    TemporaryHost *previousSelection = session.selectedHost;
     [session selectHost:found];
     if (generation != _gpShortcutGeneration) {
-        if (completion != nil) completion(NO); // superseded (B10)
+        // Superseded (B10): roll the selection back unless
+        // the newer shortcut already moved it elsewhere.
+        if (session.selectedHost == found) {
+            [session selectHost:previousSelection];
+        }
+        if (completion != nil) completion(NO);
         return;
     }
     // Review-15 B10: answer YES only if the PC page actually
-    // opened (or is already open for this host). It used to
-    // answer YES unconditionally — under a modal, mid-stream
-    // or mid-transition nothing opened but success was
-    // reported and the shortcut silently did nothing.
-    BOOL opened = NO;
-    UIViewController *root = self.window.rootViewController;
-    if ([root isKindOfClass:[UINavigationController class]]
-        && root.presentedViewController == nil) {
-        UINavigationController *nav = (UINavigationController *)root;
-        UIViewController *top = nav.topViewController;
-        if ([top isKindOfClass:[GPTabBarController class]]) {
-            GPHostViewController *page =
-                [[GPHostViewController alloc] initWithHost:found];
-            [nav pushViewController:page animated:NO];
-            opened = nav.topViewController == page;
-        } else if ([top isKindOfClass:[GPHostViewController class]]
-                   && [[(GPHostViewController *)top gpHostUuid] isEqualToString:uuid]) {
-            opened = YES; // already on this PC's page
-        }
+    // opened (or is already open for this host).
+    BOOL opened = alreadyOpen;
+    if (!alreadyOpen) {
+        GPHostViewController *page =
+            [[GPHostViewController alloc] initWithHost:found];
+        [nav pushViewController:page animated:NO];
+        opened = nav.topViewController == page;
+    }
+    if (!opened && session.selectedHost == found) {
+        // Review-16 L6: the push did not take — restore the
+        // selection the shortcut displaced.
+        [session selectHost:previousSelection];
     }
     if (completion != nil) completion(opened);
 }

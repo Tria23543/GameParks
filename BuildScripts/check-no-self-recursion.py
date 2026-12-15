@@ -85,6 +85,11 @@ def selector_labels(sig: str):
     sig = re.sub(r"\([^)]*\)", " ", sig)  # drop types
     labels = re.findall(r"([A-Za-z_]\w*)\s*:", sig)
     if labels:
+        # Review-16: a one-argument selector (name:) must not
+        # compare equal to the no-argument overload (name) —
+        # delegating from one to the other is not recursion.
+        if len(labels) == 1:
+            return labels + [""]
         return labels
     m = re.search(r"([A-Za-z_]\w*)", sig)
     return [m.group(1)] if m else []
@@ -99,6 +104,10 @@ def call_labels(stmt: str, call_end: int):
         return labels
     labels.append(m.group(1))
     i += m.end()
+    # Review-16: remember a colon after the first label so
+    # a one-argument send (name:arg) is distinguishable
+    # from a no-argument send (name).
+    first_label_has_colon = stmt[i:].lstrip().startswith(":")
     while i < len(stmt) and depth > 0:
         ch = stmt[i]
         if ch == "[":
@@ -112,6 +121,8 @@ def call_labels(stmt: str, call_end: int):
                 i += m.end()
                 continue
         i += 1
+    if len(labels) == 1 and first_label_has_colon:
+        labels.append("")
     return labels
 
 def check_file(path: Path):

@@ -346,7 +346,12 @@ static NSString* NV_SERVICE_TYPE = @"_nvstream._tcp";
         return; // Review-9 B-L3: no retries while stopped
     }
     @synchronized (self) { // Review-14 B-F13 one retry per service
-        if ([retryPending containsObject:sender]) {
+        // Review-16 L3: only retry a service still in the
+        // browser's list — a removed service's late
+        // didNotResolve used to schedule a retry that
+        // resurrected it.
+        if (![services containsObject:sender]
+            || [retryPending containsObject:sender]) {
             return;
         }
         [retryPending addObject:sender];
@@ -423,6 +428,15 @@ static NSString* NV_SERVICE_TYPE = @"_nvstream._tcp";
     // Check if we've been stopped since this was queued
     if (![self gpScanActive]) {
         return;
+    }
+    // Review-16 L3: membership recheck at fire time — the
+    // service may have been removed (didRemoveService)
+    // during the retry delay; resolving it again would
+    // deliver a host the browser no longer sees.
+    @synchronized (self) {
+        if (![services containsObject:service]) {
+            return;
+        }
     }
     Log(LOG_I, @"Retrying mDNS resolution for %@", service);
     

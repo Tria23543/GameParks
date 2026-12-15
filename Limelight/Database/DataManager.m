@@ -35,15 +35,17 @@
     return self;
 }
 
-- (void) updateUniqueId:(NSString*)uniqueId {
+- (BOOL) updateUniqueId:(NSString*)uniqueId {
+    __block BOOL gpSaved = NO; // Review-16 L1
     [_managedObjectContext performBlockAndWait:^{
         Settings *settings = [self retrieveSettings];
         if (settings == nil) {
             return; // Review-12 B-M1: no store, nothing to write
         }
         settings.uniqueId = uniqueId;
-        [self saveData];
+        gpSaved = [self saveData];
     }];
+    return gpSaved;
 }
 
 - (NSString*) getUniqueId {

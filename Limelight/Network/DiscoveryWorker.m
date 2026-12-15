@@ -39,6 +39,69 @@ static const float POLL_RATE = 2.0f; // Poll every 2 seconds
         || (self.gpShouldContinue != nil && !self.gpShouldContinue());
 }
 
+// Review-16 H1: a detached copy of every field
+// propagateChangesToParent: persists, taken under the
+// removal lock so the save outside the lock cannot observe
+// a half-populated host or race a concurrent merge.
+- (TemporaryHost*) gpSnapshotHost {
+    TemporaryHost *snapshot = [[TemporaryHost alloc] init];
+    snapshot.state = _host.state;
+    snapshot.pairState = _host.pairState;
+    snapshot.activeAddress = _host.activeAddress;
+    snapshot.currentGame = _host.currentGame;
+    snapshot.httpsPort = _host.httpsPort;
+    snapshot.isNvidiaServerSoftware = _host.isNvidiaServerSoftware;
+    snapshot.serverCert = _host.serverCert;
+    snapshot.address = _host.address;
+    snapshot.externalAddress = _host.externalAddress;
+    snapshot.localAddress = _host.localAddress;
+    snapshot.ipv6Address = _host.ipv6Address;
+    snapshot.mac = _host.mac;
+    snapshot.serverCodecModeSupport = _host.serverCodecModeSupport;
+    snapshot.name = _host.name;
+    snapshot.uuid = _host.uuid;
+    return snapshot;
+}
+
+// Review-16 H1: if this host was removed while its save
+// was in flight (removal generation moved), delete the
+// record the save just wrote — the removal's own delete
+// may already have run before the save landed. A mere
+// discovery stop does not move the generation, so the
+// record stays. If the host was re-added during the
+// rollback delete (generation moved again and it is back
+// in the queue), save the snapshot once more; bounded.
+- (void) gpRollbackSaveIfRemoved:(TemporaryHost*)snapshot
+             removalGeneration:(NSUInteger)removalGeneration {
+    if (self.gpRemovalGenerationForUUID == nil
+        || snapshot.uuid.length == 0) {
+        return;
+    }
+    NSUInteger generation = removalGeneration;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        NSUInteger current = self.gpRemovalGenerationForUUID(snapshot.uuid);
+        if (current == generation) {
+            return; // not removed during the save
+        }
+        DataManager *dataManager = [[DataManager alloc] init];
+        [dataManager removeHost:snapshot];
+        NSUInteger afterDelete =
+            self.gpRemovalGenerationForUUID(snapshot.uuid);
+        if (afterDelete == current) {
+            return; // removal stands, record deleted
+        }
+        if (self.gpHostIsQueued == nil
+            || !self.gpHostIsQueued(snapshot.uuid)) {
+            return; // changed again, but not re-added
+        }
+        // Re-added while the rollback ran: its record must
+        // exist. Re-save and recheck against the new
+        // generation.
+        generation = afterDelete;
+        [dataManager updateHost:snapshot];
+    }
+}
+
 - (void)main {
     while (!self.cancelled) {
         [self discoverHost];
@@ -125,22 +188,39 @@ static const float POLL_RATE = 2.0f; // Poll every 2 seconds
             }
             receivedResponse = [self checkResponse:serverInfoResp];
             if (receivedResponse) {
-                // Review-10 B-L6: recheck + populate + save
-                // atomically under the removal lock (see the
-                // property note) — removal either happened
-                // first (aborted here, no save) or waits and
-                // deletes the record this save just wrote.
+                // Review-16 H1: abort check + populate +
+                // snapshot under the removal lock, but the
+                // Core Data save OUTSIDE it. DataManager
+                // synchronously hops to the main queue, and
+                // the main thread may be waiting for this
+                // very lock (pause/remove/start from the UI)
+                // — saving under the lock deadlocked. The
+                // snapshot is saved after the lock is
+                // released; a per-host removal-generation
+                // recheck then rolls the save back if (and
+                // only if) this host was removed while the
+                // save was in flight, preserving the
+                // Review-10 no-resurrection guarantee without
+                // deleting the record when discovery merely
+                // stopped (e.g. for pairing).
+                TemporaryHost *snapshot = nil;
+                NSUInteger removalGeneration = 0;
                 @synchronized (self.gpRemovalLock ?: self) {
                     if ([self gpAborted]) {
                         return;
                     }
                     _host.activeAddress = address;
                     [serverInfoResp populateHost:_host];
-
-                    // Update the database using the response
-                    DataManager *dataManager = [[DataManager alloc] init];
-                    [dataManager updateHost:_host];
+                    snapshot = [self gpSnapshotHost];
+                    if (self.gpRemovalGenerationForUUID != nil) {
+                        removalGeneration =
+                            self.gpRemovalGenerationForUUID(snapshot.uuid);
+                    }
                 }
+                DataManager *dataManager = [[DataManager alloc] init];
+                [dataManager updateHost:snapshot];
+                [self gpRollbackSaveIfRemoved:snapshot
+                          removalGeneration:removalGeneration];
                 break;
             }
         }

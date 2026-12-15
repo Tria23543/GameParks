@@ -82,8 +82,43 @@ import GameController
         requestContentRebuild()
     }
 
+    /// Review-16 M1: re-resolve this page's host against
+    /// the session's current host list before acting on it.
+    /// stateChanged only runs on a notification, so a host
+    /// removed (or replaced) while this page was covered —
+    /// or before it first appeared — left viewDidAppear and
+    /// every action operating on the stale object: pairing,
+    /// waking, reconnecting or removing a PC that is no
+    /// longer known. Returns false (and shows the
+    /// unavailable state / pops, like stateChanged) when
+    /// the host is gone.
+    @discardableResult
+    private func resolveMembership() -> Bool {
+        let hosts = GPSessionController.shared().hosts
+        if let current = gpResolveHost(in: hosts, uuid: hostUUID, name: hostName,
+                                       mac: hostMAC, addresses: hostAddresses) {
+            host = current
+            hostUnavailable = false
+            return true
+        }
+        if !hostUnavailable {
+            hostUnavailable = true
+            if navigationController?.topViewController === self,
+               presentedViewController == nil {
+                navigationController?.popViewController(animated: true)
+            } else {
+                requestContentRebuild()
+            }
+        }
+        return false
+    }
+
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        // Review-16 M1: membership first — never activate a
+        // host that left the session while this page was
+        // covered.
+        guard resolveMembership() else { return }
         // Entering the PC page is the natural refresh point — the
         // same work upstream does when a host is tapped, done here
         // on the destination screen instead of blocking the tap.
@@ -317,11 +352,13 @@ import GameController
     // MARK: - Actions
 
     @objc private func pairTapped() {
+        guard resolveMembership() else { return } // Review-16 M1
         GPSessionController.shared().selectHost(host)
         gpPresentOnce(GPPairingViewController(host: host)) // Review-14 B-F5
     }
 
     @objc private func wakeTapped() {
+        guard resolveMembership() else { return } // Review-16 M1
         // Review-11 B-L5: success only when a packet was sent.
         if GPSessionController.shared().wakeHost(host) {
             presentAlert(title: "Wake-up sent",
@@ -333,6 +370,7 @@ import GameController
     }
 
     @objc private func reconnectTapped() {
+        guard resolveMembership() else { return } // Review-16 M1
         // A-79: visible in-progress feedback until the next
         // stateChanged rebuild clears it.
         reconnectInProgress = true
@@ -355,17 +393,22 @@ import GameController
     }
 
     @objc private func addGameTapped() {
+        guard resolveMembership() else { return } // Review-16 M1
         presentAlert(title: "Add a game",
                      message: "Games are added on the PC, in Sunshine: open the Sunshine web UI, go to Applications, and add any .exe — Steam is not required. It appears here and in your Library automatically.")
     }
 
     @objc private func removeTapped() {
+        guard resolveMembership() else { return } // Review-16 M1
         let alert = UIAlertController(title: "Remove this PC?",
                                       message: "\(host.name ?? "This PC") will be forgotten on this phone, including its pairing. You can add it again any time.",
                                       preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
         alert.addAction(UIAlertAction(title: "Remove", style: .destructive) { [weak self] _ in
-            guard let self = self else { return }
+            // Review-16 M1: re-resolve at confirm time too —
+            // the host may have left (or been replaced) while
+            // the alert was up.
+            guard let self = self, self.resolveMembership() else { return }
             // D-20: no pop here — removeHost: posts hosts-changed
             // synchronously, and this page's stateChanged (the
             // A-24 path) already pops a topmost page. A second
@@ -379,6 +422,7 @@ import GameController
     }
 
     @objc private func gamesRowTapped() {
+        guard resolveMembership() else { return } // Review-16 M1
         // A-25: show THIS host's games — select it first.
         GPSessionController.shared().selectHost(host)
         // The tab bar is the navigation stack's root, not an
@@ -399,6 +443,7 @@ import GameController
     }
 
     @objc private func appRowTapped(_ sender: GPAppRow) {
+        guard resolveMembership() else { return } // Review-16 M1
         guard let key = sender.appKey,
               let app = GPCatalog.sortedApps(for: host).first(where: { GPCatalog.appKey(host: host, app: $0) == key })
         else { return }
@@ -406,6 +451,7 @@ import GameController
     }
 
     @objc private func retryAppList() {
+        guard resolveMembership() else { return } // Review-16 M1
         GPSessionController.shared().fetchAppList(for: host)
     }
 }

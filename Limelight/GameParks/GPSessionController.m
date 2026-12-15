@@ -402,7 +402,7 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
         [[NSUserDefaults standardUserDefaults] setBool:YES forKey:@"GPSeededSettingsV1"];
         return;
     }
-    [dataMan saveSettingsWithBitrate:20000
+    BOOL seeded = [dataMan saveSettingsWithBitrate:20000
                            framerate:60
                               height:1080
                                width:1920
@@ -418,6 +418,13 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
                       btMouseSupport:NO
                    absoluteTouchMode:NO
                         statsOverlay:YES];
+    // Review-16 L1: flags only on a confirmed save. A
+    // failed save used to mark seeding done anyway, so the
+    // fresh-install defaults (Optimize ON included) were
+    // never retried on a later launch.
+    if (!seeded) {
+        return;
+    }
     // GP v2.5 (A-38): GameParks itself wrote the OSC value above;
     // record that provenance for the OSC migration.
     [[NSUserDefaults standardUserDefaults] setBool:YES forKey:@"GPGameParksWroteOscV25"];
@@ -465,7 +472,7 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
         [[NSUserDefaults standardUserDefaults] setBool:YES forKey:@"GPMigratedOscAutoV21"];
         return;
     }
-    [dataMan saveSettingsWithBitrate:[current.bitrate intValue]
+    BOOL migrated = [dataMan saveSettingsWithBitrate:[current.bitrate intValue]
                            framerate:[current.framerate intValue]
                               height:[current.height intValue]
                                width:[current.width intValue]
@@ -481,6 +488,12 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
                       btMouseSupport:current.btMouseSupport
                    absoluteTouchMode:current.absoluteTouchMode
                         statsOverlay:current.statsOverlay];
+    // Review-16 L1: done-flags only on a confirmed save —
+    // a failed migration save retries next launch instead
+    // of being marked done with the old value still stored.
+    if (!migrated) {
+        return;
+    }
     [[NSUserDefaults standardUserDefaults] setBool:YES forKey:@"GPGameParksWroteOscV25"];
     [[NSUserDefaults standardUserDefaults] setBool:YES forKey:@"GPMigratedOscAutoV21"];
 }
@@ -1743,12 +1756,15 @@ launchGeneration:(NSNumber *)launchGeneration
                     // Poll once more, a few seconds on, when the
                     // host has finished ending the session — so
                     // Home's online state is set by a poll that met
-                    // a settled host. resumeDiscoveryForHost:
-                    // starts a poll when none is running.
+                    // a settled host. Review-16 L4: pauses are
+                    // refcounted, so this unpaired kick must not
+                    // use resumeDiscoveryForHost: — it would
+                    // balance (and end) a pause another operation
+                    // took in the intervening seconds.
                     TemporaryHost *hostToRepoll = host;
                     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
                                    dispatch_get_main_queue(), ^{
-                        [self->_discMan resumeDiscoveryForHost:hostToRepoll];
+                        [self->_discMan repollHostIfNotPaused:hostToRepoll];
                     });
                 }];
                 return;
