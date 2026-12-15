@@ -104,6 +104,12 @@ final class GPConnectingViewController: GPBaseViewController {
     private let footerStack = UIStackView()
     private var cancelled = false
     private var launched = false
+    /// Review-15 B3: the stream screen built and waiting for
+    /// its delayed launch. Backgrounding inside that delay
+    /// used to drop the launch entirely (phase .finished, so
+    /// the foreground handler did nothing) and strand the
+    /// user on a completed checklist.
+    private var pendingLaunchVC: UIViewController?
     private var runGeneration = 0
     private var phase: Phase = .idle
 
@@ -196,6 +202,7 @@ final class GPConnectingViewController: GPBaseViewController {
         super.viewDidDisappear(animated)
         if !launched {
             cancelled = true
+            pendingLaunchVC = nil // Review-15 B3
             runGeneration += 1
             clearWait()
         }
@@ -203,6 +210,7 @@ final class GPConnectingViewController: GPBaseViewController {
 
     @objc private func cancelTapped() {
         cancelled = true
+        pendingLaunchVC = nil // Review-15 B3
         runGeneration += 1
         clearWait()
         gpGoBack()
@@ -234,8 +242,14 @@ final class GPConnectingViewController: GPBaseViewController {
             } else {
                 checkWait()
             }
-        case .idle, .finished:
+        case .idle:
             break
+        case .finished:
+            // Review-15 B3: re-arm a launch the backgrounding
+            // swallowed.
+            if let pending = pendingLaunchVC {
+                scheduleLaunch(streamVC: pending)
+            }
         }
     }
 
@@ -430,6 +444,7 @@ final class GPConnectingViewController: GPBaseViewController {
     private func runSequence() {
         runGeneration += 1
         cancelled = false
+        pendingLaunchVC = nil // Review-15 B3: retry starts clean
         clearWait()
         stepWake()
     }
@@ -538,10 +553,27 @@ final class GPConnectingViewController: GPBaseViewController {
         } else {
             setStep(3, state: .done)
         }
+        pendingLaunchVC = streamVC // Review-15 B3
+        scheduleLaunch(streamVC: streamVC)
+    }
+
+    /// Review-15 B3: the delayed launch, re-armable. If the
+    /// app is backgrounded (or this screen covered) when the
+    /// delay fires, pendingLaunchVC stays set and the
+    /// foreground handler schedules it again instead of the
+    /// launch being lost.
+    private func scheduleLaunch(streamVC: UIViewController) {
         let generation = runGeneration
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-            guard let self = self, !self.cancelled, generation == self.runGeneration,
-                  UIApplication.shared.applicationState == .active else { return } // Review-14 B-F16
+            guard let self = self, !self.cancelled, !self.launched,
+                  generation == self.runGeneration,
+                  self.pendingLaunchVC === streamVC else { return }
+            guard UIApplication.shared.applicationState == .active,
+                  self.view.window != nil,
+                  self.navigationController?.topViewController === self,
+                  self.presentedViewController == nil else {
+                return // stays pending; foreground re-arms (B3)
+            }
             self.launch(streamVC: streamVC)
         }
     }
@@ -556,11 +588,13 @@ final class GPConnectingViewController: GPBaseViewController {
         // topmost) a phantom session ran and discovery stayed
         // stopped with no stream on screen.
         guard gpPushOnce(streamVC) else {
+            pendingLaunchVC = nil // Review-15 B3
             setStep(2, state: .failed)
             showFailure(message: "The stream couldn't be started just now. Try again.")
             return
         }
         launched = true
+        pendingLaunchVC = nil // Review-15 B3
         let settings = DataManager().getSettings()
         // A-43: the stats session starts at the last responsible
         // moment — immediately before the stream is handed over —

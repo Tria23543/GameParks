@@ -67,19 +67,27 @@ static NSString* NV_SERVICE_TYPE = @"_nvstream._tcp";
 }
 
 - (void) stopSearching {
+    BOOL wasActive;
     @synchronized (self) { // Review-12 B-L13
-        if (![self gpScanActive]) {
-            return;
-        }
-        Log(LOG_I, @"Stopping mDNS discovery");
+        wasActive = scanActive;
         scanActive = FALSE;
+        // Review-15 B5: pending retries die with the scan —
+        // left in the set, they blocked every future retry
+        // for that service (the timer callback returned
+        // early while stopped, without removing its entry).
+        [retryPending removeAllObjects];
     }
+    if (!wasActive) {
+        return;
+    }
+    Log(LOG_I, @"Stopping mDNS discovery");
     [mDNSBrowser stop];
 }
 
 - (void) forgetHosts {
     @synchronized (self) { // Review-12 B-L13
         [services removeAllObjects];
+        [retryPending removeAllObjects]; // Review-15 B5
     }
 }
 
@@ -214,9 +222,15 @@ static NSString* NV_SERVICE_TYPE = @"_nvstream._tcp";
             continue;
         }
         
-        return [MDNSManager sockAddrToString:addrData];
+        // Review-15 B6: a rejected record (port 0 / loopback /
+        // multicast) yields nil — keep looking instead of
+        // returning nil over later usable addresses.
+        NSString *candidate = [MDNSManager sockAddrToString:addrData];
+        if (candidate != nil) {
+            return candidate;
+        }
     }
-    
+
     return nil;
 }
 
@@ -255,7 +269,7 @@ static NSString* NV_SERVICE_TYPE = @"_nvstream._tcp";
                 // Since we discovered this host over IPv4 mDNS, we know we're on the same network
                 // as the PC and we can use our current WAN address as a likely candidate
                 // for our PC's external address.
-                struct in_addr wanAddr;
+                struct in_addr wanAddr = {0}; // Review-15 B6: was uninitialised on STUN failure
                 int err = LiFindExternalAddressIP4("stun.moonlight-stream.org", 3478, &wanAddr.s_addr);
                 uint32_t wanHost = ntohl(wanAddr.s_addr);
                 uint32_t wa = wanHost >> 24, wb = (wanHost >> 16) & 0xFF;
@@ -288,7 +302,13 @@ static NSString* NV_SERVICE_TYPE = @"_nvstream._tcp";
             // If we didn't find an IPv4 record, look for a local IPv6 record
             for (NSData* addrData in addresses) {
                 if ([MDNSManager isLocalIpv6Address:addrData]) {
+                    // Review-15 B6: rejected records convert to
+                    // nil — continue to the next address instead
+                    // of breaking with no local address.
                     host.localAddress = [MDNSManager sockAddrToString:addrData];
+                    if (host.localAddress == nil) {
+                        continue;
+                    }
                     Log(LOG_I, @"Local address chosen: %@ -> %@", [service hostName], host.localAddress);
                     break;
                 }
@@ -361,7 +381,10 @@ static NSString* NV_SERVICE_TYPE = @"_nvstream._tcp";
 
 - (void)netServiceBrowser:(NSNetServiceBrowser *)aNetServiceBrowser didRemoveService:(NSNetService *)aNetService moreComing:(BOOL)moreComing {
     Log(LOG_I, @"Removing service: %@", aNetService);
-    @synchronized (self) { [services removeObject:aNetService]; }
+    @synchronized (self) {
+        [services removeObject:aNetService];
+        [retryPending removeObject:aNetService]; // Review-15 B5
+    }
 }
 
 - (void)netServiceBrowser:(NSNetServiceBrowser *)aNetServiceBrowser didNotSearch:(NSDictionary *)errorDict {
@@ -393,13 +416,14 @@ static NSString* NV_SERVICE_TYPE = @"_nvstream._tcp";
 }
 
 - (void)retryResolveTimerCallback:(NSTimer *)timer {
+    NSNetService* service = timer.userInfo;
+    // Review-15 B5: clear the pending entry even when stopped
+    // — returning first left it set forever.
+    @synchronized (self) { [retryPending removeObject:service]; }
     // Check if we've been stopped since this was queued
     if (![self gpScanActive]) {
         return;
     }
-    
-    NSNetService* service = timer.userInfo;
-    @synchronized (self) { [retryPending removeObject:service]; }
     Log(LOG_I, @"Retrying mDNS resolution for %@", service);
     
     if (service.hostName == nil) {

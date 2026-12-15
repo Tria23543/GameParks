@@ -36,8 +36,13 @@ static inline BOOL GPXmlPrologOnlyOk(NSData *data) {
     NSUInteger i = 0, len = data.length;
     if (len >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF) i = 3;
     while (i < len && (bytes[i] == ' ' || bytes[i] == '\t' || bytes[i] == '\r' || bytes[i] == '\n')) i++;
-    if (i + 5 <= len && memcmp(bytes + i, "<?xml", 5) == 0
-        && (bytes[i + 5] == ' ' || bytes[i + 5] == '\t' || bytes[i + 5] == '?')) {
+    // Review-15 B4: i + 5 < len — at i + 5 == len the byte
+    // after "<?xml" was read out of bounds. A newline after
+    // <?xml is legal prolog whitespace and was rejected.
+    if (i + 5 < len && memcmp(bytes + i, "<?xml", 5) == 0
+        && (bytes[i + 5] == ' ' || bytes[i + 5] == '\t'
+            || bytes[i + 5] == '\r' || bytes[i + 5] == '\n'
+            || bytes[i + 5] == '?')) {
         // Skip to the closing ?> of the prolog.
         NSUInteger j = i + 5;
         BOOL closed = NO;

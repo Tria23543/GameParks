@@ -100,6 +100,11 @@ static void gpSendModifierKeys(char modifier, int action) {
     // for its whole life.
     NSMutableSet* _gpStylusTouches;
     NSMutableSet* _gpNormalPencilTouches;
+    // Review-15 A3: stylus touches whose DOWN has not reached
+    // the host yet (Began before the connection established).
+    // Their next phase must send DOWN first — MOVE/UP alone
+    // left the host pen state wedged/desynced.
+    NSMutableSet* _gpStylusDownPending;
 
     // GameParks: last size seen by layoutSubviews, used to detect the
     // portrait -> landscape resize after this view is created.
@@ -430,10 +435,24 @@ static void gpSendModifierKeys(char modifier, int action) {
     if (!force && !(LiGetHostFeatureFlags() & LI_FF_PEN_TOUCH_EVENTS)) {
         return NO;
     }
-    if (![GPInputGate gpIsEstablished]) {
-        return YES; // Review-14 A-F1: classify as stylus, send nothing yet
+    if (_gpStylusDownPending == nil) {
+        _gpStylusDownPending = [NSMutableSet set];
     }
-    
+    if (![GPInputGate gpIsEstablished]) {
+        // Review-14 A-F1: classify as stylus, send nothing yet.
+        // Review-15 A3: remember the unsent DOWN so the first
+        // phase after establishment syncs it (see below); a
+        // touch that ends/cancels while still gated needs no
+        // sync at all.
+        if (event.phase == UITouchPhaseBegan
+            || event.phase == UITouchPhaseMoved) {
+            [_gpStylusDownPending addObject:event];
+        } else {
+            [_gpStylusDownPending removeObject:event];
+        }
+        return YES;
+    }
+
     switch (event.phase) {
         case UITouchPhaseBegan:
             type = LI_TOUCH_EVENT_DOWN;
@@ -453,7 +472,28 @@ static void gpSendModifierKeys(char modifier, int action) {
 
     CGPoint location = [self adjustCoordinatesForVideoArea:[event locationInView:self]];
     CGSize videoSize = [self getVideoAreaSize];
-    
+
+    // Review-15 A3: DOWN sync. A pen already down when the
+    // connection established sent MOVE/UP with no preceding
+    // DOWN. Send DOWN at the current location first (for an
+    // Ended phase that makes a clean DOWN+UP pair); a cancel
+    // of a never-sent DOWN sends nothing.
+    if (type != LI_TOUCH_EVENT_DOWN
+        && [_gpStylusDownPending containsObject:event]) {
+        [_gpStylusDownPending removeObject:event];
+        if (type == LI_TOUCH_EVENT_CANCEL) {
+            return YES;
+        }
+        LiSendPenEvent(LI_TOUCH_EVENT_DOWN, LI_TOOL_TYPE_PEN, 0,
+                       location.x / videoSize.width, location.y / videoSize.height,
+                       (event.force / event.maximumPossibleForce) / sin(event.altitudeAngle),
+                       0.0f, 0.0f,
+                       [self getRotationFromAzimuthAngle:[event azimuthAngleInView:self]],
+                       [self getTiltFromAltitudeAngle:event.altitudeAngle]);
+    } else if (type == LI_TOUCH_EVENT_DOWN) {
+        [_gpStylusDownPending removeObject:event];
+    }
+
     int gpPenResult = LiSendPenEvent(type, LI_TOOL_TYPE_PEN, 0, location.x / videoSize.width, location.y / videoSize.height,
                           (event.force / event.maximumPossibleForce) / sin(event.altitudeAngle),
                           0.0f, 0.0f,
@@ -782,7 +822,10 @@ static void gpSendModifierKeys(char modifier, int action) {
                 [keysDown removeObject:@(keyCode)];
             }
         }
-        else {
+        else if ([GPInputGate gpIsEstablished]) {
+            // Review-15 A5: momentary pair only when established
+            // (toggleable keys above ARE held state and stay
+            // gate-recorded for replay).
             NSString *source = [NSString stringWithFormat:@"toolbar:%p", self];
             [GPInputGate gpKey:keyCode down:YES modifier:0 nonNormalized:NO source:source];
             usleep(50 * 1000);
@@ -1172,6 +1215,9 @@ static void gpSendModifierKeys(char modifier, int action) {
 
 - (BOOL)textFieldShouldReturn:(UITextField *)textField {
     // This method is called when the "Return" key is pressed.
+    if (![GPInputGate gpIsEstablished]) {
+        return NO; // Review-15 A5: momentary pair, see above
+    }
     NSString *source = [NSString stringWithFormat:@"textfield:%p", self];
     [GPInputGate gpKey:0x0d down:YES modifier:0 nonNormalized:NO source:source];
     usleep(50 * 1000);
@@ -1197,6 +1243,16 @@ static void gpSendModifierKeys(char modifier, int action) {
     // a specialCharPressed: dict miss) — never send it, and
     // don't press modifiers around nothing either.
     if (event.keycode == 0) {
+        return;
+    }
+    // Review-15 A5: a typed press/release pair is momentary,
+    // not held state. Pressing into the gate while
+    // unestablished recorded it as held (replayed as a stuck
+    // key if establishment landed before the release, or the
+    // release landed without its press ever reaching a host).
+    // The pair only starts when established; sendLowLevelEvent
+    // (key commands) had no such gate at all.
+    if (![GPInputGate gpIsEstablished]) {
         return;
     }
     // When we want to send a modified key (like uppercase letters) we need to send the
@@ -1326,7 +1382,10 @@ static void gpSendModifierKeys(char modifier, int action) {
         for (NSUInteger i = 0; i < normalized.length; i++) {
             // Review-4 A-L4: stop mid-paste if the session this
             // paste belonged to has been replaced.
-            if (gpGeneration != [StreamView gpCurrentKeyGeneration]) {
+            // Review-15 A5: or if it disconnected — remaining
+            // characters must not record as held typed keys.
+            if (gpGeneration != [StreamView gpCurrentKeyGeneration]
+                || ![GPInputGate gpIsEstablished]) {
                 return;
             }
             unichar c = [normalized characterAtIndex:i];
@@ -1486,6 +1545,7 @@ static void gpSendModifierKeys(char modifier, int action) {
     [_gpActiveTouches removeAllObjects];
     [_gpStylusTouches removeAllObjects];
     [_gpNormalPencilTouches removeAllObjects];
+    [_gpStylusDownPending removeAllObjects]; // Review-15 A3
 }
 
 - (void)dealloc {

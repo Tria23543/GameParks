@@ -885,8 +885,12 @@
         
         [self->_streamView showOnScreenControls];
 
+        // Review-15 A2: connectionEstablished already replays
+        // held mouse/keys through the gate; the extra
+        // gpResendHeldMouseButtons here replayed them a second
+        // time. (Replay is idempotent now, but the duplicate
+        // call is gone rather than relying on that.)
         [self->_controllerSupport connectionEstablished];
-        [self->_streamView gpResendHeldMouseButtons]; // Review-12 A-L3
 
 #if !TARGET_OS_TV
         // GameParks v2.11: apply the persisted display aspect mode

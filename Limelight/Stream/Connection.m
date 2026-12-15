@@ -483,9 +483,20 @@ void ClSetControllerLED(uint16_t controllerNumber, uint8_t r, uint8_t g, uint8_t
     // instead of launching an invisible/invalid connection.
     NSString *rawAddress = [Utils addressPortStringToAddress:config.host] ?: @"";
     NSRange addressRange = NSMakeRange(NSNotFound, 0);
+    NSRange portRange = NSMakeRange(NSNotFound, 0);
+    // Review-15 B2: take the real port range too (port:NULL
+    // crashed the parser) and require both ranges to lie
+    // inside the host string, with a real 1-65535 port when
+    // one is present.
     BOOL hostParses = config.host.length > 0
-        && [Utils parseAddressPortString:config.host address:&addressRange port:NULL]
-        && addressRange.length > 0;
+        && [Utils parseAddressPortString:config.host address:&addressRange port:&portRange]
+        && addressRange.location != NSNotFound
+        && addressRange.length > 0
+        && NSMaxRange(addressRange) <= config.host.length
+        && (portRange.location == NSNotFound
+            || (portRange.length > 0
+                && NSMaxRange(portRange) <= config.host.length
+                && [Utils addressPortStringToPort:config.host] >= 1));
     const char *hostCString = [rawAddress cStringUsingEncoding:NSUTF8StringEncoding];
     const char *appCString = [config.appVersion cStringUsingEncoding:NSUTF8StringEncoding];
     const char *gfeCString = [config.gfeVersion cStringUsingEncoding:NSUTF8StringEncoding];
@@ -603,6 +614,14 @@ void ClSetControllerLED(uint16_t controllerNumber, uint8_t r, uint8_t g, uint8_t
         // stream nobody is watching (the terminate path's
         // LiStop may already have run, so starting now would
         // leave it running unstopped).
+        // Review-15 B9: terminated first. An invalid config
+        // cancelled while queued still fired launchFailed,
+        // surfacing an error alert for a stream the user had
+        // already left.
+        if (_gpTerminated) {
+            [initLock unlock];
+            return;
+        }
         if (!_gpValid) {
             // Review-14 B-F1: surface, never start.
             id<ConnectionCallbacks> callbacks = _myCallbacks;
@@ -610,7 +629,7 @@ void ClSetControllerLED(uint16_t controllerNumber, uint8_t r, uint8_t g, uint8_t
             [callbacks launchFailed:@"Invalid stream configuration."];
             return;
         }
-        if (_gpTerminated || _myCallbacks == nil) {
+        if (_myCallbacks == nil) {
             // Review-6: a dead screen (weak callbacks nil) must
             // never start an invisible stream either.
             [initLock unlock];

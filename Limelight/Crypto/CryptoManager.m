@@ -21,7 +21,9 @@
 // results fed straight into PEM_read_bio_* crashed).
 static BIO *GPMemBIO(NSData *data) {
     if (data.length == 0 || data.length > INT_MAX) return NULL;
-    return GPMemBIO(data);
+    // Review-15 B1: this returned GPMemBIO(data) — infinite
+    // recursion on every cert/key parse.
+    return BIO_new_mem_buf([data bytes], (int)data.length);
 }
 
 @implementation CryptoManager

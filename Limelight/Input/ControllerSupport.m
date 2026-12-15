@@ -43,12 +43,23 @@ static NSUInteger gpGateGeneration;
 static NSMutableDictionary<NSString *, NSNumber *> *gpMouseMasksBySource;
 static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *> *gpKeysBySource;
 static NSMutableDictionary<NSNumber *, NSDictionary *> *gpKeySpecs;
+// Review-15 A2: what the host has actually been sent down in
+// this established period. Replay used to re-press everything
+// held on every call (connectionEstablished replayed, then
+// gpResendHeldMouseButtons replayed again, a keyboard connect
+// replayed a third time) — duplicate presses / key repeats.
+// Replay now sends only held input not already sent; a fresh
+// establishment clears the sent set so the new host session
+// gets the full held state exactly once.
+static NSUInteger gpSentMouseMask;
+static NSMutableSet<NSNumber *> *gpSentKeys;
 
 + (void)gpEnsureStorage {
     if (gpMouseMasksBySource == nil) {
         gpMouseMasksBySource = [NSMutableDictionary dictionary];
         gpKeysBySource = [NSMutableDictionary dictionary];
         gpKeySpecs = [NSMutableDictionary dictionary];
+        gpSentKeys = [NSMutableSet set];
     }
 }
 + (void)gpClaimOwner:(id)owner {
@@ -57,6 +68,8 @@ static NSMutableDictionary<NSNumber *, NSDictionary *> *gpKeySpecs;
         gpGateOwner = owner;
         gpGateEstablished = NO;
         gpGateGeneration += 1;
+        gpSentMouseMask = 0; // Review-15 A2: new owner, new session
+        [gpSentKeys removeAllObjects];
     }
 }
 + (BOOL)gpIsOwner:(id)owner {
@@ -82,9 +95,17 @@ static NSMutableDictionary<NSNumber *, NSDictionary *> *gpKeySpecs;
         if (gpGateEstablished != established) {
             gpGateEstablished = established;
             gpGateGeneration += 1;
+            // Review-15 A2: a new established period is a new
+            // host session — nothing counts as sent to it yet.
+            // Ending one likewise retires the sent set, so a
+            // release suppressed while disconnected cannot
+            // suppress the next session's replay.
+            [self gpEnsureStorage];
+            gpSentMouseMask = 0;
+            [gpSentKeys removeAllObjects];
         }
         if (established) {
-            [self gpReplayHeldInputLocked];
+            [self gpReplayHeldInputLocked]; // idempotent (A2)
         }
     }
 }
@@ -105,6 +126,12 @@ static NSMutableDictionary<NSNumber *, NSDictionary *> *gpKeySpecs;
         [self gpEnsureStorage];
         NSUInteger before = [self gpMouseCountLocked:button];
         NSUInteger mask = [gpMouseMasksBySource[source] unsignedIntegerValue];
+        // Review-15 A5: a release from a source that never
+        // pressed is a no-op — it must not disturb another
+        // source's hold or the sent set.
+        if (!pressed && !(mask & (1u << button))) {
+            return;
+        }
         mask = pressed ? (mask | (1u << button)) : (mask & ~(1u << button));
         if (mask == 0) {
             [gpMouseMasksBySource removeObjectForKey:source];
@@ -113,12 +140,19 @@ static NSMutableDictionary<NSNumber *, NSDictionary *> *gpKeySpecs;
         }
         NSUInteger after = [self gpMouseCountLocked:button];
         if (!gpGateEstablished) {
+            if (after == 0) {
+                gpSentMouseMask &= ~(1u << button); // Review-15 A2
+            }
             return; // replayed on establishment if still held
         }
         if (before == 0 && after > 0) {
             LiSendMouseButtonEvent(BUTTON_ACTION_PRESS, button);
+            gpSentMouseMask |= (1u << button); // Review-15 A2
         } else if (before > 0 && after == 0) {
-            LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, button);
+            if (gpSentMouseMask & (1u << button)) {
+                LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, button);
+            }
+            gpSentMouseMask &= ~(1u << button);
         }
     }
 }
@@ -192,6 +226,16 @@ static NSMutableDictionary<NSNumber *, NSDictionary *> *gpKeySpecs;
             }
             [keys addObject:identity];
         } else {
+            // Review-15 A5: release without a press from this
+            // source is a no-op (typed momentary pairs whose
+            // press was gated out used to release a key another
+            // source was holding, via the spec fallback below).
+            if (![keys containsObject:identity]) {
+                if (keys.count == 0) {
+                    [gpKeysBySource removeObjectForKey:source];
+                }
+                return;
+            }
             [keys removeObject:identity];
             if (keys.count == 0) {
                 [gpKeysBySource removeObjectForKey:source];
@@ -201,16 +245,20 @@ static NSMutableDictionary<NSNumber *, NSDictionary *> *gpKeySpecs;
         if (!gpGateEstablished) {
             if (after == 0) {
                 [gpKeySpecs removeObjectForKey:identity];
+                [gpSentKeys removeObject:identity]; // Review-15 A2
             }
             return;
         }
         if (before == 0 && after > 0) {
             [self gpSendKeyLocked:gpKeySpecs[identity] down:YES];
+            [gpSentKeys addObject:identity]; // Review-15 A2
         } else if (before > 0 && after == 0) {
-            NSDictionary *spec = gpKeySpecs[identity]
-                ?: @{@"keycode": @(keycode), @"modifier": @((int)modifier),
-                     @"nonNormalized": @(nonNormalized)};
-            [self gpSendKeyLocked:spec down:NO];
+            // Only release what this host session was sent.
+            if ([gpSentKeys containsObject:identity]
+                && gpKeySpecs[identity] != nil) {
+                [self gpSendKeyLocked:gpKeySpecs[identity] down:NO];
+            }
+            [gpSentKeys removeObject:identity];
             [gpKeySpecs removeObjectForKey:identity];
         }
     }
@@ -230,9 +278,14 @@ static NSMutableDictionary<NSNumber *, NSDictionary *> *gpKeySpecs;
     if (!gpGateEstablished) {
         return;
     }
+    // Review-15 A2: idempotent — only held input this host
+    // session has not already been sent goes out, however many
+    // times replay is called.
     for (int button = BUTTON_LEFT; button <= BUTTON_X2; button++) {
-        if ([self gpMouseCountLocked:button] > 0) {
+        if ([self gpMouseCountLocked:button] > 0
+            && !(gpSentMouseMask & (1u << button))) {
             LiSendMouseButtonEvent(BUTTON_ACTION_PRESS, button);
+            gpSentMouseMask |= (1u << button);
         }
     }
     // Deterministic order: modifiers (low VKs) before main keys
@@ -240,8 +293,10 @@ static NSMutableDictionary<NSNumber *, NSDictionary *> *gpKeySpecs;
     // order and rely on the host seeing the full held set.
     for (NSNumber *identity in [[gpKeySpecs allKeys]
              sortedArrayUsingSelector:@selector(compare:)]) {
-        if ([self gpKeyCountLocked:identity] > 0) {
+        if ([self gpKeyCountLocked:identity] > 0
+            && ![gpSentKeys containsObject:identity]) {
             [self gpSendKeyLocked:gpKeySpecs[identity] down:YES];
+            [gpSentKeys addObject:identity];
         }
     }
 }
@@ -296,7 +351,19 @@ static NSMutableDictionary<NSNumber *, NSDictionary *> *gpKeySpecs;
     char _controllerNumbers;
     bool _multiController;
     bool _swapABXYButtons;
-    NSUInteger _gpPausedGeneration; // Review-14 A-F4
+    // Review-14 A-F4 / Review-15 A4: paused-press generation
+    // is PER PAD (keyed by the GCController) plus a global
+    // epoch cleanup bumps to retire every pad at once. One
+    // shared counter meant pad B's pause (or disconnect)
+    // cancelled pad A's in-flight synthetic press/release.
+    NSMutableDictionary<NSValue *, NSNumber *> *_gpPausedGenerations;
+    NSUInteger _gpPausedEpoch;
+    // Review-15 A6: keyboards seen connect during the stream,
+    // so a disconnect only releases
+    // held physical keys when it was the LAST keyboard —
+    // UIPress carries no device identity, so releasing on any
+    // disconnect dropped keys still held on another keyboard.
+    NSMutableSet *_gpConnectedKeyboards;
 }
 
 // UPDATE_BUTTON_FLAG(controller, flag, pressed)
@@ -1138,6 +1205,35 @@ static NSMutableDictionary<NSNumber *, NSDictionary *> *gpKeySpecs;
                    right:(unsigned char)(gamepad.rightTrigger.value * 0xFF)];
 }
 
+// Review-15 A4: per-pad paused-press generation (see ivars).
+// The stamp combines the global epoch with the pad's own
+// counter; bumping one pad never retires another pad's press.
+-(NSUInteger) gpBumpPausedGenerationForPad:(GCController*)pad {
+    @synchronized (self) {
+        if (_gpPausedGenerations == nil) {
+            _gpPausedGenerations = [NSMutableDictionary dictionary];
+        }
+        NSValue *key = [NSValue valueWithPointer:(__bridge const void *)pad];
+        NSUInteger next = [_gpPausedGenerations[key] unsignedIntegerValue] + 1;
+        _gpPausedGenerations[key] = @(next);
+        return (_gpPausedEpoch << 32) | (next & 0xFFFFFFFF);
+    }
+}
+-(BOOL) gpPausedGeneration:(NSUInteger)generation isCurrentForPad:(GCController*)pad {
+    @synchronized (self) {
+        NSValue *key = [NSValue valueWithPointer:(__bridge const void *)pad];
+        NSUInteger current = (_gpPausedEpoch << 32)
+            | ([_gpPausedGenerations[key] unsignedIntegerValue] & 0xFFFFFFFF);
+        return generation == current;
+    }
+}
+-(void) gpRetireAllPausedPresses {
+    @synchronized (self) {
+        _gpPausedEpoch += 1;
+        [_gpPausedGenerations removeAllObjects];
+    }
+}
+
 -(void) registerControllerCallbacks:(GCController*) controller
 {
     if (controller != NULL) {
@@ -1182,17 +1278,19 @@ static NSMutableDictionary<NSNumber *, NSDictionary *> *gpKeySpecs;
                 // hold, a disconnect, or cleanup/restart must not
                 // let this block's release clear the newer press
                 // (or fire into the next stream).
-                NSUInteger generation = ++self->_gpPausedGeneration;
+                // Review-15 A4: this pad's generation only.
+                NSUInteger generation = [self gpBumpPausedGenerationForPad:controller];
+                GCController *pad = controller;
                 id owner = self;
                 dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
-                    if (generation != self->_gpPausedGeneration
+                    if (![self gpPausedGeneration:generation isCurrentForPad:pad]
                         || ![GPInputGate gpIsOwner:owner]) {
                         return;
                     }
                     [self setButtonFlag:limeController flags:PLAY_FLAG];
                     [self updateFinished:limeController];
                     usleep(100 * 1000);
-                    if (generation != self->_gpPausedGeneration
+                    if (![self gpPausedGeneration:generation isCurrentForPad:pad]
                         || ![GPInputGate gpIsOwner:owner]) {
                         return;
                     }
@@ -1787,7 +1885,7 @@ static NSMutableDictionary<NSNumber *, NSDictionary *> *gpKeySpecs;
             }
         }
         if (limeController) {
-            self->_gpPausedGeneration += 1; // Review-14 A-F4
+            [self gpBumpPausedGenerationForPad:controller]; // Review-15 A4: this pad only
             // Stop haptics on this controller
             [self cleanupControllerHaptics:limeController];
             
@@ -1899,24 +1997,46 @@ static NSMutableDictionary<NSNumber *, NSDictionary *> *gpKeySpecs;
             // Notify the delegate
             [self->_delegate mousePresenceChanged];
         }];
+        // Review-15 A6: keyboards that connect during this
+        // stream (one already present at init is untracked —
+        // the coalesced check on disconnect covers it).
+        _gpConnectedKeyboards = [NSMutableSet set];
         _keyboardConnectObserver = [[NSNotificationCenter defaultCenter] addObserverForName:GCKeyboardDidConnectNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
             Log(LOG_I, @"Keyboard connected!");
-            // Review-13 A1: keys tracked as held (pressed
-            // before the connection existed) go out now if
-            // the connection is already up.
-            if (self->_gpConnectionEstablished) {
-                [GPInputGate gpReplayHeldInput]; // Review-14 A-F1
+            if (note.object != nil) {
+                [self->_gpConnectedKeyboards addObject:note.object];
             }
+            // Review-15 A2: no replay here. A keyboard joining
+            // has no held keys of its own to send, and replaying
+            // ALL held input (mouse, toolbar, typed, the other
+            // keyboard) on its connect re-pressed everything.
+            // Held state replays once, at establishment.
             // Re-evaluate the on-screen control mode
             [self updateAutoOnScreenControlMode];
         }];
         _keyboardDisconnectObserver = [[NSNotificationCenter defaultCenter] addObserverForName:GCKeyboardDidDisconnectNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
             Log(LOG_I, @"Keyboard disconnected!");
-            // Review-13 A2: a keyboard disconnecting with keys
-            // held never sends their releases — send them and
-            // clear the set, or they stick on the host and
-            // replay into the next stream.
-            [KeyboardSupport gpReleaseHeldKeys];
+            // Review-15 A6: per-keyboard scope. UIPress events
+            // carry no device identity, so held physical keys
+            // cannot be attributed to one keyboard; releasing
+            // them when ANY keyboard disconnects dropped keys
+            // still held on another. Only the last keyboard
+            // leaving releases (Review-13 A2: its held keys
+            // would otherwise stick and replay next stream).
+            if (note.object != nil) {
+                [self->_gpConnectedKeyboards removeObject:note.object];
+            }
+            // Checked a runloop later, when the system's own
+            // keyboard state has settled (coalescedKeyboard can
+            // still name the departing keyboard inside its own
+            // disconnect notification). A reconnect in between
+            // re-populates the set and suppresses the release.
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (self->_gpConnectedKeyboards.count == 0
+                    && GCKeyboard.coalescedKeyboard == nil) {
+                    [KeyboardSupport gpReleaseHeldKeys];
+                }
+            });
             // Re-evaluate the on-screen control mode
             [self updateAutoOnScreenControlMode];
         }];
@@ -2009,7 +2129,7 @@ static NSMutableDictionary<NSNumber *, NSDictionary *> *gpKeySpecs;
 
 -(void) cleanup
 {
-    _gpPausedGeneration += 1; // Review-14 A-F4: retire paused presses
+    [self gpRetireAllPausedPresses]; // Review-15 A4: retire every pad
     // Review-13 A2: release + clear held keys this stream
     // owns (ownership-guarded: a restart swap's new stream
     // has already claimed the set, and its keys must not be

@@ -9,6 +9,7 @@ on:
       - 'Limelight/**'
       - 'Moonlight.xcodeproj/**'
       - '.github/workflows/build-ipa.yml'
+      - 'BuildScripts/check-no-self-recursion.py'
 
 # D-28: declare the least-privilege token scope explicitly — the job
 # only reads the checkout and uploads an artifact. Without this block
@@ -54,6 +55,11 @@ jobs:
             exit 1
           fi
           xcodebuild -version
+
+      # Review-15: unconditional self-recursion regression
+      # check (gpClaimDpadSlot:/GPMemBIO crash patterns).
+      - name: Check for self-recursion regressions
+        run: python3 BuildScripts/check-no-self-recursion.py
 
       - name: Build GameParks (Release, iphoneos, no signing)
         run: |

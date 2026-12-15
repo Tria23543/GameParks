@@ -92,7 +92,12 @@
         NSString *raw = [NSString stringWithUTF8String:(const char*)statusMsgXml] ?: @"";
         raw = [[raw componentsSeparatedByCharactersInSet:
             [NSCharacterSet controlCharacterSet]] componentsJoinedByString:@" "];
-        self.statusMessage = raw.length > 256 ? [raw substringToIndex:256] : raw;
+        // Review-15 B8: cap on a composed-character boundary —
+        // substringToIndex: could split a surrogate pair.
+        self.statusMessage = raw.length > 256
+            ? [raw substringWithRange:
+                [raw rangeOfComposedCharacterSequencesForRange:NSMakeRange(0, 256)]]
+            : raw;
         xmlFree(statusMsgXml);
     }
     else {
@@ -132,7 +137,9 @@
         if (value != nil && key != nil
             && [_elements objectForKey:key] == nil) {
             if (value.length > 8192) {
-                value = [value substringToIndex:8192];
+                // Review-15 B8: composed boundary, as above.
+                value = [value substringWithRange:
+                    [value rangeOfComposedCharacterSequencesForRange:NSMakeRange(0, 8192)]];
             }
             [_elements setObject:value forKey:key];
         }

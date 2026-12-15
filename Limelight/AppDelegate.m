@@ -13,6 +13,11 @@
 #import "Moonlight-Swift.h"
 #endif
 
+@interface AppDelegate () {
+    NSUInteger _gpShortcutGeneration; // Review-15 B10
+}
+@end
+
 @implementation AppDelegate
 
 @synthesize managedObjectContext = _managedObjectContext;
@@ -31,7 +36,8 @@ static NSString* DB_NAME = @"Limelight_iOS.sqlite";
 #if !TARGET_OS_TV
     UIApplicationShortcutItem* shortcut = [launchOptions valueForKey:UIApplicationLaunchOptionsShortcutItemKey];
     if (shortcut != nil) {
-        _pcUuidToLoad = (NSString*)[shortcut.userInfo objectForKey:@"UUID"];
+        id rawUuid = [shortcut.userInfo objectForKey:@"UUID"];
+        _pcUuidToLoad = [rawUuid isKindOfClass:[NSString class]] ? rawUuid : nil; // Review-15 B10
     }
 
     // GameParks: replace the stock front-end with the GameParks UI.
@@ -52,7 +58,13 @@ static NSString* DB_NAME = @"Limelight_iOS.sqlite";
 // open its page when the tab root is topmost; always clear
 // the pending UUID and answer the completion exactly once.
 - (void)gpConsumeShortcut {
-    NSString *uuid = _pcUuidToLoad;
+    // Review-15 B10: generation-stamped. A second shortcut
+    // arriving while this one is being consumed (selectHost
+    // can re-enter) supersedes it — the stale one must not
+    // push its page or answer YES over the newer request.
+    NSUInteger generation = ++_gpShortcutGeneration;
+    id rawUuid = _pcUuidToLoad;
+    NSString *uuid = [rawUuid isKindOfClass:[NSString class]] ? rawUuid : nil;
     void (^completion)(BOOL) = _shortcutCompletionHandler;
     _pcUuidToLoad = nil;
     _shortcutCompletionHandler = nil;
@@ -73,22 +85,48 @@ static NSString* DB_NAME = @"Limelight_iOS.sqlite";
         return;
     }
     [session selectHost:found];
+    if (generation != _gpShortcutGeneration) {
+        if (completion != nil) completion(NO); // superseded (B10)
+        return;
+    }
+    // Review-15 B10: answer YES only if the PC page actually
+    // opened (or is already open for this host). It used to
+    // answer YES unconditionally — under a modal, mid-stream
+    // or mid-transition nothing opened but success was
+    // reported and the shortcut silently did nothing.
+    BOOL opened = NO;
     UIViewController *root = self.window.rootViewController;
-    if ([root isKindOfClass:[UINavigationController class]]) {
+    if ([root isKindOfClass:[UINavigationController class]]
+        && root.presentedViewController == nil) {
         UINavigationController *nav = (UINavigationController *)root;
-        if ([nav.topViewController isKindOfClass:[GPTabBarController class]]) {
+        UIViewController *top = nav.topViewController;
+        if ([top isKindOfClass:[GPTabBarController class]]) {
             GPHostViewController *page =
                 [[GPHostViewController alloc] initWithHost:found];
             [nav pushViewController:page animated:NO];
+            opened = nav.topViewController == page;
+        } else if ([top isKindOfClass:[GPHostViewController class]]
+                   && [[(GPHostViewController *)top gpHostUuid] isEqualToString:uuid]) {
+            opened = YES; // already on this PC's page
         }
     }
-    if (completion != nil) completion(YES);
+    if (completion != nil) completion(opened);
 }
 #endif
 
 #if !TARGET_OS_TV
 - (void)application:(UIApplication *)application performActionForShortcutItem:(UIApplicationShortcutItem *)shortcutItem completionHandler:(void (^)(BOOL succeeded))completionHandler {
-    _pcUuidToLoad = (NSString*)[shortcutItem.userInfo objectForKey:@"UUID"];
+    // Review-15 B10: a still-pending earlier shortcut is
+    // answered (NO, superseded) instead of its completion
+    // handler being overwritten and never called.
+    if (_shortcutCompletionHandler != nil) {
+        void (^stale)(BOOL) = _shortcutCompletionHandler;
+        _shortcutCompletionHandler = nil;
+        stale(NO);
+    }
+    _gpShortcutGeneration += 1;
+    id rawUuid = [shortcutItem.userInfo objectForKey:@"UUID"];
+    _pcUuidToLoad = [rawUuid isKindOfClass:[NSString class]] ? rawUuid : nil;
     _shortcutCompletionHandler = completionHandler;
     [self gpConsumeShortcut]; // Review-13 B-L20
 }

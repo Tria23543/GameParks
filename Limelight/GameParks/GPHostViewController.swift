@@ -15,6 +15,9 @@ import GameController
     private var session: GPSessionController { GPSessionController.shared() }
 
     private let hostUUID: String
+    /// Review-15 B10: lets the shortcut consumer tell whether
+    /// this PC's page is already the open one.
+    @objc var gpHostUuid: String { hostUUID }
     private let hostName: String
     /// D-17: the secondary identity captured at init, used to
     /// tie-break duplicate-name re-resolution.

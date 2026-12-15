@@ -91,6 +91,14 @@ NSString *const deviceName = @"roth";
     if (addressPort.length == 0) {
         return FALSE;
     }
+    // Review-15 B2: NULL out-params are tolerated (Connection
+    // passed port:NULL and the writes below crashed). Ranges
+    // land in locals when the caller does not want them.
+    NSRange localAddress, localPort;
+    if (address == NULL) address = &localAddress;
+    if (port == NULL) port = &localPort;
+    *address = NSMakeRange(NSNotFound, 0);
+    *port = NSMakeRange(NSNotFound, 0);
     NSCharacterSet *forbidden = [NSCharacterSet characterSetWithCharactersInString:@" \t\r\n/?#@\\"];
     if ([addressPort rangeOfCharacterFromSet:forbidden].location != NSNotFound
         || [addressPort rangeOfCharacterFromSet:[NSCharacterSet controlCharacterSet]].location != NSNotFound) {

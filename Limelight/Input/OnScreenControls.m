@@ -1086,7 +1086,10 @@ static float L3_Y;
     if (_dpadTouch != nil && _dpadTouch != touch) {
         [self gpTouchFlag:_dpadTouch flag:0];
     }
-    [self gpClaimDpadSlot:touch];
+    // Review-15 A1: claim the slot itself — this called
+    // gpClaimDpadSlot: again, recursing until stack overflow
+    // on every d-pad touch.
+    [self gpClaimSlot:&_dpadTouch touch:touch];
 }
 
 - (BOOL) gpHandleFrostedClusterTouch:(UITouch*)touch location:(CGPoint)loc {

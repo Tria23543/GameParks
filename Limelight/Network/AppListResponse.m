@@ -105,12 +105,19 @@ static const char* TAG_APP_INSTALL_PATH = "AppInstallPath";
             NSString* appId = nil;
             NSString* hdrSupported = @"0";
             NSString* appInstallPath = nil;
+            // Review-15 B7: first duplicate wins, locked by
+            // seen flags — the old sentinel tests (empty name,
+            // HDR @"0", nil id/path) let a second element
+            // overwrite a first that was legitimately empty/0
+            // or invalid UTF-8.
+            BOOL seenTitle = NO, seenId = NO, seenHdr = NO, seenPath = NO;
             while (appInfoNode != NULL) {
                 if (appInfoNode->type != XML_ELEMENT_NODE) {
                     appInfoNode = appInfoNode->next;
                     continue;
                 }
-                if (!xmlStrcmp(appInfoNode->name, (xmlChar*)TAG_APP_TITLE) && appName.length == 0) {
+                if (!xmlStrcmp(appInfoNode->name, (xmlChar*)TAG_APP_TITLE) && !seenTitle) {
+                    seenTitle = YES;
                     xmlChar* nodeVal = xmlNodeListGetString(docPtr, appInfoNode->xmlChildrenNode, 1);
                     if (nodeVal != NULL) {
                         // Review-12 B-L6: invalid UTF-8 yields nil, which
@@ -118,19 +125,22 @@ static const char* TAG_APP_INSTALL_PATH = "AppInstallPath";
                         appName = [[NSString alloc] initWithCString:(const char*)nodeVal encoding:NSUTF8StringEncoding] ?: @"";
                         xmlFree(nodeVal);
                     }
-                } else if (!xmlStrcmp(appInfoNode->name, (xmlChar*)TAG_APP_ID) && appId == nil) {
+                } else if (!xmlStrcmp(appInfoNode->name, (xmlChar*)TAG_APP_ID) && !seenId) {
+                    seenId = YES;
                     xmlChar* nodeVal = xmlNodeListGetString(docPtr, appInfoNode->xmlChildrenNode, 1);
                     if (nodeVal != NULL) {
                         appId = [[NSString alloc] initWithCString:(const char*)nodeVal encoding:NSUTF8StringEncoding];
                         xmlFree(nodeVal);
                     }
-                } else if (!xmlStrcmp(appInfoNode->name, (xmlChar*)TAG_HDR_SUPPORTED) && [hdrSupported isEqualToString:@"0"]) {
+                } else if (!xmlStrcmp(appInfoNode->name, (xmlChar*)TAG_HDR_SUPPORTED) && !seenHdr) {
+                    seenHdr = YES;
                     xmlChar* nodeVal = xmlNodeListGetString(docPtr, appInfoNode->xmlChildrenNode, 1);
                     if (nodeVal != NULL) {
                         hdrSupported = [[NSString alloc] initWithCString:(const char*)nodeVal encoding:NSUTF8StringEncoding];
                         xmlFree(nodeVal);
                     }
-                } else if (!xmlStrcmp(appInfoNode->name, (xmlChar*)TAG_APP_INSTALL_PATH) && appInstallPath == nil) {
+                } else if (!xmlStrcmp(appInfoNode->name, (xmlChar*)TAG_APP_INSTALL_PATH) && !seenPath) {
+                    seenPath = YES;
                     xmlChar* nodeVal = xmlNodeListGetString(docPtr, appInfoNode->xmlChildrenNode, 1);
                     if (nodeVal != NULL) {
                         appInstallPath = [[NSString alloc] initWithCString:(const char*)nodeVal encoding:NSUTF8StringEncoding];
