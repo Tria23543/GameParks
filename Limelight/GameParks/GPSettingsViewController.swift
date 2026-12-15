@@ -502,7 +502,10 @@ final class GPStreamSettingsViewController: GPBaseViewController {
         // A-39: the label is built from the stepper's (clamped)
         // value, so the two can never disagree; an out-of-range
         // stored value is only written back clamped on first save.
-        let bitrateValue = gpLabel("\(Int(stepper.value)) Mb/s",
+        // Review-5: label the stored value exactly — a
+        // non-whole-Mb/s stored bitrate (e.g. 10500) used to
+        // display truncated while the stepper held 10.5.
+        let bitrateValue = gpLabel(gpFormatBitrate(cur?.bitrate?.intValue ?? 20000),
                                    font: GPFont.body(15, weight: .semibold), color: GPColor.textPrimary, lines: 1)
         bitrateValue.tag = 77
         stepper.tintColor = GPColor.accent
@@ -619,9 +622,13 @@ final class GPStreamSettingsViewController: GPBaseViewController {
     }
 
     @objc private func bitrateChanged(_ sender: UIStepper) {
-        GPSettingsStore.save(bitrateKbps: Int(sender.value) * 1000)
+        // Review-5: save the stepper's exact value — stepping
+        // from a non-whole stored bitrate (10.5 -> 11.5) used
+        // to truncate the half Mb/s away.
+        let kbps = Int((sender.value * 1000).rounded())
+        GPSettingsStore.save(bitrateKbps: kbps)
         if let card = sender.superview, let value = card.viewWithTag(77) as? UILabel {
-            value.text = "\(Int(sender.value)) Mb/s"
+            value.text = gpFormatBitrate(kbps)
         }
     }
 
@@ -692,7 +699,7 @@ final class GPStreamPanelViewController: UIViewController {
     /// Staged stream values — written to the store only by Apply.
     private var stagedWidth = 0
     private var stagedHeight = 0
-    private var stagedBitrateMbps = 0
+    private var stagedBitrateKbps = 0 // Review-5: exact kbps, not whole Mb/s
     /// The values the running stream was built from (a stream's
     /// configuration is built from the store, so: the saved ones).
     private var savedWidth = 0
@@ -860,10 +867,12 @@ final class GPStreamPanelViewController: UIViewController {
         stepper.value = Double(savedBitrateKbps) / 1000.0
         stepper.tintColor = GPColor.accent
         stepper.addTarget(self, action: #selector(bitrateChanged(_:)), for: .valueChanged)
-        // A-39's rule, as on the settings screen: the staged value
-        // and the label both come from the stepper's clamped value.
-        stagedBitrateMbps = Int(stepper.value)
-        let bitrateValue = gpLabel("\(Int(stepper.value)) Mb/s",
+        // Review-5: the staged value starts at the saved kbps
+        // exactly. Staging whole Mb/s made Apply light up on
+        // open (10500 staged as 10000) and truncated the
+        // bitrate if tapped. The label shows the saved value.
+        stagedBitrateKbps = savedBitrateKbps
+        let bitrateValue = gpLabel(gpFormatBitrate(savedBitrateKbps),
                                    font: GPFont.body(15, weight: .semibold), color: GPColor.textPrimary, lines: 1)
         bitrateValueLabel = bitrateValue
         let bitrateText = UIStackView(arrangedSubviews: [
@@ -937,7 +946,7 @@ final class GPStreamPanelViewController: UIViewController {
 
     private func refreshApply() {
         let changed = stagedWidth != savedWidth || stagedHeight != savedHeight
-            || stagedBitrateMbps * 1000 != savedBitrateKbps
+            || stagedBitrateKbps != savedBitrateKbps
         applyButton?.isEnabled = changed
         applyButton?.alpha = changed ? 1.0 : 0.45
     }
@@ -984,17 +993,17 @@ final class GPStreamPanelViewController: UIViewController {
     }
 
     @objc private func bitrateChanged(_ sender: UIStepper) {
-        stagedBitrateMbps = Int(sender.value)
-        bitrateValueLabel?.text = "\(Int(sender.value)) Mb/s"
+        stagedBitrateKbps = Int((sender.value * 1000).rounded())
+        bitrateValueLabel?.text = gpFormatBitrate(stagedBitrateKbps)
         refreshApply()
     }
 
     @objc private func applyTapped() {
         GPSettingsStore.save(width: stagedWidth, height: stagedHeight,
-                             bitrateKbps: stagedBitrateMbps * 1000)
+                             bitrateKbps: stagedBitrateKbps)
         savedWidth = stagedWidth
         savedHeight = stagedHeight
-        savedBitrateKbps = stagedBitrateMbps * 1000
+        savedBitrateKbps = stagedBitrateKbps
         refreshApply()
         // The restart swaps the stream screen under this panel, so
         // the panel leaves first and asks on its way out.

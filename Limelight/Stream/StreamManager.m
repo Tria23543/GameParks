@@ -25,6 +25,23 @@
     UIView* _renderView;
     id<ConnectionCallbacks> _callbacks;
     Connection* _connection;
+    // Review-5: stopStream can land while the launch HTTP is
+    // still in flight, before _connection exists. Without this
+    // flag the launch continued and started an invisible stream
+    // after the user had already left.
+    BOOL _gpStopped;
+}
+
+- (BOOL)gpIsStopped {
+    @synchronized (self) {
+        return _gpStopped;
+    }
+}
+
+- (void)gpLaunchFailed:(NSString*)message {
+    if (![self gpIsStopped]) {
+        [_callbacks launchFailed:message];
+    }
 }
 
 - (id) initWithConfig:(StreamConfiguration*)config renderView:(UIView*)view connectionCallbacks:(id<ConnectionCallbacks>)callbacks {
@@ -38,6 +55,9 @@
 }
 
 - (void)main {
+    if ([self gpIsStopped]) {
+        return;
+    }
     [CryptoManager generateKeyPairUsingSSL];
     
     HttpManager* hMan = [[HttpManager alloc] initWithAddress:_config.host httpsPort:_config.httpsPort
@@ -51,17 +71,17 @@
     NSString* gfeVersion = [serverInfoResp getStringTag:@"GfeVersion"];
     NSString* serverState = [serverInfoResp getStringTag:@"state"];
     if (![serverInfoResp isStatusOk]) {
-        [_callbacks launchFailed:serverInfoResp.statusMessage];
+        [self gpLaunchFailed:serverInfoResp.statusMessage];
         return;
     }
     else if (pairStatus == NULL || appversion == NULL || serverState == NULL) {
-        [_callbacks launchFailed:@"Failed to connect to PC"];
+        [self gpLaunchFailed:@"Failed to connect to PC"];
         return;
     }
     
     if (![pairStatus isEqualToString:@"1"]) {
         // Not paired
-        [_callbacks launchFailed:@"Device not paired to PC"];
+        [self gpLaunchFailed:@"Device not paired to PC"];
         return;
     }
     
@@ -71,7 +91,7 @@
         // We can't directly identify Pascal, but we can look for HEVC Main10 which was added in the same generation.
         NSString* codecSupport = [serverInfoResp getStringTag:@"ServerCodecModeSupport"];
         if (codecSupport == nil || !([codecSupport intValue] & 0x200)) {
-            [_callbacks launchFailed:@"Your host PC's GPU doesn't support streaming video resolutions over 4K."];
+            [self gpLaunchFailed:@"Your host PC's GPU doesn't support streaming video resolutions over 4K."];
             return;
         }
     }
@@ -80,6 +100,13 @@
     _config.appVersion = appversion;
     _config.gfeVersion = gfeVersion;
     
+    // Review-5: the user may have left during the server-info
+    // round trip — do not launch/resume on the host for a
+    // stream nobody is watching.
+    if ([self gpIsStopped]) {
+        return;
+    }
+
     // resumeApp and launchApp handle calling launchFailed
     NSString* sessionUrl;
     if ([serverState hasSuffix:@"_SERVER_BUSY"]) {
@@ -99,6 +126,12 @@
     
     // Initializing the renderer must be done on the main thread
     dispatch_async(dispatch_get_main_queue(), ^{
+        // Review-5: stopped while the launch HTTP ran — never
+        // create the connection (stopStream had nothing to
+        // terminate at the time).
+        if ([self gpIsStopped]) {
+            return;
+        }
         VideoDecoderRenderer* renderer = [[VideoDecoderRenderer alloc] initWithView:self->_renderView callbacks:self->_callbacks streamAspectRatio:(float)self->_config.width / (float)self->_config.height useFramePacing:self->_config.useFramePacing];
         self->_connection = [[Connection alloc] initWithConfig:self->_config renderer:renderer connectionCallbacks:self->_callbacks];
         NSOperationQueue* opQueue = [[NSOperationQueue alloc] init];
@@ -108,6 +141,9 @@
 
 - (void) stopStream
 {
+    @synchronized (self) {
+        _gpStopped = YES;
+    }
     [_connection terminate];
 }
 
@@ -116,11 +152,11 @@
     [hMan executeRequestSynchronously:[HttpRequest requestForResponse:launchResp withUrlRequest:[hMan newLaunchOrResumeRequest:@"launch" config:_config]]];
     NSString *gameSession = [launchResp getStringTag:@"gamesession"];
     if (![launchResp isStatusOk]) {
-        [_callbacks launchFailed:launchResp.statusMessage];
+        [self gpLaunchFailed:launchResp.statusMessage];
         Log(LOG_E, @"Failed Launch Response: %@", launchResp.statusMessage);
         return FALSE;
     } else if (gameSession == NULL || [gameSession isEqualToString:@"0"]) {
-        [_callbacks launchFailed:@"Failed to launch app"];
+        [self gpLaunchFailed:@"Failed to launch app"];
         Log(LOG_E, @"Failed to parse game session");
         return FALSE;
     }
@@ -134,11 +170,11 @@
     [hMan executeRequestSynchronously:[HttpRequest requestForResponse:resumeResp withUrlRequest:[hMan newLaunchOrResumeRequest:@"resume" config:_config]]];
     NSString* resume = [resumeResp getStringTag:@"resume"];
     if (![resumeResp isStatusOk]) {
-        [_callbacks launchFailed:resumeResp.statusMessage];
+        [self gpLaunchFailed:resumeResp.statusMessage];
         Log(LOG_E, @"Failed Resume Response: %@", resumeResp.statusMessage);
         return FALSE;
     } else if (resume == NULL || [resume isEqualToString:@"0"]) {
-        [_callbacks launchFailed:@"Failed to resume app"];
+        [self gpLaunchFailed:@"Failed to resume app"];
         Log(LOG_E, @"Failed to parse resume response");
         return FALSE;
     }

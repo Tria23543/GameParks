@@ -81,7 +81,15 @@
     self.optimizeGames = settings.optimizeGames;
     self.multiController = settings.multiController;
     self.swapABXYButtons = settings.swapABXYButtons;
-    self.onscreenControls = settings.onscreenControls;
+    // Review-5: clamp an exotic stored level on read. Anything
+    // outside the stored range (Off..Full; the Auto-with-gamepad
+    // variants are internal and never persisted) used to draw
+    // no controls while still announcing the OSC gamepad.
+    NSInteger gpOscLevel = [settings.onscreenControls integerValue];
+    if (gpOscLevel < OnScreenControlsLevelOff || gpOscLevel > OnScreenControlsLevelFull) {
+        gpOscLevel = OnScreenControlsLevelAuto;
+    }
+    self.onscreenControls = [NSNumber numberWithInteger:gpOscLevel];
     self.btMouseSupport = settings.btMouseSupport;
     self.absoluteTouchMode = settings.absoluteTouchMode;
     self.statsOverlay = settings.statsOverlay;

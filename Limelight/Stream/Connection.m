@@ -27,6 +27,17 @@
     char _appVersionString[32];
     char _gfeVersionString[32];
     char _rtspSessionUrl[128];
+    // Review-5: this connection's own callbacks/renderer. The
+    // file statics below are what the C callbacks use, but they
+    // are only pointed at these in main (under initLock), never
+    // at init — a restart's new Connection used to overwrite
+    // them while the old connection was still terminating, so
+    // the old stream's termination/rumble landed on the new
+    // screen (and its graceful termination popped it).
+    id<ConnectionCallbacks> _myCallbacks;
+    VideoDecoderRenderer* _myRenderer;
+    BOOL _gpTerminated;
+    BOOL _gpStarted;
 }
 
 static NSLock* initLock;
@@ -373,18 +384,55 @@ void ClSetControllerLED(uint16_t controllerNumber, uint8_t r, uint8_t g, uint8_t
 
 -(void) terminate
 {
+    BOOL started;
+    @synchronized (self) {
+        // Review-5: idempotent — willMove and the termination
+        // callback both stop the stream, and a second async
+        // LiStopConnection could land after a NEW connection
+        // had started and stop that instead.
+        if (_gpTerminated) {
+            return;
+        }
+        _gpTerminated = YES;
+        started = _gpStarted;
+    }
     // Interrupt any action blocking LiStartConnection(). This is
     // thread-safe and done outside initLock on purpose, since we
     // won't be able to acquire it if LiStartConnection is in
-    // progress.
-    LiInterruptConnection();
-    
+    // progress. Review-5: only when main actually started —
+    // interrupting before any start is unnecessary (main checks
+    // the flag and never starts) and could poison the next
+    // connection.
+    if (started) {
+        LiInterruptConnection();
+    }
+
     // We dispatch this async to get out because this can be invoked
     // on a thread inside common and we don't want to deadlock. It also avoids
     // blocking on the caller's thread waiting to acquire initLock.
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
         [initLock lock];
-        LiStopConnection();
+        BOOL wasStarted;
+        @synchronized (self) {
+            wasStarted = _gpStarted;
+        }
+        // Review-5: LiStopConnection is global. Only stop when
+        // this connection started AND still owns the statics —
+        // if a newer connection has taken them over, stopping
+        // would kill the new stream; if this one never started
+        // (terminated while queued), there is nothing to stop.
+        if (wasStarted && _callbacks == _myCallbacks) {
+            LiStopConnection();
+        }
+        // Release the statics' hold on the stream screen and
+        // renderer once this connection is done, so the whole
+        // stream graph is not retained until the next stream.
+        if (_callbacks == _myCallbacks) {
+            _callbacks = nil;
+        }
+        if (renderer == _myRenderer) {
+            renderer = nil;
+        }
         [initLock unlock];
     });
 }
@@ -432,8 +480,10 @@ void ClSetControllerLED(uint16_t controllerNumber, uint8_t r, uint8_t g, uint8_t
     }
     _serverInfo.serverCodecModeSupport = config.serverCodecModeSupport;
 
-    renderer = myRenderer;
-    _callbacks = callbacks;
+    // Review-5: stored, not yet published to the statics —
+    // main publishes them under initLock (see the ivars).
+    _myRenderer = myRenderer;
+    _myCallbacks = callbacks;
 
     LiInitializeStreamConfiguration(&_streamConfig);
     _streamConfig.width = config.width;
@@ -498,6 +548,19 @@ void ClSetControllerLED(uint16_t controllerNumber, uint8_t r, uint8_t g, uint8_t
 -(void) main
 {
     [initLock lock];
+    @synchronized (self) {
+        // Review-5: terminated while queued — never start a
+        // stream nobody is watching (the terminate path's
+        // LiStop may already have run, so starting now would
+        // leave it running unstopped).
+        if (_gpTerminated) {
+            [initLock unlock];
+            return;
+        }
+        _gpStarted = YES;
+    }
+    renderer = _myRenderer;
+    _callbacks = _myCallbacks;
     LiStartConnection(&_serverInfo,
                       &_streamConfig,
                       &_clCallbacks,

@@ -375,8 +375,14 @@
 
 - (void)menuButtonPressed {
     // Tapping the hamburger with the menu already open closes it.
-    if (self.presentedViewController != nil) {
+    // Review-5: only the panel — dismissing whatever is presented
+    // also dismissed a connection-failure alert, whose OK was
+    // the exit from a dead stream.
+    if ([self.presentedViewController isKindOfClass:[GPStreamPanelViewController class]]) {
         [self dismissViewControllerAnimated:YES completion:nil];
+        return;
+    }
+    if (self.presentedViewController != nil) {
         return;
     }
     GPStreamPanelViewController *panel = [[GPStreamPanelViewController alloc] init];
@@ -900,9 +906,17 @@
     unsigned int portTestResults = LiTestClientConnectivity(CONN_TEST_SERVER, 443, portFlags);
     
     dispatch_async(dispatch_get_main_queue(), ^{
+        // Review-5: a late termination for a screen already
+        // torn down (End Stream, restart swap) must not clear
+        // the new stream's idle-timer hold, present an alert on
+        // a popped controller, or pop the new stream to root
+        // via the graceful-termination path.
+        if (self->_gpTornDown) {
+            return;
+        }
         // Allow the display to go to sleep now
         [UIApplication sharedApplication].idleTimerDisabled = NO;
-        
+
         NSString* title;
         NSString* message;
         
@@ -994,9 +1008,12 @@
     unsigned int portTestResults = LiTestClientConnectivity(CONN_TEST_SERVER, 443, portTestFlags);
 
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (self->_gpTornDown) {
+            return; // Review-5: see connectionTerminated:
+        }
         // Allow the display to go to sleep now
         [UIApplication sharedApplication].idleTimerDisabled = NO;
-        
+
         NSString* message = [NSString stringWithFormat:@"%s failed with error %d", stageName, errorCode];
         if (portTestFlags != 0) {
             char failingPorts[256];
@@ -1022,8 +1039,11 @@
 
 - (void) launchFailed:(NSString*)message {
     Log(LOG_I, @"Launch failed: %@", message);
-    
+
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (self->_gpTornDown) {
+            return; // Review-5: see connectionTerminated:
+        }
         // Allow the display to go to sleep now
         [UIApplication sharedApplication].idleTimerDisabled = NO;
         

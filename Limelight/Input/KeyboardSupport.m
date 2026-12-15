@@ -271,22 +271,20 @@
     event.modifier = 0;
     event.modifierKeycode = 0;
     
-    switch (modifierFlags) {
-        case UIKeyModifierAlphaShift:
-        case UIKeyModifierShift:
-            [KeyboardSupport addShiftModifier:&event];
-            break;
-        case UIKeyModifierControl:
-            [KeyboardSupport addControlModifier:&event];
-            break;
-        case UIKeyModifierCommand:
-            [KeyboardSupport addMetaModifier:&event];
-            break;
-        case UIKeyModifierAlternate:
-            [KeyboardSupport addAltModifier:&event];
-            break;
-        case UIKeyModifierNumericPad:
-            break;
+    // Review-5: combined flags (the special-key commands use
+    // Shift|Control etc.) matched no case of the old exact
+    // switch and lost every modifier.
+    if (modifierFlags & (UIKeyModifierAlphaShift | UIKeyModifierShift)) {
+        [KeyboardSupport addShiftModifier:&event];
+    }
+    if (modifierFlags & UIKeyModifierControl) {
+        [KeyboardSupport addControlModifier:&event];
+    }
+    if (modifierFlags & UIKeyModifierCommand) {
+        [KeyboardSupport addMetaModifier:&event];
+    }
+    if (modifierFlags & UIKeyModifierAlternate) {
+        [KeyboardSupport addAltModifier:&event];
     }
     if (inputChar >= 0x30 && inputChar <= 0x39) {
         // Numbers 0-9
@@ -430,22 +428,22 @@
 }
 
 + (void) addShiftModifier:(struct KeyEvent*)event {
-    event->modifier = MODIFIER_SHIFT;
+    event->modifier |= MODIFIER_SHIFT; // Review-5: accumulate, don't overwrite
     event->modifierKeycode = 0x10;
 }
 
 + (void) addControlModifier:(struct KeyEvent*)event {
-    event->modifier = MODIFIER_CTRL;
+    event->modifier |= MODIFIER_CTRL; // Review-5: accumulate, don't overwrite
     event->modifierKeycode = 0x11;
 }
 
 + (void) addMetaModifier:(struct KeyEvent*)event {
-    event->modifier = MODIFIER_META;
+    event->modifier |= MODIFIER_META; // Review-5: accumulate, don't overwrite
     event->modifierKeycode = 0x5B;
 }
 
 + (void) addAltModifier:(struct KeyEvent*)event {
-    event->modifier = MODIFIER_ALT;
+    event->modifier |= MODIFIER_ALT; // Review-5: accumulate, don't overwrite
     event->modifierKeycode = 0x12;
 }
 

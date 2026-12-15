@@ -851,21 +851,18 @@ static _Atomic NSUInteger gpKeyGenerationStorage;
                           forTouches:indirect
                            withEvent:event];
     }
+    // Review-5: partition pencil touches out first, exactly as
+    // touchesEnded: does (gpTouchesAfterStylus sends the stylus
+    // cancel itself). Forwarding a cancelled pencil to the
+    // mouse handler — which never saw it begin — invalidated
+    // its drag timer and released a held mouse drag.
+    remaining = [self gpTouchesAfterStylus:remaining];
 #endif
     NSSet* gpMouseTouches = [self gpMouseTouches:remaining];
     [onScreenControls handleTouchCancelledEvent:remaining];
     if (gpMouseTouches.count > 0) {
         [touchHandler touchesCancelled:gpMouseTouches withEvent:event];
     }
-#if !TARGET_OS_TV
-    if (@available(iOS 13.4, *)) {
-        for (UITouch* touch in remaining) {
-            if (touch.type == UITouchTypePencil) {
-                [self sendStylusEvent:touch];
-            }
-        }
-    }
-#endif
 }
 
 #if !TARGET_OS_TV
@@ -944,11 +941,16 @@ static _Atomic NSUInteger gpKeyGenerationStorage;
     CGPoint currentScrollTranslation = [gesture translationInView:self];
     const short translationMultiplier = 120 * 20; // WHEEL_DELTA * 20
     
+    // Review-5: each axis advances only its own component of
+    // lastScrollTranslation. Updating the whole point when the
+    // vertical axis fired zeroed the horizontal delta computed
+    // after it, so diagonal trackpad scrolling lost its
+    // horizontal half (and any sub-threshold accumulation).
     {
         short translationDeltaY = ((currentScrollTranslation.y - lastScrollTranslation.y) / self.bounds.size.height) * translationMultiplier;
         if (translationDeltaY != 0) {
             LiSendHighResScrollEvent(translationDeltaY);
-            lastScrollTranslation = currentScrollTranslation;
+            lastScrollTranslation.y = currentScrollTranslation.y;
         }
     }
 
@@ -957,7 +959,7 @@ static _Atomic NSUInteger gpKeyGenerationStorage;
         if (translationDeltaX != 0) {
             // Direction is reversed from vertical scrolling
             LiSendHighResHScrollEvent(-translationDeltaX);
-            lastScrollTranslation = currentScrollTranslation;
+            lastScrollTranslation.x = currentScrollTranslation.x;
         }
     }
 }

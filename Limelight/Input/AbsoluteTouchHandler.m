@@ -48,6 +48,11 @@
 - (void)touchesBegan:(NSSet *)touches withEvent:(UIEvent *)event {
     // Ignore touch down events with more than one finger
     if ([[event allTouches] count] > 1) {
+        // Review-5: a second finger cancels the pending
+        // long-press right-click — it used to fire anyway
+        // while both fingers were down.
+        [longPressTimer invalidate];
+        longPressTimer = nil;
         return;
     }
     

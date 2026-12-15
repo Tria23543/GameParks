@@ -66,11 +66,22 @@ static const int REFERENCE_HEIGHT = 720;
 }
 
 - (void)touchesBegan:(NSSet *)touches withEvent:(UIEvent *)event {
-    touchMoved = false;
     if (_gpActiveMouseTouches == nil) {
         _gpActiveMouseTouches = [NSMutableSet set];
     }
+    // Review-5: only a fresh gesture resets touchMoved. A
+    // second finger landing after the first had already moved
+    // used to erase that, turning the lift into a right-click;
+    // and the drag timer kept running under two fingers, so a
+    // stationary two-finger hold started a left-button drag.
+    if ([_gpActiveMouseTouches count] == 0) {
+        touchMoved = false;
+    }
     [_gpActiveMouseTouches unionSet:touches];
+    if ([_gpActiveMouseTouches count] >= 2) {
+        [dragTimer invalidate];
+        dragTimer = nil;
+    }
     peakTouchCount = [_gpActiveMouseTouches count];
     if ([_gpActiveMouseTouches count] == 1) {
         UITouch *touch = [_gpActiveMouseTouches anyObject];
@@ -194,8 +205,16 @@ static const int REFERENCE_HEIGHT = 720;
         isDragging = false;
         LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_LEFT);
     }
-    peakTouchCount = 0;
     [_gpActiveMouseTouches minusSet:touches];
+    if ([_gpActiveMouseTouches count] == 0) {
+        peakTouchCount = 0;
+    } else if ([_gpActiveMouseTouches count] == 1) {
+        // Review-5: mirror touchesEnded:'s survivor resync, or
+        // the next move jumps from the cancelled finger's
+        // position and the survivor's lift can click.
+        touchLocation = [[_gpActiveMouseTouches anyObject] locationInView:view];
+        touchMoved = true;
+    }
 }
 
 #if TARGET_OS_TV
