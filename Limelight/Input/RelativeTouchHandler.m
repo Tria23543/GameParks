@@ -83,6 +83,10 @@ static dispatch_queue_t gpClickQueue(void) {
 
 - (void)onDragStart:(NSTimer*)timer {
     if (!touchMoved && !isDragging){
+        // Review-19 A5: a tap click still queued on the click
+        // queue must not fire into (or release) this drag —
+        // bump the generation so it cancels itself.
+        _gpClickGeneration += 1;
         isDragging = true;
         [self gpMouseButton:BUTTON_LEFT pressed:YES];
     }
@@ -257,14 +261,21 @@ static dispatch_queue_t gpClickQueue(void) {
                 if (gpGen != self->_gpClickGeneration || gpGateGen != [GPInputGate gpGeneration]) return;
                 if (!self->isDragging){
                     Log(LOG_D, @"Sending left mouse button press");
-                    
+
                     [self gpMouseButton:BUTTON_LEFT pressed:YES];
-                    
+
                     // Wait 100 ms to simulate a real button press
                     usleep(100 * 1000);
                 }
-                self->isDragging = false;
-                [self gpMouseButton:BUTTON_LEFT pressed:NO];
+                // Review-19 A5: if a drag started during the
+                // press, it owns the button now — releasing
+                // here (and clearing isDragging) killed the
+                // drag mid-gesture. The drag's own lift
+                // releases; a drag that already ended released
+                // already, making this release a gate no-op.
+                if (!self->isDragging) {
+                    [self gpMouseButton:BUTTON_LEFT pressed:NO];
+                }
             });
         }
     }
@@ -348,7 +359,8 @@ static dispatch_queue_t gpClickQueue(void) {
 }
 - (void)remoteButtonLongPressed:(id)sender {
     Log(LOG_D, @"Holding left mouse button");
-    
+
+    _gpClickGeneration += 1; // Review-19 A5: cancel queued taps
     isDragging = true;
     [self gpMouseButton:BUTTON_LEFT pressed:YES];
 }

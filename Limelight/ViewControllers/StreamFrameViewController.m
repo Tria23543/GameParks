@@ -891,6 +891,9 @@
         // time. (Replay is idempotent now, but the duplicate
         // call is gone rather than relying on that.)
         [self->_controllerSupport connectionEstablished];
+#if !TARGET_OS_TV
+        [self->_streamView gpSyncPendingPenDowns]; // Review-19 A2
+#endif
 
 #if !TARGET_OS_TV
         // GameParks v2.11: apply the persisted display aspect mode

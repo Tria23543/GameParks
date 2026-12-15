@@ -504,6 +504,34 @@ static void gpSendModifierKeys(char modifier, int action) {
     return [self sendStylusEvent:event force:NO];
 }
 
+// Review-19 A2: sync pending pen DOWNs at establishment. A pen
+// held stationary across connection establishment had its DOWN
+// parked in _gpStylusDownPending and only synced on its next
+// phase — a still pen never registered on the host until it
+// moved or lifted. Called right after connectionEstablished,
+// alongside the gate's held mouse/key replay.
+- (void)gpSyncPendingPenDowns {
+    if (_gpStylusDownPending.count == 0
+        || ![GPInputGate gpIsEstablished]) {
+        return;
+    }
+    CGSize videoSize = [self getVideoAreaSize];
+    for (UITouch* event in [_gpStylusDownPending copy]) {
+        [_gpStylusDownPending removeObject:event];
+        if (event.phase == UITouchPhaseEnded
+            || event.phase == UITouchPhaseCancelled) {
+            continue; // never sent, nothing to sync
+        }
+        CGPoint location = [self adjustCoordinatesForVideoArea:[event locationInView:self]];
+        LiSendPenEvent(LI_TOUCH_EVENT_DOWN, LI_TOOL_TYPE_PEN, 0,
+                       location.x / videoSize.width, location.y / videoSize.height,
+                       (event.force / event.maximumPossibleForce) / sin(event.altitudeAngle),
+                       0.0f, 0.0f,
+                       [self getRotationFromAzimuthAngle:[event azimuthAngleInView:self]],
+                       [self getTiltFromAltitudeAngle:event.altitudeAngle]);
+    }
+}
+
 - (void)sendStylusHoverEvent:(UIHoverGestureRecognizer*)gesture API_AVAILABLE(ios(13.0)) {
     uint8_t type;
     
@@ -834,6 +862,14 @@ static void gpSendModifierKeys(char modifier, int action) {
     if (@available(iOS 13.4, *)) {
         UITouch* touch = [touches anyObject];
         if (touch.type == UITouchTypeIndirectPointer) {
+            // Review-19 A4: "indirect" is a device-stable gate
+            // source shared across a restart swap. A superseded
+            // view still receiving indirect touches must not
+            // press/release (or GCMouse-release) the new
+            // stream's held buttons.
+            if (![GPInputGate gpIsOwner:_gpControllerSupport]) {
+                return YES;
+            }
             if (@available(iOS 14.0, *)) {
                 if ([GCMouse current] != nil) {
                     // We'll handle this with GCMouse. Do nothing here.
@@ -883,7 +919,12 @@ static void gpSendModifierKeys(char modifier, int action) {
                 }
                 
                 if (changedButtons & buttonFlag) {
-                    [GPInputGate gpMouseButton:i pressed:(buttonAction == BUTTON_ACTION_PRESS) source:@"indirect"]; // Review-14 A-F1/F2/F7
+                    // Review-19 A4: direction is per-bit, from
+                    // the normalized mask — one event can carry
+                    // a press of one button and a release of
+                    // another, and buttonAction described both
+                    // the same (wrong) way.
+                    [GPInputGate gpMouseButton:i pressed:((normalizedButtonMask & buttonFlag) != 0) source:@"indirect"]; // Review-14 A-F1/F2/F7
                 }
             }
             
@@ -910,8 +951,12 @@ static void gpSendModifierKeys(char modifier, int action) {
                 if (@available(iOS 14.0, *)) {
                     if ([GCMouse current] != nil) {
                         // We'll handle this with GCMouse.
-                        [GPInputGate gpReleaseMouseSource:@"indirect"]; // Review-14 A-F7
-                        lastMouseButtonMask = 0; // Review-13 A4
+                        // Review-19 A4: owner-guarded (see
+                        // handleMouseButtonEvent:).
+                        if ([GPInputGate gpIsOwner:_gpControllerSupport]) {
+                            [GPInputGate gpReleaseMouseSource:@"indirect"]; // Review-14 A-F7
+                            lastMouseButtonMask = 0; // Review-13 A4
+                        }
                         continue;
                     }
                 }
@@ -1090,8 +1135,12 @@ static void gpSendModifierKeys(char modifier, int action) {
     if (@available(iOS 14.0, *)) {
         if ([GCMouse current] != nil) {
             // We'll handle this with GCMouse. Do nothing here.
-            [GPInputGate gpReleaseMouseSource:@"indirect"]; // Review-14 A-F7
-            lastMouseButtonMask = 0; // Review-13 A4
+            // Review-19 A4: owner-guarded (see
+            // handleMouseButtonEvent:).
+            if ([GPInputGate gpIsOwner:_gpControllerSupport]) {
+                [GPInputGate gpReleaseMouseSource:@"indirect"]; // Review-14 A-F7
+                lastMouseButtonMask = 0; // Review-13 A4
+            }
             return nil;
         }
     }

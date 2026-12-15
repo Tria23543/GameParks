@@ -18,6 +18,7 @@
     NSMutableArray* services;
     BOOL scanActive;
     BOOL timerPending;
+    NSUInteger searchGeneration; // Review-19 B1
     NSMutableSet* retryPending; // Review-14 B-F13
 }
 
@@ -48,22 +49,25 @@ static NSString* NV_SERVICE_TYPE = @"_nvstream._tcp";
 }
 
 - (void) searchForHosts {
-    BOOL startTimer = NO;
+    NSUInteger generation;
     @synchronized (self) {
         if (scanActive) {
             return;
         }
         Log(LOG_I, @"Starting mDNS discovery");
         scanActive = TRUE;
-        if (!timerPending) {
-            timerPending = TRUE;
-            startTimer = YES;
-        }
+        // Review-19 B1: every scan owns a generation. The old
+        // timerPending flag raced stop/start: a timer that had
+        // checked scanActive (stopped) but not yet cleared
+        // timerPending let a fresh searchForHosts see the flag
+        // still set and start no timer chain, then cleared it
+        // and returned — an active scan whose search was never
+        // restarted again.
+        generation = ++searchGeneration;
+        timerPending = TRUE;
     }
-    if (startTimer) {
-        // Just invoke the timer callback to save a little code
-        [self startSearchTimerCallback:nil];
-    }
+    // Just invoke the timer callback to save a little code
+    [self gpStartSearchTimerWithGeneration:generation];
 }
 
 - (void) stopSearching {
@@ -71,6 +75,8 @@ static NSString* NV_SERVICE_TYPE = @"_nvstream._tcp";
     @synchronized (self) { // Review-12 B-L13
         wasActive = scanActive;
         scanActive = FALSE;
+        searchGeneration++; // Review-19 B1: retire pending timers
+        timerPending = FALSE;
         // Review-15 B5: pending retries die with the scan —
         // left in the set, they blocked every future retry
         // for that service (the timer callback returned
@@ -399,24 +405,40 @@ static NSString* NV_SERVICE_TYPE = @"_nvstream._tcp";
 }
 
 - (void)startSearchTimerCallback:(NSTimer *)timer {
-    // Check if we've been stopped since this was queued
-    if (![self gpScanActive]) {
-        @synchronized (self) { timerPending = FALSE; }
-        return;
+    [self gpStartSearchTimerWithGeneration:[timer.userInfo unsignedIntegerValue]];
+}
+
+// Review-19 B1: generation-stamped search chain. The claim
+// (still the current generation and still scanning) is made
+// atomically under the lock, and rechecked before scheduling
+// the next link — a timer from a stopped/superseded scan
+// neither restarts the browser nor clears the live chain's
+// timerPending, and a fresh scan always starts its own chain.
+- (void)gpStartSearchTimerWithGeneration:(NSUInteger)generation {
+    @synchronized (self) {
+        if (generation != searchGeneration || !scanActive) {
+            return;
+        }
     }
-    
+
     Log(LOG_D, @"Restarting mDNS search");
     [mDNSBrowser stop];
     [mDNSBrowser searchForServicesOfType:NV_SERVICE_TYPE inDomain:@""];
-    
+
     // Search again in 5 seconds. We need to do this because
     // we want more aggressive querying than Bonjour will normally
     // do for when we're at the hosts screen. This also covers scenarios
     // where discovery didn't work, like if WiFi was disabled.
+    @synchronized (self) {
+        if (generation != searchGeneration || !scanActive) {
+            return;
+        }
+        timerPending = TRUE;
+    }
     [NSTimer scheduledTimerWithTimeInterval:5.0
                                      target:self
                                    selector:@selector(startSearchTimerCallback:)
-                                   userInfo:nil
+                                   userInfo:@(generation)
                                     repeats:NO];
 }
 

@@ -98,6 +98,7 @@
     NSMutableDictionary<NSValue *, NSNumber *> *_gpTouchFlags;
     NSMutableDictionary<NSValue *, NSNumber *> *_gpTouchTriggers;
     int _gpPulseFlags;
+    BOOL _gpClearedSendOwed; // Review-19 A1
 }
 
 static const float EDGE_WIDTH = .05;
@@ -231,6 +232,18 @@ static float L3_Y;
     // LS/RS pulse otherwise fired after disable and sent a
     // cleared-state event that could resurrect the gamepad.
     if (level == OnScreenControlsLevelOff) {
+        // Review-19 A1: capture held input BEFORE invalidating
+        // the pulse. gpInvalidatePulseTimers recomputes (and
+        // clears) the button flags, so updateControls' own
+        // gpHadInput capture below then saw an all-clear pad
+        // and never sent the cleared state — an LS/RS pulse
+        // active when Auto resolved to Off (or Off was picked)
+        // stayed down on the host forever.
+        BOOL gpHadInput = _gpPulseFlags != 0
+            || _controller.lastButtonFlags != 0
+            || _controller.lastLeftTrigger != 0 || _controller.lastRightTrigger != 0
+            || _controller.lastLeftStickX != 0 || _controller.lastLeftStickY != 0
+            || _controller.lastRightStickX != 0 || _controller.lastRightStickY != 0;
         [self gpInvalidatePulseTimers];
         [_gpTouchFlags removeAllObjects];
         [_gpTouchTriggers removeAllObjects];
@@ -244,6 +257,17 @@ static float L3_Y;
             [_controllerSupport updateTriggers:_controller left:0 right:0];
             [_controllerSupport updateLeftStick:_controller x:0 y:0];
             [_controllerSupport updateRightStick:_controller x:0 y:0];
+            // Review-19 A1: send the cleared state (visible
+            // path sends it from updateControls below).
+            if (gpHadInput) {
+                [_controllerSupport updateFinished:_controller];
+            }
+        } else if (gpHadInput) {
+            // Review-19 A1: updateControls would capture
+            // gpHadInput after the pulse clear above and skip
+            // its send; mark the cleared state owed so it
+            // sends exactly once, after the rebuild.
+            _gpClearedSendOwed = YES;
         }
     }
     // Only update controls if we're showing, otherwise
@@ -522,7 +546,8 @@ static float L3_Y;
             Log(LOG_W, @"Unknown on-screen controls level: %d", (int)_level);
             break;
     }
-    if (gpHadInput) {
+    if (gpHadInput || _gpClearedSendOwed) {
+        _gpClearedSendOwed = NO; // Review-19 A1
         [_controllerSupport updateFinished:_controller];
     }
 }

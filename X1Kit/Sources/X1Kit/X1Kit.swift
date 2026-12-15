@@ -252,6 +252,22 @@ extension X1Mouse: CBPeripheralDelegate {
                 peripheral.setNotifyValue(true, for: characteristic)
             }
 
+            // Review-19 A3: reconcile the seeded button state
+            // (Review-18) against the mouse's CURRENT state.
+            // A button held across a restart swap and released
+            // before notify was enabled produces no report at
+            // all, so the seed alone never diffs and the gate
+            // replays the press forever. Reading the report
+            // characteristic once, right after enabling
+            // notify, delivers the current buttons through
+            // didUpdateValueFor: — released buttons diff
+            // against the seed and send mouseUp; still-held
+            // buttons diff to nothing (no duplicate press).
+            if reportId == X1Mouse.wheelAndButtonsReport,
+               characteristic.properties.contains(.read) {
+                peripheral.readValue(for: characteristic)
+            }
+
         default:
             break
         }
@@ -273,6 +289,9 @@ extension X1Mouse: CBPeripheralDelegate {
 
     // swiftlint:disable:next cyclomatic_complexity
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
+        // Review-19 A3: a failed read-back (above) must not
+        // parse a stale/nil value as a button report.
+        guard error == nil else { return }
         guard characteristic.uuid==X1Mouse.characteristicReport else { return }
         guard let descriptors = characteristic.descriptors as [CBDescriptor]? else { return }
 
