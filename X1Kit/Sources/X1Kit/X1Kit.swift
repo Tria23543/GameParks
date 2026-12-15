@@ -69,6 +69,12 @@ class X1Mouse: NSObject {
     var reconnectAttempts: [UUID: Int] = [:]
     var reconnectWorkItems: [UUID: DispatchWorkItem] = [:]
     var stopped = false
+    // Review-20 A2: peripherals with a Review-19 read-back
+    // in flight. The read-back report carries the mouse's
+    // last wheel/xy deltas, not fresh motion — replaying
+    // them scrolled/moved the host cursor spuriously on
+    // every (re)connect. Only its button state is wanted.
+    var readbackPending: Set<UUID> = []
 
     func scheduleReconnect(_ peripheral: CBPeripheral) {
         guard !stopped else { return }
@@ -123,6 +129,7 @@ class X1Mouse: NSObject {
         }
         x1Array.removeAll()
         lastButtonsStateByPeripheral.removeAll()
+        readbackPending.removeAll() // Review-20 A2
         delegate = nil
         centralManager = nil
     }
@@ -143,6 +150,7 @@ extension X1Mouse: CBCentralManagerDelegate {
             }
             x1Array.removeAll()
             lastButtonsStateByPeripheral.removeAll()
+            readbackPending.removeAll() // Review-20 A2
             cancelReconnects()
 
         case .poweredOn:
@@ -186,6 +194,7 @@ extension X1Mouse: CBCentralManagerDelegate {
         // Review-12 A-L4 / Review-13 A5: release this
         // peripheral's held buttons and reset its state.
         releaseHeldButtons(for: peripheral)
+        readbackPending.remove(peripheral.identifier) // Review-20 A2
         delegate?.connectedStateDidChange(identifier: peripheral.identifier, isConnected: false)
 
         scheduleReconnect(peripheral) // Review-14 A-F9
@@ -265,6 +274,16 @@ extension X1Mouse: CBPeripheralDelegate {
             // buttons diff to nothing (no duplicate press).
             if reportId == X1Mouse.wheelAndButtonsReport,
                characteristic.properties.contains(.read) {
+                // Review-20 A2: mark before reading so the
+                // delivered report's wheel/xy are suppressed
+                // (buttons still diff). CoreBluetooth does
+                // not distinguish a read response from a
+                // notification in didUpdateValueFor:, so the
+                // first wheel/buttons report after this is
+                // treated as the read-back; a genuine report
+                // racing ahead of it loses one wheel/xy
+                // delta, never a button transition.
+                readbackPending.insert(peripheral.identifier)
                 peripheral.readValue(for: characteristic)
             }
 
@@ -322,14 +341,19 @@ extension X1Mouse: CBPeripheralDelegate {
                     continue
                 }
 
+                // Review-20 A2: read-back report — buttons
+                // only; its wheel/xy deltas are stale.
+                let isReadback = readbackPending.remove(peripheral.identifier) != nil
+
                 // newer mice/firmware send xy deltas in this report
 
-                if reportData.count == 5 {
+                if reportData.count == 5 && !isReadback {
                     let deltaX: Int16 = extendSign(value: ((UInt16(reportData[1])) | ((UInt16(reportData[2]) & 0xF) << 8)), totalBits: 12)
                     let deltaY: Int16 = extendSign(value: ((UInt16(reportData[3]) << 4) | (UInt16(reportData[2]) >> 4)), totalBits: 12)
 
                     delegate?.mouseDidMove(identifier: peripheral.identifier, deltaX: deltaX, deltaY: deltaY)
-
+                }
+                if reportData.count == 5 {
                     wheelByte = reportData.count - 1
                 }
 
@@ -357,7 +381,7 @@ extension X1Mouse: CBPeripheralDelegate {
 
                 // check whether wheel moved
 
-                if Int8.init(bitPattern: reportData[wheelByte]) != 0 {
+                if !isReadback && Int8.init(bitPattern: reportData[wheelByte]) != 0 { // Review-20 A2
                     delegate?.wheelDidScroll(identifier: peripheral.identifier, deltaZ: Int8.init(bitPattern: reportData[wheelByte]))
                 }
 

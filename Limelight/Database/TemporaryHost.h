@@ -23,6 +23,12 @@
 @property (atomic, nullable, retain) NSString *externalAddress;
 @property (atomic, nullable, retain) NSString *localAddress;
 @property (atomic, nullable, retain) NSString *ipv6Address;
+// Review-20 B1: ranked local-address candidates from mDNS
+// (best first, localAddress is the first). Transient — not
+// persisted; the worker tries them after localAddress so a
+// host whose best-ranked address is unreachable (stale
+// interface, wrong subnet) is still found via the next.
+@property (atomic, nullable, retain) NSArray<NSString*> *gpLocalAddressCandidates;
 @property (atomic, nullable, retain) NSString *mac;
 @property (atomic)                   int serverCodecModeSupport;
 

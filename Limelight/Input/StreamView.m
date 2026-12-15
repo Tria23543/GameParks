@@ -100,6 +100,20 @@ static void gpSendModifierKeys(char modifier, int action) {
     // Their next phase must send DOWN first — MOVE/UP alone
     // left the host pen state wedged/desynced.
     NSMutableSet* _gpStylusDownPending;
+    // Review-20 A1: positions seen while the gate was closed
+    // (pen hover / absolute touch / indirect pointer) were
+    // dropped, and a stationary pointer/pen/finger never
+    // re-sent them after establishment — the indirect path
+    // even recorded lastMouseX/Y, so its dedupe suppressed
+    // the first post-establishment report at the same spot.
+    // Retain the latest of each and sync at establishment.
+    BOOL _gpPendingCursorValid;
+    CGPoint _gpPendingCursorLocation; // raw view coords
+    BOOL _gpPendingHoverValid;
+    CGPoint _gpPendingHoverLocation; // raw view coords
+    float _gpPendingHoverDistance;
+    uint16_t _gpPendingHoverRotation;
+    uint8_t _gpPendingHoverTilt;
 
     // GameParks: last size seen by layoutSubviews, used to detect the
     // portrait -> landscape resize after this view is created.
@@ -569,8 +583,57 @@ static void gpSendModifierKeys(char modifier, int action) {
 #endif
     
     if ([GPInputGate gpIsEstablished]) { // Review-14 A-F1
+        // Review-20 A1: a live hover/leave supersedes any
+        // retained pre-establishment hover.
+        _gpPendingHoverValid = NO;
         LiSendPenEvent(type, LI_TOOL_TYPE_PEN, 0, location.x / videoSize.width, location.y / videoSize.height,
                        distance, 0.0f, 0.0f, rotationAngle, tiltAngle);
+    } else if (type == LI_TOUCH_EVENT_HOVER) {
+        // Review-20 A1: retain for the establishment sync.
+        _gpPendingHoverValid = YES;
+        _gpPendingHoverLocation = [gesture locationInView:self];
+        _gpPendingHoverDistance = distance;
+        _gpPendingHoverRotation = rotationAngle;
+        _gpPendingHoverTilt = tiltAngle;
+    } else {
+        // Hover-leave while gated: the pen is gone, so the
+        // retained hover must not sync after establishment.
+        _gpPendingHoverValid = NO;
+    }
+}
+
+// Review-20 A1: sync retained positions at establishment,
+// alongside gpSyncPendingPenDowns. A pen DOWN synced above
+// supersedes a retained hover (the pen is touching, not
+// hovering); the cursor position (absolute finger or
+// indirect pointer, whichever reported last while gated)
+// syncs regardless — a held button replayed by the gate
+// must land at the retained spot, not wherever the host
+// cursor happened to be.
+- (void)gpSyncPendingPositions {
+    if (![GPInputGate gpIsEstablished]
+        || ![GPInputGate gpIsOwner:_gpControllerSupport]) {
+        return; // superseded view: the new stream owns input
+    }
+    CGSize videoSize = [self getVideoAreaSize];
+    if (_gpPendingCursorValid) {
+        _gpPendingCursorValid = NO;
+        CGPoint normalized = [self adjustCoordinatesForVideoArea:_gpPendingCursorLocation];
+        LiSendMousePositionEvent(normalized.x, normalized.y,
+                                 videoSize.width, videoSize.height);
+        lastMouseX = normalized.x;
+        lastMouseY = normalized.y;
+    }
+    if (_gpPendingHoverValid) {
+        _gpPendingHoverValid = NO;
+        if (_gpStylusDownPending.count == 0) {
+            CGPoint location = [self adjustCoordinatesForVideoArea:_gpPendingHoverLocation];
+            LiSendPenEvent(LI_TOUCH_EVENT_HOVER, LI_TOOL_TYPE_PEN, 0,
+                           location.x / videoSize.width,
+                           location.y / videoSize.height,
+                           _gpPendingHoverDistance, 0.0f, 0.0f,
+                           _gpPendingHoverRotation, _gpPendingHoverTilt);
+        }
     }
 }
 
@@ -1119,7 +1182,16 @@ static void gpSendModifierKeys(char modifier, int action) {
     // mouse motion when using a Citrix X1 mouse.
     if (normalizedLocation.x != lastMouseX || normalizedLocation.y != lastMouseY || !isMouse) {
         if (lastMouseX != 0 || lastMouseY != 0 || !isMouse) {
-            if ([GPInputGate gpIsEstablished]) LiSendMousePositionEvent(normalizedLocation.x, normalizedLocation.y, videoSize.width, videoSize.height); // Review-14 A-F1
+            if ([GPInputGate gpIsEstablished]) {
+                LiSendMousePositionEvent(normalizedLocation.x, normalizedLocation.y, videoSize.width, videoSize.height); // Review-14 A-F1
+                _gpPendingCursorValid = NO; // Review-20 A1: live position supersedes retained
+            } else {
+                // Review-20 A1: retain (absolute finger and
+                // indirect pointer share this path; latest
+                // report wins) for the establishment sync.
+                _gpPendingCursorValid = YES;
+                _gpPendingCursorLocation = location;
+            }
         }
         
         if (isMouse) {
@@ -1140,6 +1212,7 @@ static void gpSendModifierKeys(char modifier, int action) {
             if ([GPInputGate gpIsOwner:_gpControllerSupport]) {
                 [GPInputGate gpReleaseMouseSource:@"indirect"]; // Review-14 A-F7
                 lastMouseButtonMask = 0; // Review-13 A4
+                _gpPendingCursorValid = NO; // Review-20 A1: GCMouse owns position now
             }
             return nil;
         }
@@ -1607,6 +1680,8 @@ static void gpSendModifierKeys(char modifier, int action) {
     [_gpStylusTouches removeAllObjects];
     [_gpNormalPencilTouches removeAllObjects];
     [_gpStylusDownPending removeAllObjects]; // Review-15 A3
+    _gpPendingCursorValid = NO; // Review-20 A1
+    _gpPendingHoverValid = NO;
 }
 
 - (void)dealloc {

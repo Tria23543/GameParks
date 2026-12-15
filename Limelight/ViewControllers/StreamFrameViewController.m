@@ -893,6 +893,7 @@
         [self->_controllerSupport connectionEstablished];
 #if !TARGET_OS_TV
         [self->_streamView gpSyncPendingPenDowns]; // Review-19 A2
+        [self->_streamView gpSyncPendingPositions]; // Review-20 A1
 #endif
 
 #if !TARGET_OS_TV

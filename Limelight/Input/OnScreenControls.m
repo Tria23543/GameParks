@@ -1022,6 +1022,32 @@ static float L3_Y;
     [_controllerSupport updateTriggers:_controller
                                   left:leftTrigger ? 0xFF : 0
                                  right:rightTrigger ? 0xFF : 0];
+    // Review-20 A4: dimming derives from the same aggregate
+    // as the flags. Per-touch gpSetPressed: undimmed a
+    // button when one of two holding fingers lifted (the
+    // other still held it down on the host), and a parked
+    // finger's lift never recomputed opacity at all. Every
+    // flag/trigger/clear path funnels through here, so the
+    // layers now always match the sent state.
+    if ([self gpFrosted]) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        _aButton.opacity = (aggregate & A_FLAG) ? 0.55f : 1.0f;
+        _bButton.opacity = (aggregate & B_FLAG) ? 0.55f : 1.0f;
+        _xButton.opacity = (aggregate & X_FLAG) ? 0.55f : 1.0f;
+        _yButton.opacity = (aggregate & Y_FLAG) ? 0.55f : 1.0f;
+        _upButton.opacity = (aggregate & UP_FLAG) ? 0.55f : 1.0f;
+        _downButton.opacity = (aggregate & DOWN_FLAG) ? 0.55f : 1.0f;
+        _leftButton.opacity = (aggregate & LEFT_FLAG) ? 0.55f : 1.0f;
+        _rightButton.opacity = (aggregate & RIGHT_FLAG) ? 0.55f : 1.0f;
+        _startButton.opacity = (aggregate & PLAY_FLAG) ? 0.55f : 1.0f;
+        _selectButton.opacity = (aggregate & BACK_FLAG) ? 0.55f : 1.0f;
+        _l1Button.opacity = (aggregate & LB_FLAG) ? 0.55f : 1.0f;
+        _r1Button.opacity = (aggregate & RB_FLAG) ? 0.55f : 1.0f;
+        _l2Button.opacity = leftTrigger ? 0.55f : 1.0f;
+        _r2Button.opacity = rightTrigger ? 0.55f : 1.0f;
+        [CATransaction commit];
+    }
 }
 - (void)gpTouchFlag:(UITouch *)touch flag:(int)flag {
     NSValue *key = [NSValue valueWithPointer:(__bridge const void *)touch];

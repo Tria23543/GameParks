@@ -56,6 +56,7 @@ static const float POLL_RATE = 2.0f; // Poll every 2 seconds
     snapshot.externalAddress = _host.externalAddress;
     snapshot.localAddress = _host.localAddress;
     snapshot.ipv6Address = _host.ipv6Address;
+    snapshot.gpLocalAddressCandidates = _host.gpLocalAddressCandidates; // Review-20 B1
     snapshot.mac = _host.mac;
     snapshot.serverCodecModeSupport = _host.serverCodecModeSupport;
     snapshot.name = _host.name;
@@ -125,6 +126,13 @@ static const float POLL_RATE = 2.0f; // Poll every 2 seconds
     }
     if (_host.localAddress != nil) {
         [array addObject:_host.localAddress];
+    }
+    // Review-20 B1: ranked mDNS candidates next (dedupe
+    // below collapses the localAddress repeat).
+    for (NSString *candidate in _host.gpLocalAddressCandidates) {
+        if (candidate.length > 0) {
+            [array addObject:candidate];
+        }
     }
     if (_host.externalAddress != nil) {
         [array addObject:_host.externalAddress];

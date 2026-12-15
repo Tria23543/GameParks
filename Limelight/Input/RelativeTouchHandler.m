@@ -341,28 +341,66 @@ static dispatch_queue_t gpClickQueue(void) {
 
 #if TARGET_OS_TV
 - (void)remoteButtonPressed:(id)sender {
+    // Review-20 A3: a tap recognizer also fires on release
+    // after a long-press drag (and for a second press during
+    // one). Queueing a click then pressed/released the button
+    // the drag owns, killing the drag mid-gesture. The drag's
+    // own release ends it; no click is owed.
+    if (isDragging) {
+        return;
+    }
+    // Mark this as touchMoved synchronously to avoid a
+    // duplicate press on touch up — inside the queued block
+    // it raced touchesEnded:'s check.
+    touchMoved = true;
     NSUInteger gpGen = _gpClickGeneration; NSUInteger gpGateGen = [GPInputGate gpGeneration];
     dispatch_async(gpClickQueue(), ^{ // Review-13 A8 / Review-14 A-F3
         if (gpGen != self->_gpClickGeneration || gpGateGen != [GPInputGate gpGeneration]) return;
+        // Review-20 A3: mirror the touch tap — a drag that
+        // started while this click queued/in flight owns the
+        // button; neither press nor release here.
+        if (self->isDragging) return;
         Log(LOG_D, @"Sending left mouse button press");
-        
-        // Mark this as touchMoved to avoid a duplicate press on touch up
-        self->touchMoved = true;
-        
+
         [self gpMouseButton:BUTTON_LEFT pressed:YES];
-        
+
         // Wait 100 ms to simulate a real button press
         usleep(100 * 1000);
-            
-        [self gpMouseButton:BUTTON_LEFT pressed:NO];
+
+        if (!self->isDragging) {
+            [self gpMouseButton:BUTTON_LEFT pressed:NO];
+        }
     });
 }
-- (void)remoteButtonLongPressed:(id)sender {
-    Log(LOG_D, @"Holding left mouse button");
-
-    _gpClickGeneration += 1; // Review-19 A5: cancel queued taps
-    isDragging = true;
-    [self gpMouseButton:BUTTON_LEFT pressed:YES];
+- (void)remoteButtonLongPressed:(UILongPressGestureRecognizer*)sender {
+    // Review-20 A3: the recognizer reports Began/Changed/
+    // Ended/Cancelled; pressing on every callback re-pressed
+    // (gate-refcounted) and never released on Ended, so the
+    // drag could stick or double-count. Began starts the
+    // drag once; Ended/Cancelled/Failed release it (the
+    // touch lift may beat it there — isDragging makes the
+    // second release a no-op).
+    switch (sender.state) {
+        case UIGestureRecognizerStateBegan:
+            if (isDragging) {
+                return;
+            }
+            Log(LOG_D, @"Holding left mouse button");
+            _gpClickGeneration += 1; // Review-19 A5: cancel queued taps
+            isDragging = true;
+            [self gpMouseButton:BUTTON_LEFT pressed:YES];
+            break;
+        case UIGestureRecognizerStateEnded:
+        case UIGestureRecognizerStateCancelled:
+        case UIGestureRecognizerStateFailed:
+            if (isDragging) {
+                isDragging = false;
+                [self gpMouseButton:BUTTON_LEFT pressed:NO];
+            }
+            break;
+        default:
+            break;
+    }
 }
 #endif
 

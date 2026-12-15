@@ -128,6 +128,15 @@ static NSString* NV_SERVICE_TYPE = @"_nvstream._tcp";
             || IN6_IS_ADDR_MULTICAST(&sin6->sin6_addr)) {
             return nil; // Review-14 B-F13
         }
+        // Review-20 B1: link-local (fe80::/10) without a
+        // scope ID names no interface and cannot be dialed;
+        // it used to be chosen as the local address and the
+        // host never answered. With a scope it is usable
+        // (ranked last among local candidates).
+        if (IN6_IS_ADDR_LINKLOCAL(&sin6->sin6_addr)
+            && sin6->sin6_scope_id == 0) {
+            return nil;
+        }
         inet_ntop(addr->sa_family, &sin6->sin6_addr, addrStr, sizeof(addrStr));
         if (sin6->sin6_scope_id != 0) {
             // Link-local addresses with scope IDs are special
@@ -240,6 +249,53 @@ static NSString* NV_SERVICE_TYPE = @"_nvstream._tcp";
     return nil;
 }
 
+// Review-20 B1: local-address ranking. mDNS returns every
+// interface's address in no useful order; taking the first
+// IPv4 could pick a link-local/CGNAT/public address over
+// the LAN one and the host never answered. RFC1918 first,
+// then CGNAT (100.64/10, Tailscale-style), then link-local
+// (169.254/16), then anything else. Lower is better;
+// -1 = not a usable candidate of this family.
++ (NSInteger)gpIpv4LocalRank:(NSData*)addrData {
+    if (addrData.length < sizeof(struct sockaddr_in)) {
+        return -1;
+    }
+    struct sockaddr_in* sin = (struct sockaddr_in*)[addrData bytes];
+    if (sin->sin_family != AF_INET) {
+        return -1;
+    }
+    uint32_t h = ntohl(sin->sin_addr.s_addr);
+    uint32_t a = h >> 24, b = (h >> 16) & 0xFF;
+    if (a == 10 || (a == 172 && b >= 16 && b <= 31)
+        || (a == 192 && b == 168)) {
+        return 0; // RFC1918
+    }
+    if (a == 100 && b >= 64 && b <= 127) {
+        return 1; // CGNAT shared address space
+    }
+    if (a == 169 && b == 254) {
+        return 2; // link-local
+    }
+    return 3;
+}
+
++ (NSInteger)gpIpv6LocalRank:(NSData*)addrData {
+    if (![MDNSManager isLocalIpv6Address:addrData]) {
+        return -1;
+    }
+    struct sockaddr_in6* sin6 = (struct sockaddr_in6*)[addrData bytes];
+    uint8_t* bytes = sin6->sin6_addr.s6_addr;
+    if ((bytes[0] & 0xFE) == 0xFC) {
+        return 0; // ULA fc00::/7
+    }
+    if (IN6_IS_ADDR_LINKLOCAL(&sin6->sin6_addr)) {
+        // fe80::/10: only usable with a scope ID (also
+        // enforced in sockAddrToString:).
+        return sin6->sin6_scope_id != 0 ? 2 : -1;
+    }
+    return 1; // site-local fec0::/10
+}
+
 - (void)netServiceDidResolveAddress:(NSNetService *)service {
     // Review-9 B-L3: a resolve finishing after discovery
     // stopped (e.g. pairing began) must not deliver a host
@@ -258,69 +314,81 @@ static NSString* NV_SERVICE_TYPE = @"_nvstream._tcp";
         }
         
         TemporaryHost* host = [[TemporaryHost alloc] init];
-        
-        // First, look for an IPv4 record for the local address
-        for (NSData* addrData in addresses) {
-            if (addrData.length < sizeof(struct sockaddr_in)) {
-                continue; // Review-13 B-L14
-            }
-            struct sockaddr_in* sin = (struct sockaddr_in*)[addrData bytes];
-            if (sin->sin_family != AF_INET) {
-                continue;
-            }
-            
-            // Don't send a STUN request if we're connected to a VPN. We'll likely get the VPN
-            // gateway's external address rather than the external address of the LAN.
-            if (![Utils isActiveNetworkVPN]) {
-                // Since we discovered this host over IPv4 mDNS, we know we're on the same network
-                // as the PC and we can use our current WAN address as a likely candidate
-                // for our PC's external address.
-                struct in_addr wanAddr = {0}; // Review-15 B6: was uninitialised on STUN failure
-                int err = LiFindExternalAddressIP4("stun.moonlight-stream.org", 3478, &wanAddr.s_addr);
-                uint32_t wanHost = ntohl(wanAddr.s_addr);
-                uint32_t wa = wanHost >> 24, wb = (wanHost >> 16) & 0xFF;
-                BOOL wanUsable = err == 0 && wanHost != 0 && wa != 0 && wa != 127
-                    && wa < 224 && wa != 10
-                    && !(wa == 172 && wb >= 16 && wb <= 31)
-                    && !(wa == 192 && wb == 168)
-                    && !(wa == 169 && wb == 254)
-                    && !(wa == 100 && wb >= 64 && wb <= 127);
-                if (wanUsable) { // Review-14 B-F13 STUN scope
-                    char addrStr[INET_ADDRSTRLEN];
-                    inet_ntop(AF_INET, &wanAddr, addrStr, sizeof(addrStr));
-                    host.externalAddress = [NSString stringWithFormat: @"%s", addrStr];
-                    Log(LOG_I, @"External IPv4 address (STUN): %@ -> %@", [service hostName], host.externalAddress);
-                }
-                else {
-                    Log(LOG_E, @"STUN failed to get WAN address: %d", err);
-                }
-            }
-            
-            host.localAddress = [MDNSManager sockAddrToString:addrData];
-            if (host.localAddress == nil) {
-                continue; // Review-14 B-F13 rejected record
-            }
-            Log(LOG_I, @"Local address chosen: %@ -> %@", [service hostName], host.localAddress);
-            break;
-        }
-        
-        if (host.localAddress == nil) {
-            // If we didn't find an IPv4 record, look for a local IPv6 record
+
+        // Review-20 B1: rank every usable local candidate
+        // instead of taking the first record. IPv4 candidates
+        // (RFC1918 > CGNAT > link-local > other) come before
+        // local IPv6 (ULA > site-local > scoped link-local);
+        // fe80 without a scope is rejected outright. The
+        // ranked list is retained on the host so the worker
+        // can fall through to the next candidate.
+        NSMutableArray<NSString*>* candidates = [NSMutableArray array];
+        for (NSInteger rank = 0; rank <= 3; rank++) {
             for (NSData* addrData in addresses) {
-                if ([MDNSManager isLocalIpv6Address:addrData]) {
-                    // Review-15 B6: rejected records convert to
-                    // nil — continue to the next address instead
-                    // of breaking with no local address.
-                    host.localAddress = [MDNSManager sockAddrToString:addrData];
-                    if (host.localAddress == nil) {
-                        continue;
-                    }
-                    Log(LOG_I, @"Local address chosen: %@ -> %@", [service hostName], host.localAddress);
-                    break;
+                if ([MDNSManager gpIpv4LocalRank:addrData] != rank) {
+                    continue;
+                }
+                NSString* candidate = [MDNSManager sockAddrToString:addrData];
+                if (candidate != nil && ![candidates containsObject:candidate]) {
+                    [candidates addObject:candidate];
                 }
             }
         }
-        
+        BOOL hasUsableIpv4 = candidates.count > 0;
+        for (NSInteger rank = 0; rank <= 2; rank++) {
+            for (NSData* addrData in addresses) {
+                if ([MDNSManager gpIpv6LocalRank:addrData] != rank) {
+                    continue;
+                }
+                NSString* candidate = [MDNSManager sockAddrToString:addrData];
+                if (candidate != nil && ![candidates containsObject:candidate]) {
+                    [candidates addObject:candidate];
+                }
+            }
+        }
+        if (candidates.count > 8) {
+            candidates = [[candidates subarrayWithRange:NSMakeRange(0, 8)] mutableCopy];
+        }
+        host.gpLocalAddressCandidates = candidates.count > 0 ? [candidates copy] : nil;
+        host.localAddress = candidates.firstObject;
+        if (host.localAddress != nil) {
+            Log(LOG_I, @"Local address chosen: %@ -> %@ (%lu candidates)",
+                [service hostName], host.localAddress,
+                (unsigned long)candidates.count);
+        }
+
+        // Review-20 B2: STUN once, and only after a usable
+        // IPv4 local address validated. It used to run inside
+        // the per-record loop — once per IPv4 record, before
+        // that record was even validated, so rejected records
+        // still triggered (repeated) STUN requests.
+        // Don't send a STUN request if we're connected to a VPN. We'll likely get the VPN
+        // gateway's external address rather than the external address of the LAN.
+        if (hasUsableIpv4 && ![Utils isActiveNetworkVPN]) {
+            // Since we discovered this host over IPv4 mDNS, we know we're on the same network
+            // as the PC and we can use our current WAN address as a likely candidate
+            // for our PC's external address.
+            struct in_addr wanAddr = {0}; // Review-15 B6: was uninitialised on STUN failure
+            int err = LiFindExternalAddressIP4("stun.moonlight-stream.org", 3478, &wanAddr.s_addr);
+            uint32_t wanHost = ntohl(wanAddr.s_addr);
+            uint32_t wa = wanHost >> 24, wb = (wanHost >> 16) & 0xFF;
+            BOOL wanUsable = err == 0 && wanHost != 0 && wa != 0 && wa != 127
+                && wa < 224 && wa != 10
+                && !(wa == 172 && wb >= 16 && wb <= 31)
+                && !(wa == 192 && wb == 168)
+                && !(wa == 169 && wb == 254)
+                && !(wa == 100 && wb >= 64 && wb <= 127);
+            if (wanUsable) { // Review-14 B-F13 STUN scope
+                char addrStr[INET_ADDRSTRLEN];
+                inet_ntop(AF_INET, &wanAddr, addrStr, sizeof(addrStr));
+                host.externalAddress = [NSString stringWithFormat: @"%s", addrStr];
+                Log(LOG_I, @"External IPv4 address (STUN): %@ -> %@", [service hostName], host.externalAddress);
+            }
+            else {
+                Log(LOG_E, @"STUN failed to get WAN address: %d", err);
+            }
+        }
+
         host.ipv6Address = [MDNSManager getBestIpv6Address:addresses];
         Log(LOG_I, @"IPv6 address chosen: %@ -> %@", [service hostName], host.ipv6Address);
         

@@ -226,9 +226,20 @@
                 if (![Utils isActiveNetworkVPN]) {
                     // This host was discovered over a permissible LAN address, so we can update our
                     // external address for this host.
-                    struct in_addr wanAddr;
+                    struct in_addr wanAddr = {0}; // Review-20 B2
                     int err = LiFindExternalAddressIP4("stun.moonlight-stream.org", 3478, &wanAddr.s_addr);
-                    if (err == 0) {
+                    // Review-20 B2: only a usable public IPv4
+                    // becomes the external address (same scope
+                    // check as the mDNS STUN path).
+                    uint32_t wanHost = ntohl(wanAddr.s_addr);
+                    uint32_t wa = wanHost >> 24, wb = (wanHost >> 16) & 0xFF;
+                    BOOL wanUsable = err == 0 && wanHost != 0 && wa != 0 && wa != 127
+                        && wa < 224 && wa != 10
+                        && !(wa == 172 && wb >= 16 && wb <= 31)
+                        && !(wa == 192 && wb == 168)
+                        && !(wa == 169 && wb == 254)
+                        && !(wa == 100 && wb >= 64 && wb <= 127);
+                    if (wanUsable) {
                         char addrStr[INET_ADDRSTRLEN];
                         inet_ntop(AF_INET, &wanAddr, addrStr, sizeof(addrStr));
                         host.externalAddress = [NSString stringWithFormat: @"%s", addrStr];
@@ -494,6 +505,9 @@
         }
         if (host.activeAddress.length > 0) {
             existingHost.activeAddress = host.activeAddress;
+        }
+        if (host.gpLocalAddressCandidates.count > 0) {
+            existingHost.gpLocalAddressCandidates = host.gpLocalAddressCandidates; // Review-20 B1
         }
         if (host.state != StateUnknown) {
             existingHost.state = host.state;
