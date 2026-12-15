@@ -435,7 +435,9 @@ static float L3_Y;
         }
         if (twin == nil) {
             twin = [CALayer layer];
-            twin.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
+            // No autoresizingMask on iOS CALayer; the twin's
+            // frame is re-synced to the control's bounds on
+            // every gpApplyOpacity (draw/layout/opacity/size).
             _gpOpacityTwins[key] = twin;
         }
         twin.frame = layer.bounds;
