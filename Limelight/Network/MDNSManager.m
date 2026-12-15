@@ -296,6 +296,35 @@ static NSString* NV_SERVICE_TYPE = @"_nvstream._tcp";
     }
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         NSArray<NSData*>* addresses = [service addresses];
+        // Review-23 B1: dedupe BEFORE the cap, by canonical
+        // identity (zone-canonical, port ignored). The cap
+        // used to run first and candidate dedupe was exact
+        // string match, so 32 records of one address in
+        // different textual/zone/port forms crowded every
+        // real candidate out of the list, and the same
+        // scoped address filled several of the 8 candidate
+        // slots. First occurrence wins (order/rank kept);
+        // records with no canonical identity dedupe on
+        // their raw bytes.
+        {
+            NSMutableArray<NSData*>* dedupedAddresses =
+                [NSMutableArray array];
+            NSMutableSet* seenAddresses = [NSMutableSet set];
+            for (NSData* addrData in addresses) {
+                NSString* candidate =
+                    [MDNSManager sockAddrToString:addrData];
+                id key = candidate != nil
+                    ? ([Utils gpCanonicalAddressKeyForAddressPortString:candidate]
+                       ?: candidate)
+                    : (id)addrData;
+                if ([seenAddresses containsObject:key]) {
+                    continue;
+                }
+                [seenAddresses addObject:key];
+                [dedupedAddresses addObject:addrData];
+            }
+            addresses = dedupedAddresses;
+        }
         if (addresses.count > 32) { // Review-14 B-F13 cap
             addresses = [addresses subarrayWithRange:NSMakeRange(0, 32)];
         }
@@ -314,13 +343,22 @@ static NSString* NV_SERVICE_TYPE = @"_nvstream._tcp";
         // ranked list is retained on the host so the worker
         // can fall through to the next candidate.
         NSMutableArray<NSString*>* candidates = [NSMutableArray array];
+        // Review-23 B1: canonical dedupe (see above) — the
+        // 8-slot cap below must spend slots on distinct
+        // addresses, not textual variants of one.
+        NSMutableSet<NSString*>* seenCandidateKeys = [NSMutableSet set];
         for (NSInteger rank = 0; rank <= 3; rank++) {
             for (NSData* addrData in addresses) {
                 if ([MDNSManager gpIpv4LocalRank:addrData] != rank) {
                     continue;
                 }
                 NSString* candidate = [MDNSManager sockAddrToString:addrData];
-                if (candidate != nil && ![candidates containsObject:candidate]) {
+                NSString* key = candidate != nil
+                    ? ([Utils gpCanonicalAddressKeyForAddressPortString:candidate]
+                       ?: candidate) : nil;
+                if (candidate != nil
+                    && ![seenCandidateKeys containsObject:key]) {
+                    [seenCandidateKeys addObject:key];
                     [candidates addObject:candidate];
                 }
             }
@@ -332,7 +370,12 @@ static NSString* NV_SERVICE_TYPE = @"_nvstream._tcp";
                     continue;
                 }
                 NSString* candidate = [MDNSManager sockAddrToString:addrData];
-                if (candidate != nil && ![candidates containsObject:candidate]) {
+                NSString* key = candidate != nil
+                    ? ([Utils gpCanonicalAddressKeyForAddressPortString:candidate]
+                       ?: candidate) : nil;
+                if (candidate != nil
+                    && ![seenCandidateKeys containsObject:key]) {
+                    [seenCandidateKeys addObject:key];
                     [candidates addObject:candidate];
                 }
             }

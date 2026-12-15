@@ -83,6 +83,55 @@ class X1Mouse: NSObject {
     // characteristic never cleared it, eating a genuine
     // report instead.
     var readbackPending: [UUID: ObjectIdentifier] = [:]
+    // Review-23 L4: bounded discovery retries per
+    // peripheral+stage+object. Discovery errors were
+    // ignored outright (guard-else-return), leaving a
+    // connected-but-dead mouse whose seeded held buttons
+    // never released and which never reconnected.
+    var discoveryRetries: [String: Int] = [:]
+
+    // Review-23 L4: retry a failed discovery step twice,
+    // then disconnect so the normal disconnect path
+    // releases held buttons and reconnects with backoff.
+    // Returns true when the caller should re-issue its
+    // discovery call.
+    func shouldRetryDiscovery(_ peripheral: CBPeripheral,
+                              stage: String,
+                              object: AnyObject) -> Bool {
+        guard !stopped else { return false }
+        let key = "\(peripheral.identifier)|\(stage)|\(ObjectIdentifier(object))"
+        let attempt = (discoveryRetries[key] ?? 0) + 1
+        if attempt <= 2 {
+            discoveryRetries[key] = attempt
+            return true
+        }
+        discoveryRetries[key] = nil
+        failDiscovery(peripheral)
+        return false
+    }
+    func clearDiscoveryRetries(_ peripheral: CBPeripheral,
+                               stage: String,
+                               object: AnyObject) {
+        discoveryRetries["\(peripheral.identifier)|\(stage)|\(ObjectIdentifier(object))"] = nil
+    }
+    func failDiscovery(_ peripheral: CBPeripheral) {
+        guard !stopped else { return }
+        if peripheral.state == .connected || peripheral.state == .connecting {
+            // didDisconnectPeripheral releases held buttons
+            // and schedules the backoff reconnect. The
+            // attempt count is only reset once discovery
+            // actually succeeds (see descriptor handling),
+            // so a persistently failing discovery backs
+            // off instead of looping every second.
+            centralManager?.cancelPeripheralConnection(peripheral)
+        } else {
+            releaseHeldButtons(for: peripheral)
+            readbackPending.removeValue(forKey: peripheral.identifier)
+            delegate?.connectedStateDidChange(identifier: peripheral.identifier,
+                                              isConnected: false)
+            scheduleReconnect(peripheral)
+        }
+    }
 
     func scheduleReconnect(_ peripheral: CBPeripheral) {
         guard !stopped else { return }
@@ -138,6 +187,7 @@ class X1Mouse: NSObject {
         x1Array.removeAll()
         lastButtonsStateByPeripheral.removeAll()
         readbackPending.removeAll() // Review-20 A2
+        discoveryRetries.removeAll() // Review-23 L4
         delegate = nil
         centralManager = nil
     }
@@ -159,6 +209,7 @@ extension X1Mouse: CBCentralManagerDelegate {
             x1Array.removeAll()
             lastButtonsStateByPeripheral.removeAll()
             readbackPending.removeAll() // Review-20 A2
+            discoveryRetries.removeAll() // Review-23 L4
             cancelReconnects()
 
         case .poweredOn:
@@ -190,7 +241,12 @@ extension X1Mouse: CBCentralManagerDelegate {
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
-        reconnectAttempts[peripheral.identifier] = nil
+        // Review-23 L4: reconnectAttempts is NOT reset here
+        // any more — a connect whose discovery then fails
+        // reset the backoff every cycle and reconnect-looped
+        // at 1 s forever. It resets when a known report
+        // characteristic is notify-enabled (discovery
+        // actually succeeded).
         reconnectWorkItems[peripheral.identifier]?.cancel()
         reconnectWorkItems[peripheral.identifier] = nil
         delegate?.connectedStateDidChange(identifier: peripheral.identifier, isConnected: true)
@@ -203,6 +259,9 @@ extension X1Mouse: CBCentralManagerDelegate {
         // peripheral's held buttons and reset its state.
         releaseHeldButtons(for: peripheral)
         readbackPending.removeValue(forKey: peripheral.identifier) // Review-20 A2
+        discoveryRetries = discoveryRetries.filter {
+            !$0.key.hasPrefix("\(peripheral.identifier)|")
+        } // Review-23 L4
         delegate?.connectedStateDidChange(identifier: peripheral.identifier, isConnected: false)
 
         scheduleReconnect(peripheral) // Review-14 A-F9
@@ -215,15 +274,41 @@ extension X1Mouse: CBCentralManagerDelegate {
 
 extension X1Mouse: CBPeripheralDelegate {
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
-        guard let services = peripheral.services else { return }
-
-        for service in services where service.uuid == X1Mouse.X1Service {
+        // Review-23 L4: error / missing X1 service retries,
+        // then disconnects (see shouldRetryDiscovery).
+        let x1Services = (peripheral.services ?? []).filter {
+            $0.uuid == X1Mouse.X1Service
+        }
+        guard error == nil, !x1Services.isEmpty else {
+            if shouldRetryDiscovery(peripheral, stage: "services",
+                                    object: peripheral) {
+                peripheral.discoverServices(nil)
+            }
+            return
+        }
+        clearDiscoveryRetries(peripheral, stage: "services",
+                              object: peripheral)
+        for service in x1Services {
             peripheral.discoverCharacteristics(nil, for: service)
         }
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
-        guard let characteristics = service.characteristics else { return }
+        // Review-23 L4: error / no report characteristic
+        // retries, then disconnects.
+        let characteristics = service.characteristics ?? []
+        guard error == nil,
+              characteristics.contains(where: {
+                  $0.uuid == X1Mouse.characteristicReport
+              }) else {
+            if shouldRetryDiscovery(peripheral, stage: "characteristics",
+                                    object: service) {
+                peripheral.discoverCharacteristics(nil, for: service)
+            }
+            return
+        }
+        clearDiscoveryRetries(peripheral, stage: "characteristics",
+                              object: service)
 
         for characteristic in characteristics {
             switch characteristic.uuid {
@@ -241,8 +326,23 @@ extension X1Mouse: CBPeripheralDelegate {
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverDescriptorsFor characteristic: CBCharacteristic, error: Error?) {
-        guard let descriptors = characteristic.descriptors else { return }
-
+        // Review-23 L4: error / no report-reference
+        // descriptor retries, then disconnects — without
+        // it this characteristic can never be identified
+        // or notify-enabled.
+        let descriptors = characteristic.descriptors ?? []
+        guard error == nil,
+              descriptors.contains(where: {
+                  $0.uuid == X1Mouse.descriptorReportReference
+              }) else {
+            if shouldRetryDiscovery(peripheral, stage: "descriptors",
+                                    object: characteristic) {
+                peripheral.discoverDescriptors(for: characteristic)
+            }
+            return
+        }
+        clearDiscoveryRetries(peripheral, stage: "descriptors",
+                              object: characteristic)
         for descriptor in descriptors {
             peripheral.readValue(for: descriptor)
         }
@@ -255,14 +355,29 @@ extension X1Mouse: CBPeripheralDelegate {
         let characteristic = descriptor.characteristic
         #endif
         guard descriptor.uuid == X1Mouse.descriptorReportReference else { return }
-        guard let value = descriptor.value as? NSData else { return }
-        guard value.count == 2 else { return } /* report reference is 2 bytes long */
+        // Review-23 L4: a failed/malformed report-reference
+        // read retries, then disconnects — returning here
+        // left the characteristic unidentified forever.
+        guard error == nil,
+              let value = descriptor.value as? NSData,
+              value.count == 2 else { /* report reference is 2 bytes long */
+            if shouldRetryDiscovery(peripheral, stage: "descriptorValue",
+                                    object: descriptor) {
+                peripheral.readValue(for: descriptor)
+            }
+            return
+        }
+        clearDiscoveryRetries(peripheral, stage: "descriptorValue",
+                              object: descriptor)
 
         let reportId = (UInt16(value[0]) << 8) | (UInt16(value[1]))
 
         switch reportId {
         case X1Mouse.xyReport,
              X1Mouse.wheelAndButtonsReport:
+            // Review-23 L4: discovery succeeded — the
+            // reconnect backoff resets here, not at connect.
+            reconnectAttempts[peripheral.identifier] = nil
             peripheral.setNotifyValue(true, for: characteristic)
 
             if characteristic.properties.contains(.notify) {
@@ -446,6 +561,18 @@ extension X1Mouse: CBPeripheralDelegate {
             default:
                 break
             }
+        }
+        // Review-23 L3: empty descriptor list, no
+        // report-reference descriptor, or an unknown
+        // report id on the read-back characteristic never
+        // reached a discharging branch above — the flag
+        // stayed set and ate the next genuine report's
+        // wheel/xy. Anything still pending for this exact
+        // characteristic after the loop is discharged.
+        if isReadbackCharacteristic,
+           readbackPending[peripheral.identifier]
+               == ObjectIdentifier(characteristic) {
+            readbackPending.removeValue(forKey: peripheral.identifier)
         }
     }
 }

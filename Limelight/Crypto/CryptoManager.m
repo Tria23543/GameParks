@@ -223,6 +223,42 @@ static NSData* p12 = nil;
 #endif
 }
 
+// Review-23 B4: the identity files (client.key and the
+// client.p12 that contains it) sat in Documents with
+// default protection and were included in device backups
+// — the pairing private key left the phone in every
+// iCloud/Finder backup. Protect them
+// (complete-until-first-unlock, so background discovery
+// after first unlock still reads them), 0600, and
+// exclude them from backup. Applied on every write
+// (atomic write replaces the file, dropping attributes)
+// and to pre-existing files when the identity validates,
+// so existing installs are migrated without regenerating
+// (pairing preserved).
++ (void) gpProtectIdentityFile:(NSString*)file {
+#if !TARGET_OS_TV
+    NSURL *url = [NSURL fileURLWithPath:file];
+    NSError *error = nil;
+    if (![url setResourceValue:@YES
+                        forKey:NSURLIsExcludedFromBackupKey
+                         error:&error]) {
+        Log(LOG_W, @"CryptoManager: backup exclusion failed for %@: %@",
+            file.lastPathComponent, error);
+    }
+    error = nil;
+    if (![[NSFileManager defaultManager]
+            setAttributes:@{
+                NSFileProtectionKey:
+                    NSFileProtectionCompleteUntilFirstUserAuthentication,
+                NSFilePosixPermissions: @(0600),
+            }
+            ofItemAtPath:file error:&error]) {
+        Log(LOG_W, @"CryptoManager: file protection failed for %@: %@",
+            file.lastPathComponent, error);
+    }
+#endif
+}
+
 + (BOOL) writeCryptoObject:(NSString*)item data:(NSData*)data {
     if (data.length == 0) {
         return NO; // Review-9 B-L5: never persist an empty identity part
@@ -240,7 +276,16 @@ static NSData* p12 = nil;
     // truncated identity file that wedged pairing/TLS forever.
     // Review-10 B-L1: the write result was ignored, so a failed
     // part left a mismatched identity set on disk.
-    return [data writeToFile:file atomically:YES];
+    // Review-23 B4: written file-protected, then excluded
+    // from backup (the atomic replace drops both).
+    BOOL wrote = [data writeToURL:[NSURL fileURLWithPath:file]
+                          options:NSDataWritingAtomic
+                                  | NSDataWritingFileProtectionCompleteUntilFirstUserAuthentication
+                            error:nil];
+    if (wrote) {
+        [CryptoManager gpProtectIdentityFile:file];
+    }
+    return wrote;
 #endif
 }
 
@@ -433,6 +478,19 @@ static NSData* p12 = nil;
             return;
         }
         if ([CryptoManager keyPairExists]) {
+#if !TARGET_OS_TV
+            // Review-23 B4: migrate pre-existing identity
+            // files to protected + backup-excluded.
+            NSArray *paths = NSSearchPathForDirectoriesInDomains(
+                NSDocumentDirectory, NSUserDomainMask, YES);
+            NSString *documentsDirectory = [paths objectAtIndex:0];
+            for (NSString *item in @[@"client.crt", @"client.p12",
+                                     @"client.key"]) {
+                [CryptoManager gpProtectIdentityFile:
+                    [documentsDirectory
+                        stringByAppendingPathComponent:item]];
+            }
+#endif
             // Refresh the caches from the validated set — a
             // corrupt part read earlier may still be cached.
             cert = [CryptoManager readCryptoObject:@"client.crt"];

@@ -13,7 +13,13 @@
 import UIKit
 
 final class GPPairingViewController: UIViewController {
-    private let host: TemporaryHost
+    // Review-23 B3: mutable — re-resolved against the
+    // session's live host list before acting (below).
+    private var host: TemporaryHost
+    private let hostUUID: String
+    private let hostName: String
+    private let hostMAC: String?
+    private let hostAddresses: Set<String>
     private let card = UIView()
     private let titleLabel = gpLabel("Pairing", font: GPFont.display(20, weight: .bold), color: GPColor.textPrimary, lines: 1)
     private let spinner = UIActivityIndicatorView(style: .medium)
@@ -43,9 +49,15 @@ final class GPPairingViewController: UIViewController {
     }
     // A-52: the displayed PIN does not wait forever.
     private var pinTimeoutWorkItem: DispatchWorkItem?
+    // Review-23 B3: neither does the contacting spinner.
+    private var spinnerTimeoutWorkItem: DispatchWorkItem?
 
     init(host: TemporaryHost) {
         self.host = host
+        self.hostUUID = host.uuid ?? ""
+        self.hostName = host.name ?? ""
+        self.hostMAC = host.mac
+        self.hostAddresses = gpKnownAddresses(of: host)
         super.init(nibName: nil, bundle: nil)
         modalPresentationStyle = .overFullScreen
         modalTransitionStyle = .crossDissolve
@@ -67,6 +79,7 @@ final class GPPairingViewController: UIViewController {
         // reset), hand the callback slots back under the same
         // token check, or they keep pointing at this dead sheet.
         pinTimeoutWorkItem?.cancel()
+        spinnerTimeoutWorkItem?.cancel() // Review-23 B3
         let session = GPSessionController.shared()
         if session.pairingCallbackOwner === callbackToken {
             session.onPairingPIN = savedOnPairingPIN
@@ -158,16 +171,69 @@ final class GPPairingViewController: UIViewController {
                                                name: .GPHostInfoError, object: nil)
     }
 
+    /// Review-23 B3: re-resolve this sheet's host against
+    /// the session's current host list (identity first,
+    /// then the shared D-17 UUID/name+secondary rule).
+    /// The sheet used to pair whatever object it was
+    /// handed — or, at first appearance, whatever happened
+    /// to be selected — even after that host was replaced
+    /// or removed from the session while the sheet was up.
+    /// Nil means the PC is no longer known: pairing it
+    /// would act on a stale object.
+    private func resolveMembership() -> TemporaryHost? {
+        let hosts = GPSessionController.shared().hosts
+        if let current = hosts.first(where: { $0 === host }) {
+            return current
+        }
+        guard let current = gpResolveHost(in: hosts, uuid: hostUUID,
+                                          name: hostName, mac: hostMAC,
+                                          addresses: hostAddresses) else {
+            return nil
+        }
+        host = current
+        return current
+    }
+
+    /// Review-23 B3: the contacting spinner had no timeout
+    /// — only the PIN did. An activation that ended
+    /// without a PIN, an error or a paired host (unknown
+    /// state, coalesced retry exhausted, host removed)
+    /// spun forever. 90 s outlasts the slowest legitimate
+    /// path (coalesced activation + server-info round
+    /// trips); showResult's failure path retires any
+    /// still-pending coalesced retry.
+    private func armSpinnerTimeout() {
+        spinnerTimeoutWorkItem?.cancel()
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self = self, !self.finished,
+                  self.pinLabel.isHidden else { return }
+            self.showResult(success: false,
+                            message: "Couldn't reach this PC to start pairing. Check it is on and Sunshine is running, then try again.")
+        }
+        spinnerTimeoutWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + 90, execute: workItem)
+    }
+
     @objc private func hostsChanged() {
-        // Review-4 B-L1: identity or a non-empty UUID match — an
-        // empty UUID must not match some other empty-UUID host.
-        guard !finished,
-              let current = GPSessionController.shared().hosts.first(where: {
-                  $0 === host || (!(host.uuid?.isEmpty ?? true) && $0.uuid == host.uuid)
-              }),
-              current.pairState == .paired else {
+        guard !finished else { return }
+        // Review-23 B3: a host that left the session while
+        // the sheet was contacting it is a terminal
+        // failure, not a spinner that never ends. (Only
+        // once pairing was actually started — before
+        // that, a transient list replacement must not
+        // fail a sheet that has not acted yet.)
+        guard let current = resolveMembership() else {
+            // A live attempt reports through the pairing
+            // callbacks; only a sheet still waiting for
+            // pairing to claim fails on membership loss.
+            if didStartPairing,
+               !GPSessionController.shared().pairingInProgress {
+                showResult(success: false,
+                           message: "This PC is no longer in your list. Add it again, then pair.")
+            }
             return
         }
+        guard current.pairState == .paired else { return }
         showResult(success: true, message: nil)
     }
 
@@ -191,11 +257,23 @@ final class GPPairingViewController: UIViewController {
         // slots, so it must not start a pairing attempt either —
         // the attempt is session-global and belongs to the owner.
         guard ownsPairingCallbacks else { return }
+        // Review-23 B3: pair THIS sheet's host, re-resolved
+        // — pairSelectedHost alone paired whatever the
+        // selection had moved to.
+        guard let current = resolveMembership() else {
+            showResult(success: false,
+                       message: "This PC is no longer in your list. Add it again, then pair.")
+            return
+        }
+        armSpinnerTimeout()
+        GPSessionController.shared().selectHost(current)
         GPSessionController.shared().pairSelectedHost()
     }
 
     private func showPIN(_ pin: String) {
         guard !finished else { return }
+        spinnerTimeoutWorkItem?.cancel() // Review-23 B3: PIN timeout takes over
+        spinnerTimeoutWorkItem = nil
         spinner.stopAnimating()
         spinner.isHidden = true
         pinLabel.text = pin
@@ -238,7 +316,15 @@ final class GPPairingViewController: UIViewController {
         session.cancelPairing()
         // B-14: pair THIS sheet's host — re-select it first, in
         // case the selection moved while the sheet was up.
-        session.selectHost(host)
+        // Review-23 B3: re-resolved against live membership,
+        // not the stale object the sheet was handed.
+        guard let current = resolveMembership() else {
+            showResult(success: false,
+                       message: "This PC is no longer in your list. Add it again, then pair.")
+            return
+        }
+        armSpinnerTimeout()
+        session.selectHost(current)
         session.pairSelectedHost()
     }
 
@@ -258,6 +344,8 @@ final class GPPairingViewController: UIViewController {
         }
         pinTimeoutWorkItem?.cancel()
         pinTimeoutWorkItem = nil
+        spinnerTimeoutWorkItem?.cancel() // Review-23 B3
+        spinnerTimeoutWorkItem = nil
         spinner.stopAnimating()
         spinner.isHidden = true
         pinLabel.isHidden = true
@@ -299,6 +387,8 @@ final class GPPairingViewController: UIViewController {
         NotificationCenter.default.removeObserver(self)
         pinTimeoutWorkItem?.cancel()
         pinTimeoutWorkItem = nil
+        spinnerTimeoutWorkItem?.cancel() // Review-23 B3
+        spinnerTimeoutWorkItem = nil
         // A-51: hand the callback slots back to whoever had them.
         // B-14: …but only if the slots are still THIS sheet's — if
         // a newer owner installed its own callbacks while this

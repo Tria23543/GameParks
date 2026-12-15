@@ -113,6 +113,9 @@ static void gpSendModifierKeys(char modifier, int action) {
     // retained), so a stationary pointer's first click landed
     // wherever the host cursor already was.
     BOOL _gpLastMouseValid;
+    // Review-23 L1: relative-move generation at the last
+    // absolute position sent/retained (see GPInputGate).
+    NSUInteger _gpLastMouseRelativeGeneration;
     BOOL _gpPendingCursorValid;
     CGPoint _gpPendingCursorLocation; // raw view coords
     BOOL _gpPendingHoverValid;
@@ -158,6 +161,11 @@ static void gpSendModifierKeys(char modifier, int action) {
     // still queued from the previous one.
     atomic_fetch_add(&gpKeyGenerationStorage, 1);
     _gpControllerSupport = controllerSupport;
+    // Review-23 L2: cleanup releases this view's toolbar
+    // keys after mouse teardown (see ControllerSupport).
+    [GPInputGate gpRegisterToolbarKeySource:
+        [NSString stringWithFormat:@"toolbar:%p", self]
+        owner:controllerSupport];
     // Review-14 A-F2: indirect buttons held across a restart swap
     // live in the gate; seed the UIKit diff mask from them so the
     // eventual release is seen (host mask -> UIEvent mask).
@@ -439,6 +447,26 @@ static void gpSendModifierKeys(char modifier, int action) {
     return 90 - MIN(90, altitudeDegs);
 }
 
+// Review-23 L6: pen pressure, clamped to the documented
+// 0.0-1.0 range. The raw (force/max)/sin(altitude) blew
+// past 1.0 as the pen flattened (sin -> 0) and divided by
+// zero at altitude 0, sending inf/NaN pressure.
+- (float)gpPenPressure:(UITouch*)event {
+    if (!(event.maximumPossibleForce > 0) || !(event.force > 0)) {
+        return 0.0f;
+    }
+    double sine = sin(event.altitudeAngle);
+    if (!isfinite(sine)) {
+        return 0.0f;
+    }
+    double pressure = (event.force / event.maximumPossibleForce)
+        / MAX(sine, 0.01);
+    if (!isfinite(pressure)) {
+        return 1.0f;
+    }
+    return (float)MIN(MAX(pressure, 0.0), 1.0);
+}
+
 // Review-11 A-L5: force sends even if the host pen flag has
 // since cleared — used for phases after Began of a touch
 // already classified as stylus, so its UP/CANCEL always lands.
@@ -504,7 +532,7 @@ static void gpSendModifierKeys(char modifier, int action) {
         }
         LiSendPenEvent(LI_TOUCH_EVENT_DOWN, LI_TOOL_TYPE_PEN, 0,
                        location.x / videoSize.width, location.y / videoSize.height,
-                       (event.force / event.maximumPossibleForce) / sin(event.altitudeAngle),
+                       [self gpPenPressure:event],
                        0.0f, 0.0f,
                        [self getRotationFromAzimuthAngle:[event azimuthAngleInView:self]],
                        [self getTiltFromAltitudeAngle:event.altitudeAngle]);
@@ -521,7 +549,7 @@ static void gpSendModifierKeys(char modifier, int action) {
     }
 
     int gpPenResult = LiSendPenEvent(type, LI_TOOL_TYPE_PEN, 0, location.x / videoSize.width, location.y / videoSize.height,
-                          (event.force / event.maximumPossibleForce) / sin(event.altitudeAngle),
+                          [self gpPenPressure:event],
                           0.0f, 0.0f,
                           [self getRotationFromAzimuthAngle:[event azimuthAngleInView:self]],
                           [self getTiltFromAltitudeAngle:event.altitudeAngle]);
@@ -562,7 +590,7 @@ static void gpSendModifierKeys(char modifier, int action) {
         CGPoint location = [self adjustCoordinatesForVideoArea:[event locationInView:self]];
         LiSendPenEvent(LI_TOUCH_EVENT_DOWN, LI_TOOL_TYPE_PEN, 0,
                        location.x / videoSize.width, location.y / videoSize.height,
-                       (event.force / event.maximumPossibleForce) / sin(event.altitudeAngle),
+                       [self gpPenPressure:event],
                        0.0f, 0.0f,
                        [self getRotationFromAzimuthAngle:[event azimuthAngleInView:self]],
                        [self getTiltFromAltitudeAngle:event.altitudeAngle]);
@@ -623,6 +651,15 @@ static void gpSendModifierKeys(char modifier, int action) {
         // Review-20 A1: a live hover/leave supersedes any
         // retained pre-establishment hover.
         _gpPendingHoverValid = NO;
+        // Review-23 L5: live hover (and hover-leave) while
+        // the pen is down is not hover — sending it told
+        // the host the pen lifted into hover mid-contact.
+        // Review-22 A2 only suppressed the retained
+        // pre-establishment capture.
+        if (_gpStylusTouches.count > 0
+            || _gpStylusDownPending.count > 0) {
+            return;
+        }
         LiSendPenEvent(type, LI_TOOL_TYPE_PEN, 0, location.x / videoSize.width, location.y / videoSize.height,
                        distance, 0.0f, 0.0f, rotationAngle, tiltAngle);
     } else if (type == LI_TOUCH_EVENT_HOVER
@@ -676,6 +713,8 @@ static void gpSendModifierKeys(char modifier, int action) {
     lastMouseX = normalized.x;
     lastMouseY = normalized.y;
     _gpLastMouseValid = YES; // Review-22 A3
+    _gpLastMouseRelativeGeneration =
+        [GPInputGate gpRelativeCursorMoveGeneration]; // Review-23 L1
 }
 
 - (void)gpSyncPendingPositions {
@@ -1006,6 +1045,8 @@ static void gpSendModifierKeys(char modifier, int action) {
                     // (and replayed a phantom held button).
                     [GPInputGate gpReleaseMouseSource:@"indirect"];
                     lastMouseButtonMask = 0;
+                    _gpLastMouseValid = NO; // Review-23 L1 takeover
+                    _gpPendingCursorValid = NO;
                     return YES;
                 }
             }
@@ -1083,6 +1124,8 @@ static void gpSendModifierKeys(char modifier, int action) {
                         if ([GPInputGate gpIsOwner:_gpControllerSupport]) {
                             [GPInputGate gpReleaseMouseSource:@"indirect"]; // Review-14 A-F7
                             lastMouseButtonMask = 0; // Review-13 A4
+                            _gpLastMouseValid = NO; // Review-23 L1 takeover
+                            _gpPendingCursorValid = NO;
                         }
                         continue;
                     }
@@ -1250,6 +1293,18 @@ static void gpSendModifierKeys(char modifier, int action) {
     // send it if the value has changed. We will receive one of these events
     // any time the user presses a modifier key, which can result in errant
     // mouse motion when using a Citrix X1 mouse.
+    // Review-23 L1: a relative source (relative touch,
+    // GCMouse, X1) or a GCMouse takeover moved the host
+    // cursor since the last absolute position, so the
+    // dedupe comparison below is against a spot the host
+    // cursor no longer occupies — invalidate it, or the
+    // indirect pointer returning to that exact spot was
+    // suppressed and clicks landed where the relative
+    // source left the cursor.
+    if ([GPInputGate gpRelativeCursorMoveGeneration]
+            != _gpLastMouseRelativeGeneration) {
+        _gpLastMouseValid = NO;
+    }
     if (!_gpLastMouseValid
         || normalizedLocation.x != lastMouseX || normalizedLocation.y != lastMouseY || !isMouse) {
         // Review-22 A3: the first indirect position is a real
@@ -1266,11 +1321,16 @@ static void gpSendModifierKeys(char modifier, int action) {
             _gpPendingCursorLocation = location;
         }
         
-        if (isMouse) {
-            lastMouseX = normalizedLocation.x;
-            lastMouseY = normalizedLocation.y;
-            _gpLastMouseValid = YES; // Review-22 A3
-        }
+        // Review-23 L1: an absolute finger position is an
+        // absolute position too — record it either way, or
+        // the indirect pointer's dedupe stayed pointed at
+        // wherever it was before the finger moved the
+        // host cursor.
+        lastMouseX = normalizedLocation.x;
+        lastMouseY = normalizedLocation.y;
+        _gpLastMouseValid = YES; // Review-22 A3
+        _gpLastMouseRelativeGeneration =
+            [GPInputGate gpRelativeCursorMoveGeneration];
     }
 }
 
@@ -1285,6 +1345,7 @@ static void gpSendModifierKeys(char modifier, int action) {
             if ([GPInputGate gpIsOwner:_gpControllerSupport]) {
                 [GPInputGate gpReleaseMouseSource:@"indirect"]; // Review-14 A-F7
                 lastMouseButtonMask = 0; // Review-13 A4
+                _gpLastMouseValid = NO; // Review-23 L1 takeover
                 _gpPendingCursorValid = NO; // Review-20 A1: GCMouse owns position now
             }
             return nil;
@@ -1746,9 +1807,14 @@ static void gpSendModifierKeys(char modifier, int action) {
     if ([x1mouse respondsToSelector:@selector(stop)]) {
         [x1mouse stop];
     }
-    [GPInputGate gpReleaseKeySource:
-        [NSString stringWithFormat:@"toolbar:%p", self]];
-    [keysDown removeAllObjects];
+    // Review-23 L2: toolbar keys are NOT released here.
+    // gpTeardown runs before ControllerSupport cleanup,
+    // which tears down the GCMouse buttons; releasing
+    // toolbar modifiers first dropped Ctrl before the
+    // mouse-up it was modifying. Cleanup releases them
+    // (gpReleaseToolbarKeysForOwner:) after mouse
+    // teardown, before the gate closes. keysDown is
+    // cleared in dealloc / textFieldDidEndEditing.
     [_gpActiveTouches removeAllObjects];
     [_gpStylusTouches removeAllObjects];
     [_gpNormalPencilTouches removeAllObjects];
@@ -1759,6 +1825,13 @@ static void gpSendModifierKeys(char modifier, int action) {
 
 - (void)dealloc {
     [interactionTimer invalidate]; // Review-13 A6
+    // Review-23 L2 fallback: if cleanup never ran, do not
+    // leave this view's toolbar keys held in the gate to
+    // replay into the next stream. After a normal
+    // teardown+cleanup the source is already empty.
+    [GPInputGate gpReleaseKeySource:
+        [NSString stringWithFormat:@"toolbar:%p", self]];
+    [keysDown removeAllObjects];
     if ([GPInputGate gpIsOwner:_gpControllerSupport]) {
         [self gpReleaseX1Buttons]; // Review-14 A-F2
     }
@@ -1777,6 +1850,7 @@ static void gpSendModifierKeys(char modifier, int action) {
     }
     
     LiSendMouseMoveEvent(shortX, shortY);
+    [GPInputGate gpNoteRelativeCursorMove]; // Review-23 L1
     
     accumulatedMouseDeltaX -= shortX;
     accumulatedMouseDeltaY -= shortY;

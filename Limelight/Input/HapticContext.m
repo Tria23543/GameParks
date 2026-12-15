@@ -16,6 +16,86 @@
     CHHapticEngine* _hapticEngine API_AVAILABLE(ios(13.0), tvos(14.0));
     id<CHHapticPatternPlayer> _hapticPlayer API_AVAILABLE(ios(13.0), tvos(14.0));
     BOOL _playing;
+    // Review-23 L7: what to recreate the engine from when
+    // it dies (stopped handler / failed start). The old
+    // context nil-ed the engine and setMotorAmplitude:
+    // returned forever — rumble never came back for the
+    // life of the controller assignment.
+    __weak GCController* _gamepad;
+    GCHapticsLocality _locality;
+    BOOL _cleanedUp;
+    NSTimeInterval _lastRecreateAttempt;
+}
+
+// Review-23 L7: (re)create + start the engine and install
+// its handlers. Caller holds @synchronized (self) (or is
+// init, before the context is published). Returns YES
+// when a live engine exists afterwards.
+-(BOOL)gpCreateEngineLocked API_AVAILABLE(ios(14.0), tvos(14.0)) {
+    if (_hapticEngine != nil) {
+        return YES;
+    }
+    GCController* gamepad = _gamepad;
+    if (_cleanedUp || gamepad.haptics == nil
+        || ![[gamepad.haptics supportedLocalities]
+                containsObject:_locality]) {
+        return NO;
+    }
+    _playerIndex = gamepad.playerIndex;
+    CHHapticEngine* engine =
+        [gamepad.haptics createEngineWithLocality:_locality];
+    if (engine == nil) {
+        return NO;
+    }
+    NSError* error;
+    if (![engine startAndReturnError:&error]) {
+        Log(LOG_W, @"Controller %d: Haptic engine failed to start: %@",
+            _playerIndex, error);
+        return NO;
+    }
+    _hapticEngine = engine;
+    __weak typeof(self) weakSelf = self;
+    engine.stoppedHandler = ^(CHHapticEngineStoppedReason stoppedReason) {
+        HapticContext* me = weakSelf;
+        if (me == nil) {
+            return;
+        }
+        Log(LOG_W, @"Controller %d: Haptic engine stopped: %p",
+            me->_playerIndex, stoppedReason);
+        @synchronized (me) { // Review-9 A-L8
+            // Only the current engine's stop clears state —
+            // a recreated engine must not be nil-ed by its
+            // predecessor's late handler. The next nonzero
+            // amplitude recreates (L7).
+            if (me->_hapticEngine == engine) {
+                me->_hapticPlayer = nil;
+                me->_hapticEngine = nil;
+                me->_playing = NO;
+            }
+        }
+    };
+    engine.resetHandler = ^{
+        HapticContext* me = weakSelf;
+        if (me == nil) {
+            return;
+        }
+        Log(LOG_W, @"Controller %d: Haptic engine reset", me->_playerIndex);
+        @synchronized (me) { // Review-9 A-L8
+            if (me->_hapticEngine != engine) {
+                return;
+            }
+            me->_hapticPlayer = nil;
+            me->_playing = NO;
+            NSError* resetError;
+            if (![engine startAndReturnError:&resetError]) {
+                // Dead after reset: drop it so the next
+                // nonzero amplitude recreates (L7) instead
+                // of playing into a stopped engine forever.
+                me->_hapticEngine = nil;
+            }
+        }
+    };
+    return YES;
 }
 
 -(void)cleanup API_AVAILABLE(ios(14.0), tvos(14.0)) {
@@ -23,6 +103,7 @@
     // arbitrary queues and mutate the same ivars; serialize
     // every access under one lock.
     @synchronized (self) {
+    _cleanedUp = YES; // Review-23 L7: never recreate after cleanup
     if (_hapticPlayer != nil) {
         [_hapticPlayer cancelAndReturnError:nil];
         _hapticPlayer = nil;
@@ -39,9 +120,23 @@
     @synchronized (self) { // Review-9 A-L8: see cleanup
     NSError* error;
 
-    // Check if the haptic engine died
+    // Review-23 L7: recreate a dead engine on the next
+    // nonzero amplitude (throttled — rumble callbacks can
+    // arrive far faster than engine creation should be
+    // retried when it keeps failing). Amplitude 0 needs
+    // no engine.
     if (_hapticEngine == nil) {
-        return;
+        if (amplitude == 0 || _cleanedUp) {
+            return;
+        }
+        NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+        if (now - _lastRecreateAttempt < 1.0) {
+            return;
+        }
+        _lastRecreateAttempt = now;
+        if (![self gpCreateEngineLocked]) {
+            return;
+        }
     }
     
     // Stop the effect entirely if the amplitude is 0
@@ -111,50 +206,22 @@
         Log(LOG_W, @"Controller %d does not support haptics", gamepad.playerIndex);
         return nil;
     }
-    
+
     if (![[gamepad.haptics supportedLocalities] containsObject:locality]) {
         Log(LOG_W, @"Controller %d does not support haptic locality: %@", gamepad.playerIndex, locality);
         return nil;
     }
-    
+
     _playerIndex = gamepad.playerIndex;
-    _hapticEngine = [gamepad.haptics createEngineWithLocality:locality];
-    
-    NSError* error;
-    [_hapticEngine startAndReturnError:&error];
-    if (error != nil) {
-        Log(LOG_W, @"Controller %d: Haptic engine failed to start: %@", gamepad.playerIndex, error);
-        return nil;
-    }
-    
-    __weak typeof(self) weakSelf = self;
-    _hapticEngine.stoppedHandler = ^(CHHapticEngineStoppedReason stoppedReason) {
-        HapticContext* me = weakSelf;
-        if (me == nil) {
-            return;
-        }
-        
-        Log(LOG_W, @"Controller %d: Haptic engine stopped: %p", me->_playerIndex, stoppedReason);
-        @synchronized (me) { // Review-9 A-L8
-            me->_hapticPlayer = nil;
-            me->_hapticEngine = nil;
-            me->_playing = NO;
-        }
-    };
-    _hapticEngine.resetHandler = ^{
-        HapticContext* me = weakSelf;
-        if (me == nil) {
-            return;
-        }
-        
-        Log(LOG_W, @"Controller %d: Haptic engine reset", me->_playerIndex);
-        @synchronized (me) { // Review-9 A-L8
-            me->_hapticPlayer = nil;
-            me->_playing = NO;
-            [me->_hapticEngine startAndReturnError:nil];
-        }
-    };
-    
+    _gamepad = gamepad; // Review-23 L7
+    _locality = locality;
+    // Review-23 L7: a failed first start no longer returns
+    // nil (which ControllerSupport stored and never
+    // retried) — the context lives engine-less and the
+    // next nonzero amplitude recreates.
+    _lastRecreateAttempt = [NSDate timeIntervalSinceReferenceDate];
+    [self gpCreateEngineLocked];
+
     return self;
 }
 

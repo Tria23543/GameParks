@@ -113,7 +113,15 @@ final class GPStats {
         activeBitrateKbps = Self.clampBitrate(bitrateKbps)
         activeSessionRecorded = false
         activeAccumulated = 0
-        activeStretchStartUptime = ProcessInfo.processInfo.systemUptime
+        // Review-23 B5: a stretch only runs while the app
+        // is active. Beginning (or bitrate-splitting) a
+        // session while backgrounded/inactive started the
+        // stretch anyway, so background time counted as
+        // playtime until the next resign banked it.
+        // appDidBecomeActive starts the stretch then.
+        activeStretchStartUptime =
+            UIApplication.shared.applicationState == .active
+            ? ProcessInfo.processInfo.systemUptime : nil
         persistActiveSession()
         startHeartbeat()
     }
@@ -145,7 +153,12 @@ final class GPStats {
         activeStart = Date()
         activeBitrateKbps = newBitrate
         activeAccumulated = 0
-        activeStretchStartUptime = ProcessInfo.processInfo.systemUptime
+        // Review-23 B5: same rule as beginSession — a
+        // bitrate split while backgrounded must not start
+        // a stretch that counts background time.
+        activeStretchStartUptime =
+            UIApplication.shared.applicationState == .active
+            ? ProcessInfo.processInfo.systemUptime : nil
         persistActiveSession()
     }
 

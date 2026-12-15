@@ -11,6 +11,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netdb.h>
+#include <net/if.h> // Review-23 B1 zone canonicalisation
 
 @implementation Utils
 NSString *const deviceName = @"roth";
@@ -212,10 +213,19 @@ NSString *const deviceName = @"roth";
     if (portString.length == 0 || portString.length > 5) {
         return FALSE;
     }
-    NSScanner *scanner = [NSScanner scannerWithString:portString];
-    NSInteger port = 0;
-    return [scanner scanInteger:&port] && [scanner isAtEnd]
-        && port >= 1 && port <= 65535;
+    // Review-23 B6: digits only. NSScanner's scanInteger
+    // accepts a leading sign, so "+47989" (and "-1" via
+    // the range check's shadow) parsed as a port — a
+    // signed port is not an address anyone dials, and it
+    // canonicalised differently from the same unsigned
+    // port everywhere identity was compared.
+    if ([portString rangeOfCharacterFromSet:
+            [[NSCharacterSet decimalDigitCharacterSet] invertedSet]].location
+            != NSNotFound) {
+        return FALSE;
+    }
+    NSInteger port = [portString integerValue];
+    return port >= 1 && port <= 65535;
 }
 
 + (BOOL) gpIsUsableIPv4HostOrder:(uint32_t)h external:(BOOL)external {
@@ -376,9 +386,29 @@ NSString *const deviceName = @"roth";
         char buf[INET6_ADDRSTRLEN];
         if (inet_ntop(AF_INET6, &v6, buf, sizeof(buf)) == NULL) return nil;
         NSString *canonical = [NSString stringWithUTF8String:buf];
-        return zone.length > 0
-            ? [NSString stringWithFormat:@"%@%%%@", canonical, zone]
-            : canonical;
+        // Review-23 B1: canonicalise the zone. "%en0",
+        // "%12" (en0's index) and "%012" are one scope but
+        // produced three identities, so the same scoped
+        // candidate deduped/proved as several addresses.
+        // A zone on a non-link-local address names no
+        // scope at all and is dropped from the identity.
+        if (zone.length == 0 || !IN6_IS_ADDR_LINKLOCAL(&v6)) {
+            return canonical;
+        }
+        BOOL numericZone = [zone rangeOfCharacterFromSet:
+            [[NSCharacterSet decimalDigitCharacterSet] invertedSet]].location
+            == NSNotFound;
+        unsigned int scopeId = 0;
+        if (numericZone) {
+            scopeId = (unsigned int)[zone integerValue];
+        } else {
+            scopeId = if_nametoindex([zone UTF8String]);
+        }
+        NSString *canonicalZone = scopeId != 0
+            ? [NSString stringWithFormat:@"%u", scopeId]
+            : [zone lowercaseString];
+        return [NSString stringWithFormat:@"%@%%%@",
+                canonical, canonicalZone];
     }
     return nil; // hostname/junk: no canonical IP identity
 }

@@ -161,7 +161,10 @@ static dispatch_queue_t gpClickQueue(void) {
             int deltaY = (currentLocation.y - touchLocation.y) * (REFERENCE_HEIGHT / view.bounds.size.height);
             
             if (deltaX != 0 || deltaY != 0) {
-                if ([GPInputGate gpIsEstablished]) LiSendMouseMoveEvent(deltaX, deltaY); // Review-14 A-F1
+                if ([GPInputGate gpIsEstablished]) {
+                    LiSendMouseMoveEvent(deltaX, deltaY); // Review-14 A-F1
+                    [GPInputGate gpNoteRelativeCursorMove]; // Review-23 L1
+                }
                 touchLocation = currentLocation;
                 
                 // If we've moved far enough to confirm this wasn't just human/machine error,

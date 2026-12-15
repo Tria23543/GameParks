@@ -57,6 +57,10 @@ static NSMutableSet<NSNumber *> *gpSentKeys;
 // Replay used identity order and bulk release used set order,
 // so a chord could replay/release in any sequence.
 static NSMutableArray<NSNumber *> *gpKeyOrder;
+// Review-23 L2: toolbar source -> owning stream (pointer).
+static NSMutableDictionary<NSString *, NSValue *> *gpToolbarOwnersBySource;
+// Review-23 L1: see gpNoteRelativeCursorMove in the header.
+static NSUInteger gpRelativeCursorMoveGeneration;
 
 + (void)gpEnsureStorage {
     if (gpMouseMasksBySource == nil) {
@@ -65,6 +69,7 @@ static NSMutableArray<NSNumber *> *gpKeyOrder;
         gpKeySpecs = [NSMutableDictionary dictionary];
         gpSentKeys = [NSMutableSet set];
         gpKeyOrder = [NSMutableArray array];
+        gpToolbarOwnersBySource = [NSMutableDictionary dictionary];
     }
 }
 + (void)gpClaimOwner:(id)owner {
@@ -290,6 +295,47 @@ static NSMutableArray<NSNumber *> *gpKeyOrder;
     for (NSNumber *identity in keys) {
         [self gpKey:(short)[identity intValue] down:NO modifier:0
             nonNormalized:NO source:source];
+    }
+}
++ (void)gpRegisterToolbarKeySource:(NSString *)source owner:(id)owner {
+    if (source.length == 0 || owner == nil) {
+        return;
+    }
+    @synchronized ([GPInputGate class]) {
+        [self gpEnsureStorage];
+        gpToolbarOwnersBySource[source] =
+            [NSValue valueWithPointer:(__bridge void *)owner];
+    }
+}
++ (void)gpReleaseToolbarKeysForOwner:(id)owner {
+    if (owner == nil) {
+        return;
+    }
+    NSArray<NSString *> *sources;
+    @synchronized ([GPInputGate class]) {
+        [self gpEnsureStorage];
+        NSMutableArray<NSString *> *owned = [NSMutableArray array];
+        for (NSString *source in [gpToolbarOwnersBySource allKeys]) {
+            if ([gpToolbarOwnersBySource[source] pointerValue]
+                    == (__bridge void *)owner) {
+                [owned addObject:source];
+                [gpToolbarOwnersBySource removeObjectForKey:source];
+            }
+        }
+        sources = owned;
+    }
+    for (NSString *source in sources) {
+        [self gpReleaseKeySource:source];
+    }
+}
++ (void)gpNoteRelativeCursorMove {
+    @synchronized ([GPInputGate class]) {
+        gpRelativeCursorMoveGeneration += 1;
+    }
+}
++ (NSUInteger)gpRelativeCursorMoveGeneration {
+    @synchronized ([GPInputGate class]) {
+        return gpRelativeCursorMoveGeneration;
     }
 }
 + (void)gpReplayHeldInputLocked {
@@ -1509,6 +1555,7 @@ static NSMutableArray<NSNumber *> *gpKeyOrder;
         
         if (truncatedDeltaX != 0 || truncatedDeltaY != 0) {
             LiSendMouseMoveEvent(truncatedDeltaX, truncatedDeltaY);
+            [GPInputGate gpNoteRelativeCursorMove]; // Review-23 L1
             
             self->accumulatedDeltaX -= truncatedDeltaX;
             self->accumulatedDeltaY -= truncatedDeltaY;
@@ -2215,6 +2262,13 @@ static NSMutableArray<NSNumber *> *gpKeyOrder;
     // must not be released by this late cleanup), after the
     // mouse release above and before the gate closes.
     [KeyboardSupport gpReleaseHeldKeysIfOwnedBy:self];
+    // Review-23 L2: toolbar keys release here — after the
+    // mouse unregister above (and after StreamView's own
+    // indirect/X1/relative/absolute mouse teardown, which
+    // runs before cleanup) and before the gate closes
+    // below, so a held Ctrl+click unwinds mouse-first.
+    // StreamView's gpTeardown no longer releases them early.
+    [GPInputGate gpReleaseToolbarKeysForOwner:self];
 
     // Review-17 A1: close the gate last, after the touchpad
     // release and mouse unregister above have sent their

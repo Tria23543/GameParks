@@ -42,6 +42,21 @@
 + (void)gpKey:(short)keycode down:(BOOL)down modifier:(char)modifier
     nonNormalized:(BOOL)nonNormalized source:(NSString *)source;
 + (void)gpReleaseKeySource:(NSString *)source;
+// Review-23 L2: toolbar key sources are registered to the
+// stream (ControllerSupport) that owns them, so cleanup can
+// release them AFTER every mouse source is torn down and
+// before the gate closes — and a superseded stream's cleanup
+// cannot release the new stream's toolbar keys.
++ (void)gpRegisterToolbarKeySource:(NSString *)source owner:(id)owner;
++ (void)gpReleaseToolbarKeysForOwner:(id)owner;
+// Review-23 L1: relative cursor motion (relative touch,
+// GCMouse, X1) moves the host cursor without an absolute
+// position, so StreamView's indirect-pointer dedupe state
+// is stale afterwards. Relative senders bump this
+// generation; StreamView re-sends its next absolute
+// position when the generation has moved.
++ (void)gpNoteRelativeCursorMove;
++ (NSUInteger)gpRelativeCursorMoveGeneration;
 + (void)gpReplayHeldInput;
 @end
 

@@ -1,3 +1,4 @@
+#include <ctype.h> // Review-23 B6 tolower
 //
 //  DataManager.m
 //  Moonlight
@@ -9,6 +10,77 @@
 #import "DataManager.h"
 #import "TemporaryApp.h"
 #import "TemporarySettings.h"
+
+// Review-23 B6: UUID-less legacy record adoption. Records
+// written before updateHost: refused UUID-less hosts sit
+// in the store with no UUID: they never match a
+// rediscovered host (which now arrives with its UUID), so
+// updateHost: created a second record and the legacy one
+// — with the pinned server cert, pair state and app list
+// — resurfaced as a duplicate/unpaired PC forever, and
+// removeHost: could not delete it at all. A legacy record
+// is adopted (its UUID assigned by propagateChanges)
+// only on strong identity evidence: the same pinned cert,
+// the same non-placeholder MAC, or the same name AND a
+// shared canonical address. Name or address alone never
+// adopts (a DHCP-reassigned address must not inherit
+// another PC's pinned cert).
+static NSString *GPNormalisedMACForAdoption(NSString *mac) {
+    NSMutableString *digits = [NSMutableString string];
+    for (NSUInteger i = 0; i < mac.length; i++) {
+        unichar c = [mac characterAtIndex:i];
+        if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+            || (c >= 'A' && c <= 'F')) {
+            [digits appendFormat:@"%c", (char)tolower(c)];
+        }
+    }
+    if (digits.length != 12
+        || [digits isEqualToString:@"000000000000"]) {
+        return nil;
+    }
+    return digits;
+}
+static NSSet<NSString*> *GPAddressKeysForAdoption(
+        NSArray<NSString*> *addresses) {
+    NSMutableSet<NSString*> *keys = [NSMutableSet set];
+    for (NSString *address in addresses) {
+        if (address.length == 0) {
+            continue;
+        }
+        NSString *key =
+            [Utils gpCanonicalAddressKeyForAddressPortString:address];
+        [keys addObject:key ?: [address lowercaseString]];
+    }
+    return keys;
+}
+static BOOL GPLegacyRecordMatchesHost(Host *record,
+                                      TemporaryHost *host) {
+    if (record.uuid.length > 0) {
+        return NO; // only UUID-less legacy records adopt
+    }
+    if (record.serverCert.length > 0 && host.serverCert.length > 0
+        && [record.serverCert isEqualToData:host.serverCert]) {
+        return YES;
+    }
+    NSString *recordMAC = GPNormalisedMACForAdoption(record.mac);
+    NSString *hostMAC = GPNormalisedMACForAdoption(host.mac);
+    if (recordMAC != nil && [recordMAC isEqualToString:hostMAC]) {
+        return YES;
+    }
+    if (record.name.length == 0 || host.name.length == 0
+        || [record.name caseInsensitiveCompare:host.name]
+               != NSOrderedSame) {
+        return NO;
+    }
+    NSSet<NSString*> *recordKeys = GPAddressKeysForAdoption(
+        @[record.address ?: @"", record.localAddress ?: @"",
+          record.externalAddress ?: @"", record.ipv6Address ?: @""]);
+    NSSet<NSString*> *hostKeys = GPAddressKeysForAdoption(
+        @[host.address ?: @"", host.localAddress ?: @"",
+          host.externalAddress ?: @"", host.ipv6Address ?: @"",
+          host.activeAddress ?: @""]);
+    return [recordKeys intersectsSet:hostKeys];
+}
 
 @implementation DataManager {
     NSManagedObjectContext *_managedObjectContext;
@@ -138,9 +210,32 @@
         // Review-13 B-L5: delete duplicate records for this
         // UUID — display dedupe left them in the store to
         // resurface (stale cert/addresses) on a later fetch.
+        // Review-23 B6: matching UUID-less legacy records
+        // other than the adopted one are duplicates of the
+        // same PC and go too.
         for (Host* record in hostRecords) {
-            if (record != parent && [record.uuid isEqualToString:host.uuid]) {
+            if (record != parent
+                && ([record.uuid isEqualToString:host.uuid]
+                    || GPLegacyRecordMatchesHost(record, host))) {
                 [self->_managedObjectContext deleteObject:record];
+            }
+        }
+        // Review-23 B6: adopting a legacy record preserves
+        // what only it knows — the pinned cert and paired
+        // state a fresh rediscovery does not carry (its
+        // pairState was computed without a cert), and the
+        // MAC. Without this, propagateChanges overwrote
+        // the adopted record's pairState with Unpaired.
+        if (parent.uuid.length == 0) {
+            if (host.serverCert.length == 0
+                && parent.serverCert.length > 0) {
+                host.serverCert = parent.serverCert;
+                if ([parent.pairState intValue] == PairStatePaired) {
+                    host.pairState = PairStatePaired;
+                }
+            }
+            if (host.mac.length == 0 && parent.mac.length > 0) {
+                host.mac = parent.mac;
             }
         }
         // Push changes from the temp host to the persistent one
@@ -271,7 +366,14 @@
         // Review-13 B-L5: delete EVERY record with this UUID.
         BOOL deleted = NO;
         for (Host* record in [self fetchRecords:@"Host"] ?: @[]) {
-            if (host.uuid.length > 0 && [record.uuid isEqualToString:host.uuid]) {
+            // Review-23 B6: a UUID-less legacy host must be
+            // forgettable too — matching legacy records
+            // (strong identity, above) delete with it, and
+            // a known-UUID host takes its legacy duplicates
+            // with it so they cannot resurface.
+            if ((host.uuid.length > 0
+                    && [record.uuid isEqualToString:host.uuid])
+                || GPLegacyRecordMatchesHost(record, host)) {
                 [self->_managedObjectContext deleteObject:record];
                 deleted = YES;
             }
@@ -335,6 +437,14 @@
     }
     for (Host* host in hosts) {
         if ([tempHost.uuid isEqualToString:host.uuid]) {
+            return host;
+        }
+    }
+    // Review-23 B6: no UUID record — adopt a matching
+    // UUID-less legacy record instead of creating a second
+    // record beside it (see GPLegacyRecordMatchesHost).
+    for (Host* host in hosts) {
+        if (GPLegacyRecordMatchesHost(host, tempHost)) {
             return host;
         }
     }

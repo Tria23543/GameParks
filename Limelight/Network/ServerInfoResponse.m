@@ -42,6 +42,43 @@ static BOOL GPIsUsableReportedIP(NSString *raw, BOOL isExternal) {
 }
 #import <libxml2/libxml/xmlreader.h>
 
+// Review-22 B2 / Review-23 B2: prune stale local-address
+// candidates — entries that no longer rank as usable
+// local candidates (special-range rules tightened, junk)
+// and canonical duplicates (same IP in another textual
+// form/port/zone). Identity is canonical
+// (gpCanonicalAddressKey...), not string equality. This
+// runs whether or not the response carried a usable
+// LocalIP: pruning only inside the usable-LocalIP branch
+// left a stale list in place (burning a poll timeout per
+// entry, and merging back over fresher sightings) for
+// every host whose LocalIP was absent or unusable.
+static NSMutableArray<NSString*> *GPPrunedLocalCandidates(
+        TemporaryHost *host, NSMutableSet<NSString*> **seenKeysOut) {
+    NSMutableArray<NSString*> *ranked = [NSMutableArray array];
+    NSMutableSet<NSString*> *seenKeys = [NSMutableSet set];
+    for (NSString *candidate in host.gpLocalAddressCandidates) {
+        if ([Utils gpLocalRankForAddressPortString:candidate] < 0) {
+            continue; // stale/unusable
+        }
+        NSString *key =
+            [Utils gpCanonicalAddressKeyForAddressPortString:candidate]
+            ?: candidate;
+        if ([seenKeys containsObject:key]) {
+            continue; // canonical duplicate
+        }
+        [seenKeys addObject:key];
+        [ranked addObject:candidate];
+        if (ranked.count >= 8) {
+            break;
+        }
+    }
+    if (seenKeysOut != NULL) {
+        *seenKeysOut = seenKeys;
+    }
+    return ranked;
+}
+
 @implementation ServerInfoResponse
 @synthesize data, statusCode, statusMessage;
 
@@ -97,6 +134,19 @@ static BOOL GPIsUsableReportedIP(NSString *raw, BOOL isExternal) {
     
     // We might get an IPv4 loopback address if we're using GS IPv6 Forwarder
     NSString *lanAddr = [[self getStringTag:TAG_LOCAL_IP] trim];
+    // Review-23 B2: prune first, unconditionally (above).
+    NSMutableSet<NSString*> *seenKeys = nil;
+    NSMutableArray<NSString*> *ranked =
+        GPPrunedLocalCandidates(host, &seenKeys);
+    NSMutableSet<NSString*> *originalCandidateKeys = [NSMutableSet set];
+    for (NSString *candidate in host.gpLocalAddressCandidates) {
+        NSString *key =
+            [Utils gpCanonicalAddressKeyForAddressPortString:candidate]
+            ?: candidate;
+        if (key.length > 0) {
+            [originalCandidateKeys addObject:key];
+        }
+    }
     // Review-7: a missing/empty LocalIP fell into this branch
     // (nil hasPrefix: is NO) and stored "(null):47989" / ":47989"
     // as the local address, which every later poll then tried.
@@ -136,32 +186,9 @@ static BOOL GPIsUsableReportedIP(NSString *raw, BOOL isExternal) {
         // order as a fallback. With no proven address, the
         // reported address is inserted into the ranked
         // candidates by rank instead of jumping the queue.
-        // Review-22 B2: prune stale candidates first —
-        // entries that no longer rank as usable local
-        // candidates (special-range rules tightened, junk)
-        // and canonical duplicates (same IP in another
-        // textual form/port) used to stay in the list,
-        // outrank the fresh reported LocalIP, and burn a
-        // poll timeout each round. Identity is canonical
-        // (gpCanonicalAddressKey...), not string equality:
-        // "[0:0:0:0:0:0:0:1]:47989" and "::1" are one
-        // address, and an active address in either form
-        // proves the candidate.
-        NSMutableArray<NSString*> *ranked = [NSMutableArray array];
-        NSMutableSet<NSString*> *seenKeys = [NSMutableSet set];
-        for (NSString *candidate in host.gpLocalAddressCandidates) {
-            if ([Utils gpLocalRankForAddressPortString:candidate] < 0) {
-                continue; // stale/unusable
-            }
-            NSString *key =
-                [Utils gpCanonicalAddressKeyForAddressPortString:candidate]
-                ?: candidate;
-            if ([seenKeys containsObject:key]) {
-                continue; // canonical duplicate
-            }
-            [seenKeys addObject:key];
-            [ranked addObject:candidate];
-        }
+        // Candidates were pruned above (Review-22/23 B2);
+        // an active address in any textual form proves
+        // the canonical candidate it matches.
         NSString *activeKey = [Utils
             gpCanonicalAddressKeyForAddressPortString:host.activeAddress];
         NSString *localKey = [Utils
@@ -254,6 +281,34 @@ static BOOL GPIsUsableReportedIP(NSString *raw, BOOL isExternal) {
         }
         // provenLocal with no candidates: keep the proven
         // localAddress (and its persistence) as-is.
+    } else {
+        // Review-23 B2: LocalIP absent or unusable — the
+        // pruned candidate list still replaces the stale
+        // one, and a localAddress that was itself a pruned
+        // candidate (or was never set) falls through to
+        // the best surviving candidate. A proven
+        // localAddress (this response arrived on it) is
+        // never overwritten.
+        host.gpLocalAddressCandidates =
+            ranked.count > 0 ? [ranked copy] : nil;
+        NSString *activeKey = [Utils
+            gpCanonicalAddressKeyForAddressPortString:host.activeAddress];
+        NSString *localKey = [Utils
+            gpCanonicalAddressKeyForAddressPortString:host.localAddress];
+        BOOL provenLocal = host.activeAddress.length > 0
+            && ((activeKey != nil && [activeKey isEqualToString:localKey])
+                || [host.activeAddress isEqualToString:host.localAddress]);
+        BOOL localWasPrunedCandidate = localKey != nil
+            && [originalCandidateKeys containsObject:localKey]
+            && ![seenKeys containsObject:localKey];
+        if (!provenLocal && ranked.count > 0
+            && (host.localAddress.length == 0
+                || localWasPrunedCandidate)) {
+            host.localAddress = ranked.firstObject;
+        } else if (!provenLocal && ranked.count == 0
+                   && localWasPrunedCandidate) {
+            host.localAddress = nil;
+        }
     }
     
     // This is a Sunshine extension for WAN port remapping
