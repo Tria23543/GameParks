@@ -70,7 +70,7 @@ typedef NS_ENUM(NSInteger, OnScreenControlsLevel) {
 // opacity/size slider value. Editing works on a working
 // copy: Save persists every bucket touched, Cancel drops
 // it and the caller reloads (gpReloadPositions) to restore.
-+ (instancetype) gpPreviewControlsWithView:(UIView*)view swapABXY:(BOOL)swapABXY NS_SWIFT_NAME(gpPreviewControls(view:swapABXY:));
++ (nonnull instancetype) gpPreviewControlsWithView:(nonnull UIView*)view swapABXY:(BOOL)swapABXY NS_SWIFT_NAME(gpPreviewControls(view:swapABXY:));
 - (void) gpSetLevelRaw:(NSInteger)level;
 - (NSInteger) gpLevelRaw;
 - (void) gpBeginPositionEditing;
