@@ -159,14 +159,26 @@ static NSString* DB_NAME = @"Limelight_iOS.sqlite";
     if (_persistentStoreCoordinator != nil) {
         return _persistentStoreCoordinator;
     }
-    
-    NSError *error = nil;
-    _persistentStoreCoordinator = [[NSPersistentStoreCoordinator alloc] initWithManagedObjectModel:[self managedObjectModel]];
+
+    // Review-11 B-M1: bounded recovery. The old code dropped
+    // the database and recursed — but _persistentStoreCoordinator
+    // was already set, so the recursion returned the same
+    // store-less coordinator and the add was never retried;
+    // every fetch then failed for the life of the process.
+    // Now: at most two attempts (the second on a fresh
+    // coordinator after dropping the store file), and a
+    // second failure surfaces as nil instead of a coordinator
+    // with no store.
+    NSManagedObjectModel *model = [self managedObjectModel];
+    if (model == nil) {
+        Log(LOG_E, @"Critical database error: no managed object model");
+        return nil;
+    }
     NSDictionary *options = [NSDictionary dictionaryWithObjectsAndKeys:
                              [NSNumber numberWithBool:YES], NSMigratePersistentStoresAutomaticallyOption,
                              [NSNumber numberWithBool:YES], NSInferMappingModelAutomaticallyOption, nil];
     NSString* storeType;
-    
+
 #if TARGET_OS_TV
     // Use a binary store for tvOS since we will need exclusive access to the file
     // to serialize into NSUserDefaults.
@@ -174,22 +186,31 @@ static NSString* DB_NAME = @"Limelight_iOS.sqlite";
 #else
     storeType = NSSQLiteStoreType;
 #endif
-    
-    // We must ensure the persistent store is ready to opened
-    [self preparePersistentStore];
-    
-    if (![_persistentStoreCoordinator addPersistentStoreWithType:storeType configuration:nil URL:[self getStoreURL] options:options error:&error]) {
-        // Log the error
+
+    for (int attempt = 0; attempt < 2; attempt++) {
+        NSPersistentStoreCoordinator *coordinator =
+            [[NSPersistentStoreCoordinator alloc] initWithManagedObjectModel:model];
+
+        // We must ensure the persistent store is ready to opened
+        [self preparePersistentStore];
+
+        NSError *error = nil;
+        if ([coordinator addPersistentStoreWithType:storeType configuration:nil URL:[self getStoreURL] options:options error:&error]) {
+            _persistentStoreCoordinator = coordinator;
+            return _persistentStoreCoordinator;
+        }
+
         Log(LOG_E, @"Critical database error: %@, %@", error, [error userInfo]);
-        
-        // Drop the database
-        [self dropDatabase];
-        
-        // Try again
-        return [self persistentStoreCoordinator];
+        if (attempt == 0) {
+            // Drop the database and retry once on a fresh
+            // coordinator (the ivar stays nil until an add
+            // actually succeeds).
+            [self dropDatabase];
+        }
     }
-    
-    return _persistentStoreCoordinator;
+
+    Log(LOG_E, @"Critical database error: persistent store could not be opened after retry");
+    return nil;
 }
 
 #pragma mark - Application's Documents directory

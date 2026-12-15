@@ -13,6 +13,8 @@
 
 @implementation AppListResponse {
     NSMutableSet* _appList;
+    // Review-11 B-L9: ids already seen in this response.
+    NSMutableSet* _seenAppIds;
 }
 @synthesize data, statusCode, statusMessage;
 
@@ -25,6 +27,7 @@ static const char* TAG_APP_INSTALL_PATH = "AppInstallPath";
 - (void)populateWithData:(NSData *)xml {
     self.data = xml;
     _appList = [[NSMutableSet alloc] init];
+    _seenAppIds = [[NSMutableSet alloc] init]; // Review-11 B-L9
     [self parseData];
 }
 
@@ -99,7 +102,13 @@ static const char* TAG_APP_INSTALL_PATH = "AppInstallPath";
 
                 appInfoNode = appInfoNode->next;
             }
-            if (appId != nil) {
+            // Review-11 B-L9: dedupe by id (first wins). The
+            // set could not: TemporaryApp equality keys on
+            // host UUID + id and host is unset here, so
+            // duplicate ids from the server both landed and
+            // showed as two entries for one game.
+            if (appId.length > 0 && ![_seenAppIds containsObject:appId]) {
+                [_seenAppIds addObject:appId];
                 TemporaryApp* app = [[TemporaryApp alloc] init];
                 app.name = appName;
                 app.id = appId;

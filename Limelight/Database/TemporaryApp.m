@@ -14,7 +14,7 @@
     self = [self init];
     
     self.id = app.id;
-    self.name = app.name;
+    self.name = app.name ?: @""; // Review-11 B-L3
     self.hdrSupported = app.hdrSupported;
     self.hidden = app.hidden;
     self.host = tempHost;
@@ -31,7 +31,8 @@
 }
 
 - (NSComparisonResult)compareName:(TemporaryApp *)other {
-    return [self.name caseInsensitiveCompare:other.name];
+    // Review-11 B-L3: nil-coalesce both sides (compare:nil raises).
+    return [(self.name ?: @"") caseInsensitiveCompare:(other.name ?: @"")];
 }
 
 - (NSUInteger)hash {

@@ -231,6 +231,17 @@ static const int REFERENCE_HEIGHT = 720;
 }
 
 - (void)touchesCancelled:(NSSet *)touches withEvent:(UIEvent *)event {
+    // Review-11 A-L7: a cancelled finger poisons the tap. One
+    // of two fingers cancelling left the survivor unmoved with
+    // peakTouchCount 2, so its lift fired the two-finger
+    // right-click for a gesture the system had interrupted.
+    // Suppress any tap from this gesture (also stops the
+    // survivor drag-timer re-arm below, which keys off
+    // !touchMoved); a live drag is unaffected — it already
+    // has touchMoved set and releases on the survivor's lift.
+    if (touches.count > 0) {
+        touchMoved = true;
+    }
     [_gpActiveMouseTouches minusSet:touches];
     if ([_gpActiveMouseTouches count] == 0) {
         // Review-9 A-L4: release the drag only when no mouse

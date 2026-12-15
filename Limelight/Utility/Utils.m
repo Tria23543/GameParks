@@ -135,11 +135,30 @@ NSString *const deviceName = @"roth";
     if (![self parseAddressPortString:addressPort address:&addressRange port:&portRange] || portRange.location == NSNotFound) {
         return 47989;
     }
-    
-    return [[addressPort substringWithRange:portRange] integerValue];
+
+    // Review-11 B-L8: validate the whole port string and its
+    // range — "99999" truncated to a wrong port, "0"/"-1"/
+    // "abc" became 0/65535, all silently polled forever.
+    NSString *portString = [addressPort substringWithRange:portRange];
+    NSScanner *scanner = [NSScanner scannerWithString:portString];
+    NSInteger port = 0;
+    if (![scanner scanInteger:&port] || ![scanner isAtEnd]
+        || port < 1 || port > 65535) {
+        return 47989;
+    }
+    return (unsigned short)port;
 }
 
 + (NSString*) addressAndPortToAddressPortString:(NSString*)address port:(unsigned short)port {
+    // Review-11 B-L4: no address, no string — formatting nil
+    // produced the literal "(null):47989".
+    if (address.length == 0) {
+        return nil;
+    }
+    // Review-11 B-L8: port 0 is never a real host port.
+    if (port == 0) {
+        port = 47989;
+    }
     if ([address containsString:@":"]) {
         // IPv6 addresses require escaping
         return [NSString stringWithFormat:@"[%@]:%u", address, port];

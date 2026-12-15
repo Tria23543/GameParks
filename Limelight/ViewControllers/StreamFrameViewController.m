@@ -343,8 +343,24 @@
     // backgrounding, the inactivity timer and connection failures
     // still disconnect only, leaving the session resumable.
     [[GPSessionController sharedController] endSessionForConfig:self.streamConfig];
+    // Review-11 B-L10: if the launch HTTP is still in flight,
+    // the quit above can fire before the game starts; make
+    // the manager quit it if the launch then succeeds.
+    [self gpStopStreamAndQuitApp];
 
     [self returnToMainFrame];
+}
+
+// Review-11 B-L10: capture the launch generation now; the
+// manager's stopped-launch quit runs only while no relaunch
+// has bumped it.
+- (void)gpStopStreamAndQuitApp {
+    GPSessionController *session = [GPSessionController sharedController];
+    NSUInteger generation = session.currentLaunchGeneration;
+    _streamMan.gpQuitGuardBlock = ^BOOL{
+        return session.currentLaunchGeneration == generation;
+    };
+    [_streamMan stopStreamAndQuitApp];
 }
 
 #if !TARGET_OS_TV
@@ -829,6 +845,7 @@
     // GameParks v2.16: the edge swipe is the same deliberate exit as
     // the End Stream button, so it ends the host session too.
     [[GPSessionController sharedController] endSessionForConfig:self.streamConfig];
+    [self gpStopStreamAndQuitApp]; // Review-11 B-L10
 
     [self returnToMainFrame];
 }

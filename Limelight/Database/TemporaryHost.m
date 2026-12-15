@@ -29,13 +29,21 @@
     self.localAddress = host.localAddress;
     self.ipv6Address = host.ipv6Address;
     self.mac = host.mac;
-    self.name = host.name;
+    self.name = host.name ?: @""; // Review-11 B-L3: name is non-null to Swift
     self.uuid = host.uuid;
     self.serverCodecModeSupport = host.serverCodecModeSupport;
     self.serverCert = host.serverCert;
     
     // Older clients stored a non-URL-escaped IPv6 string. Try to detect that and fix it up.
-    if (![self.ipv6Address containsString:@"["]) {
+    // Review-11 B-L4: only a non-empty value — nil fell into
+    // this branch (![nil containsString:] is YES) and became
+    // the literal "(null):47989", which was then persisted
+    // and polled forever. Scrub that stored form too.
+    if ([self.ipv6Address isEqualToString:@"(null):47989"]
+        || [self.ipv6Address isEqualToString:@":47989"]) {
+        self.ipv6Address = nil;
+    }
+    else if (self.ipv6Address.length > 0 && ![self.ipv6Address containsString:@"["]) {
         self.ipv6Address = [Utils addressAndPortToAddressPortString:self.ipv6Address port:47989];
     }
     
@@ -76,14 +84,22 @@
     if (self.serverCert != nil) {
         parentHost.serverCert = self.serverCert;
     }
-    parentHost.name = self.name;
-    parentHost.uuid = self.uuid;
+    // Review-11 B-L2/L3: never overwrite a stored identity
+    // with nil/empty.
+    if (self.name.length > 0) {
+        parentHost.name = self.name;
+    }
+    if (self.uuid.length > 0) {
+        parentHost.uuid = self.uuid;
+    }
     parentHost.serverCodecModeSupport = self.serverCodecModeSupport;
     parentHost.pairState = [NSNumber numberWithInt:self.pairState];
 }
 
 - (NSComparisonResult)compareName:(TemporaryHost *)other {
-    return [self.name caseInsensitiveCompare:other.name];
+    // Review-11 B-L3: caseInsensitiveCompare:nil raises —
+    // a stored host with no name crashed every sort.
+    return [(self.name ?: @"") caseInsensitiveCompare:(other.name ?: @"")];
 }
 
 - (NSUInteger)hash {
@@ -99,7 +115,10 @@
         return NO;
     }
     
-    return [self.uuid isEqualToString:((Host*)object).uuid];
+    // Review-11 B-L2: equality needs a non-empty UUID on both
+    // sides — two UUID-less hosts are not the same host.
+    NSString *otherUUID = ((TemporaryHost*)object).uuid;
+    return self.uuid.length > 0 && [self.uuid isEqualToString:otherUUID];
 }
 
 @end

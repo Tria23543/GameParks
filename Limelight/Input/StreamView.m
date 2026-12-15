@@ -81,6 +81,17 @@ static void gpSendModifierKeys(char modifier, int action) {
     
     UIResponder* touchHandler;
 
+    // Review-11 A-L5: pencil touches classified at Began.
+    // Classification used to be re-derived every phase from
+    // the host pen flag / send result, so a flag flip (or a
+    // transient unsupported result) mid-touch moved the touch
+    // between the stylus path and the mouse/absolute handler:
+    // the handler that saw Began never saw Ended and its
+    // button wedged. A touch keeps its Began classification
+    // for its whole life.
+    NSMutableSet* _gpStylusTouches;
+    NSMutableSet* _gpNormalPencilTouches;
+
     // GameParks: last size seen by layoutSubviews, used to detect the
     // portrait -> landscape resize after this view is created.
     CGSize _lastLayoutSize;
@@ -380,12 +391,15 @@ static void gpSendModifierKeys(char modifier, int action) {
     return 90 - MIN(90, altitudeDegs);
 }
 
-- (BOOL)sendStylusEvent:(UITouch*)event {
+// Review-11 A-L5: force sends even if the host pen flag has
+// since cleared — used for phases after Began of a touch
+// already classified as stylus, so its UP/CANCEL always lands.
+- (BOOL)sendStylusEvent:(UITouch*)event force:(BOOL)force {
     uint8_t type;
     
     // Don't touch stylus events if the host doesn't support them. We want to pass
     // them as normal touches for legacy hosts that don't understand pen events.
-    if (!(LiGetHostFeatureFlags() & LI_FF_PEN_TOUCH_EVENTS)) {
+    if (!force && !(LiGetHostFeatureFlags() & LI_FF_PEN_TOUCH_EVENTS)) {
         return NO;
     }
     
@@ -409,11 +423,19 @@ static void gpSendModifierKeys(char modifier, int action) {
     CGPoint location = [self adjustCoordinatesForVideoArea:[event locationInView:self]];
     CGSize videoSize = [self getVideoAreaSize];
     
-    return LiSendPenEvent(type, LI_TOOL_TYPE_PEN, 0, location.x / videoSize.width, location.y / videoSize.height,
+    int gpPenResult = LiSendPenEvent(type, LI_TOOL_TYPE_PEN, 0, location.x / videoSize.width, location.y / videoSize.height,
                           (event.force / event.maximumPossibleForce) / sin(event.altitudeAngle),
                           0.0f, 0.0f,
                           [self getRotationFromAzimuthAngle:[event azimuthAngleInView:self]],
-                          [self getTiltFromAltitudeAngle:event.altitudeAngle]) != LI_ERR_UNSUPPORTED;
+                          [self getTiltFromAltitudeAngle:event.altitudeAngle]);
+    // Review-11 A-L5: a forced (post-Began) phase stays stylus
+    // whatever the host now says — reclassifying it here is
+    // exactly the wedge this prevents.
+    return force || gpPenResult != LI_ERR_UNSUPPORTED;
+}
+
+- (BOOL)sendStylusEvent:(UITouch*)event {
+    return [self sendStylusEvent:event force:NO];
 }
 
 - (void)sendStylusHoverEvent:(UIHoverGestureRecognizer*)gesture API_AVAILABLE(ios(13.0)) {
@@ -479,10 +501,61 @@ static void gpSendModifierKeys(char modifier, int action) {
 // handled as a normal touch, as before.
 - (NSSet *)gpTouchesAfterStylus:(NSSet *)touches {
     if (@available(iOS 13.4, *)) {
+        if (_gpStylusTouches == nil) {
+            _gpStylusTouches = [NSMutableSet set];
+            _gpNormalPencilTouches = [NSMutableSet set];
+        }
         NSMutableSet *remaining = [touches mutableCopy];
         for (UITouch* touch in touches) {
-            if (touch.type == UITouchTypePencil && [self sendStylusEvent:touch]) {
+            if (touch.type != UITouchTypePencil) {
+                continue;
+            }
+            // Review-11 A-L5: classify once, at Began, and
+            // remember it (see the ivar comment). Later phases
+            // follow the remembered class, never a fresh read
+            // of the host flag.
+            if (touch.phase == UITouchPhaseBegan) {
+                if ([self sendStylusEvent:touch]) {
+                    [_gpStylusTouches addObject:touch];
+                    [_gpNormalPencilTouches removeObject:touch];
+                    [remaining removeObject:touch];
+                }
+                else {
+                    [_gpNormalPencilTouches addObject:touch];
+                    [_gpStylusTouches removeObject:touch];
+                }
+            }
+            else if ([_gpStylusTouches containsObject:touch]) {
+                [self sendStylusEvent:touch force:YES];
                 [remaining removeObject:touch];
+                if (touch.phase == UITouchPhaseEnded
+                    || touch.phase == UITouchPhaseCancelled) {
+                    [_gpStylusTouches removeObject:touch];
+                }
+            }
+            else if ([_gpNormalPencilTouches containsObject:touch]) {
+                if (touch.phase == UITouchPhaseEnded
+                    || touch.phase == UITouchPhaseCancelled) {
+                    [_gpNormalPencilTouches removeObject:touch];
+                }
+                // Stays in remaining: the mouse/absolute handler
+                // that saw its Began sees every later phase.
+            }
+            else {
+                // No Began was seen for this touch (e.g. it began
+                // before this view took over): classify now and
+                // remember it for any remaining phases.
+                if ([self sendStylusEvent:touch]) {
+                    [remaining removeObject:touch];
+                    if (touch.phase != UITouchPhaseEnded
+                        && touch.phase != UITouchPhaseCancelled) {
+                        [_gpStylusTouches addObject:touch];
+                    }
+                }
+                else if (touch.phase != UITouchPhaseEnded
+                         && touch.phase != UITouchPhaseCancelled) {
+                    [_gpNormalPencilTouches addObject:touch];
+                }
             }
         }
         return remaining;
@@ -1061,6 +1134,26 @@ static void gpSendModifierKeys(char modifier, int action) {
     [keysDown removeAllObjects];
 }
 
+// Review-11 A-L3: the actual keystroke, callable inline by a
+// caller already running on the serial key queue.
+- (void)gpSendKeyEventInline:(struct KeyEvent)event {
+    // Review-11 A-L6: keycode 0 is "no mapping" (several
+    // keyCommands charset characters translate to it, as does
+    // a specialCharPressed: dict miss) — never send it, and
+    // don't press modifiers around nothing either.
+    if (event.keycode == 0) {
+        return;
+    }
+    // When we want to send a modified key (like uppercase letters) we need to send the
+    // modifier ("shift") seperately from the key itself.
+    gpSendModifierKeys(event.modifier, KEY_ACTION_DOWN);
+    // Let the host know these are not (necessarily) normalized to US English scancodes
+    LiSendKeyboardEvent2(event.keycode, KEY_ACTION_DOWN, event.modifier, SS_KBE_FLAG_NON_NORMALIZED);
+    usleep(50 * 1000);
+    LiSendKeyboardEvent2(event.keycode, KEY_ACTION_UP, event.modifier, SS_KBE_FLAG_NON_NORMALIZED);
+    gpSendModifierKeys(event.modifier, KEY_ACTION_UP);
+}
+
 - (void)onKeyboardPressed:(UITextField *)textField {
     NSString* inputText = textField.text;
     // Review-4 A-L4: serial queue + session generation (see the
@@ -1093,12 +1186,18 @@ static void gpSendModifierKeys(char modifier, int action) {
             
             // We didn't find any unknown characters, so send them all as basic key events
             for (int i = 1; i < [inputText length]; i++) {
+                // Review-11 A-L3: send inline, in this block.
+                // sendLowLevelEvent: re-dispatches onto the same
+                // serial queue, so these characters landed BEHIND
+                // the next onKeyboardPressed: block — and that
+                // block's inline backspace/UTF-8 path then jumped
+                // ahead of them, reordering multi-char input.
+                if (gpGeneration != [StreamView gpCurrentKeyGeneration]) {
+                    return;
+                }
                 struct KeyEvent event = [KeyboardSupport translateKeyEvent:[inputText characterAtIndex:i] withModifierFlags:0];
                 assert(event.keycode != 0);
-                // Carry this block's generation: re-reading the
-                // current one inside sendLowLevelEvent: would let
-                // a retired session's keys into the new one.
-                [self sendLowLevelEvent:event generation:gpGeneration];
+                [self gpSendKeyEventInline:event];
             }
         }
     });
@@ -1192,6 +1291,9 @@ static void gpSendModifierKeys(char modifier, int action) {
 }
 
 - (void)keyPressed:(UIKeyCommand *)cmd {
+    if ([cmd input].length == 0) {
+        return; // Review-11 A-L6
+    }
     struct KeyEvent event = [KeyboardSupport translateKeyEvent:[[cmd input] characterAtIndex:0] withModifierFlags:[cmd modifierFlags]];
     [self sendLowLevelEvent:event];
 }
@@ -1201,18 +1303,15 @@ static void gpSendModifierKeys(char modifier, int action) {
 }
 
 - (void)sendLowLevelEvent:(struct KeyEvent)event generation:(NSUInteger)gpGeneration {
+    // Review-11 A-L6: skip unmapped keys before queueing.
+    if (event.keycode == 0) {
+        return;
+    }
     dispatch_async([StreamView gpKeyQueue], ^{
         if (gpGeneration != [StreamView gpCurrentKeyGeneration]) {
             return;
         }
-        // When we want to send a modified key (like uppercase letters) we need to send the
-        // modifier ("shift") seperately from the key itself.
-        gpSendModifierKeys(event.modifier, KEY_ACTION_DOWN);
-        // Let the host know these are not (necessarily) normalized to US English scancodes
-        LiSendKeyboardEvent2(event.keycode, KEY_ACTION_DOWN, event.modifier, SS_KBE_FLAG_NON_NORMALIZED);
-        usleep(50 * 1000);
-        LiSendKeyboardEvent2(event.keycode, KEY_ACTION_UP, event.modifier, SS_KBE_FLAG_NON_NORMALIZED);
-        gpSendModifierKeys(event.modifier, KEY_ACTION_UP);
+        [self gpSendKeyEventInline:event];
     });
 }
 

@@ -189,7 +189,8 @@ final class GPHostViewController: GPBaseViewController {
         // A-79: Wake is offered only when the PC is actually offline
         // — not while it is mid-handshake ("Connecting…").
         if host.state == .offline {
-            if host.mac != nil && host.mac != "00:00:00:00:00:00" {
+            // Review-11 B-L5: offer Wake only for a usable MAC.
+            if GPSessionController.shared().canWakeHost(host) {
                 let wakeButton = gpPrimaryButton("Wake PC")
                 wakeButton.addTarget(self, action: #selector(wakeTapped), for: .touchUpInside)
                 dynamicStack.addArrangedSubview(wakeButton)
@@ -314,9 +315,14 @@ final class GPHostViewController: GPBaseViewController {
     }
 
     @objc private func wakeTapped() {
-        GPSessionController.shared().wakeHost(host)
-        presentAlert(title: "Wake-up sent",
-                     message: "A wake-up packet was sent to \((host.name as String?) ?? "your PC"). Give it a few moments, then this page updates by itself when the PC answers.")
+        // Review-11 B-L5: success only when a packet was sent.
+        if GPSessionController.shared().wakeHost(host) {
+            presentAlert(title: "Wake-up sent",
+                         message: "A wake-up packet was sent to \((host.name as String?) ?? "your PC"). Give it a few moments, then this page updates by itself when the PC answers.")
+        } else {
+            presentAlert(title: "Wake isn't available",
+                         message: "This PC never reported a usable MAC address, so a wake-up packet can't be addressed to it.")
+        }
     }
 
     @objc private func reconnectTapped() {

@@ -178,6 +178,10 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
     return _pairingInProgress;
 }
 
+- (NSUInteger)currentLaunchGeneration {
+    return _gpLaunchGeneration; // Review-11 B-L10
+}
+
 #pragma mark - Setup (upstream: viewDidLoad)
 
 - (void)start {
@@ -1267,6 +1271,21 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
     });
 }
 
+/// Review-11 B-L7: the stale-write re-queue gate — only a
+/// host still in the known list, with the app active.
+- (BOOL)appAssetManagerShouldRequeueForHost:(TemporaryHost *)host {
+    if ([UIApplication sharedApplication].applicationState != UIApplicationStateActive) {
+        return NO;
+    }
+    for (TemporaryHost *known in _hosts) {
+        if (known == host
+            || (host.uuid.length > 0 && [known.uuid isEqualToString:host.uuid])) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
 - (NSString *)appListErrorForHost:(TemporaryHost *)host {
     // Review-3 B6: a nil key raises on subscript lookup.
     return host.uuid != nil ? _appListErrors[host.uuid] : nil;
@@ -1335,13 +1354,20 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
 
 #pragma mark - Host actions (upstream: hostLongClicked menu)
 
-- (void)wakeHost:(TemporaryHost *)host {
-    if (host.mac == nil || [host.mac isEqualToString:@"00:00:00:00:00:00"]) {
-        return;
+- (BOOL)canWakeHost:(TemporaryHost *)host {
+    return [WakeOnLanManager isValidMacAddress:host.mac];
+}
+
+- (BOOL)wakeHost:(TemporaryHost *)host {
+    // Review-11 B-L5: validate synchronously so the caller
+    // knows whether a wake packet will actually be sent.
+    if (![self canWakeHost:host]) {
+        return NO;
     }
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         [WakeOnLanManager wakeHost:host];
     });
+    return YES;
 }
 
 - (void)removeHost:(TemporaryHost *)host {
@@ -1354,6 +1380,11 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
         return;
     }
     [_discMan removeHostFromDiscovery:host];
+    // Review-11 B-L7: stop this host's box-art retrieval —
+    // in-flight retrievers otherwise completed after removal
+    // and their stale-write re-queue resurrected the host's
+    // art and signature.
+    [_assetManager stopRetrievingForHost:host];
     DataManager *dataMan = [[DataManager alloc] init];
     [dataMan removeHost:host];
     NSMutableArray<TemporaryHost *> *remaining = [_hosts mutableCopy];

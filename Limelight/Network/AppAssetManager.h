@@ -18,6 +18,11 @@
 // GP v2.5 (A-65): success-aware variant. When the callback implements
 // this, the retriever reports whether a file was actually written.
 - (void) receivedAssetForApp:(TemporaryApp*)app success:(BOOL)success;
+// Review-11 B-L7: gate for the stale-write re-queue — the
+// manager re-queues only while the host is still known and
+// the app is active, so a removed host / backgrounded app is
+// not resurrected by a late completion.
+- (BOOL) appAssetManagerShouldRequeueForHost:(TemporaryHost*)host;
 
 @end
 

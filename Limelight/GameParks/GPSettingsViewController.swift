@@ -323,6 +323,7 @@ final class GPSettingsViewController: GPBaseViewController {
             // A-27 completed: tap identity rides on the row's
             // dedicated hostUUID, never accessibilityIdentifier.
             row.hostUUID = knownHost.uuid
+            row.host = knownHost // Review-11 B-L2: carry the object
             row.addTarget(self, action: #selector(hostRowTapped(_:)), for: .touchUpInside)
             dynamicStack.addArrangedSubview(row)
         }
@@ -367,8 +368,16 @@ final class GPSettingsViewController: GPBaseViewController {
     }
 
     @objc private func hostRowTapped(_ sender: GPRow) {
-        guard let uuid = sender.hostUUID,
-              let host = GPSessionController.shared().hosts.first(where: { $0.uuid == uuid }) else { return }
+        // Review-11 B-L2: re-resolve by UUID only when it is
+        // non-empty (nil/empty matched the wrong host); the
+        // carried object is the identity otherwise.
+        let resolved: TemporaryHost?
+        if let uuid = sender.hostUUID, !uuid.isEmpty {
+            resolved = GPSessionController.shared().hosts.first(where: { $0.uuid == uuid }) ?? sender.host
+        } else {
+            resolved = sender.host
+        }
+        guard let host = resolved else { return }
         GPSessionController.shared().selectHost(host)
         navigationController?.pushViewController(GPHostViewController(host: host), animated: true)
     }

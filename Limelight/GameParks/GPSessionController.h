@@ -101,7 +101,11 @@ extern NSString * const GPHostInfoErrorMessageKey;
 - (nullable NSString *)appListErrorForHost:(TemporaryHost *)host;
 
 /// Upstream's Wake-on-LAN action from the host long-press menu.
-- (void)wakeHost:(TemporaryHost *)host;
+/// Review-11 B-L5: returns NO when the host's MAC is unusable
+/// (nothing was sent) — callers must not report success then.
+- (BOOL)wakeHost:(TemporaryHost *)host;
+/// Review-11 B-L5: whether Wake can be offered for this host.
+- (BOOL)canWakeHost:(TemporaryHost *)host;
 
 /// Upstream's Remove Host action: stops discovery for the host and
 /// deletes it from the database.
@@ -160,6 +164,10 @@ extern NSString * const GPHostInfoErrorMessageKey;
 /// their session closes nothing the user is playing. Fire-and-
 /// forget: the caller is leaving the stream either way.
 - (void)endSessionForConfig:(StreamConfiguration *)config;
+
+/// Review-11 B-L10: the current launch generation, for the
+/// stopped-launch quit guard (a relaunch bumps it).
+@property (nonatomic, readonly) NSUInteger currentLaunchGeneration;
 
 /// The stream view controller was pushed / popped. Discovery pauses
 /// during a stream (upstream's viewDidDisappear does this) and a

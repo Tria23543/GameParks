@@ -287,61 +287,48 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
     }
 }
 
--(void) handleSpecialCombosReleased:(Controller*)controller releasedButtons:(int)releasedButtons
+// Review-11 A-L4: derive the reported flags from the
+// physically held set every time it changes. The old
+// press/release handlers cleared whichever combo partner was
+// pressed second (and only that one), so the outcome depended
+// on press order, and releasing one partner lost the other
+// even though it was still physically held. Recomputing is
+// order-independent: while a combo is held its partners are
+// consumed, and the moment it breaks any partner still held
+// is reasserted. Caller holds @synchronized(controller).
+-(void) recomputeButtonFlags:(Controller*)controller
 {
-    if ((controller.emulatingButtonFlags & EMULATING_SELECT) && (releasedButtons & (LB_FLAG | PLAY_FLAG))) {
-        controller.lastButtonFlags &= ~BACK_FLAG;
-        controller.emulatingButtonFlags &= ~EMULATING_SELECT;
-    }
-    
-    if (controller.emulatingButtonFlags & EMULATING_SPECIAL) {
-        // If Select is emulated, we use RB+Start to emulate special, otherwise we use Start+Select
-        if (controller.supportedEmulationFlags & EMULATING_SELECT) {
-            if (releasedButtons & (RB_FLAG | PLAY_FLAG)) {
-                controller.lastButtonFlags &= ~SPECIAL_FLAG;
-                controller.emulatingButtonFlags &= ~EMULATING_SPECIAL;
-            }
-        }
-        else {
-            if (releasedButtons & (BACK_FLAG | PLAY_FLAG)) {
-                controller.lastButtonFlags &= ~SPECIAL_FLAG;
-                controller.emulatingButtonFlags &= ~EMULATING_SPECIAL;
-            }
-        }
-    }
-}
+    int flags = controller.physicalButtonFlags;
+    int emulating = 0;
 
--(void) handleSpecialCombosPressed:(Controller*)controller pressedButtons:(int)pressedButtons
-{
-    // Special button combos for select and special
-    if (controller.lastButtonFlags & PLAY_FLAG) {
-        // If LB and start are down, trigger select
-        if (controller.lastButtonFlags & LB_FLAG) {
-            if (controller.supportedEmulationFlags & EMULATING_SELECT) {
-                controller.lastButtonFlags |= BACK_FLAG;
-                controller.lastButtonFlags &= ~(pressedButtons & (PLAY_FLAG | LB_FLAG));
-                controller.emulatingButtonFlags |= EMULATING_SELECT;
+    if ((controller.supportedEmulationFlags & EMULATING_SELECT)
+        && (flags & PLAY_FLAG) && (flags & LB_FLAG)) {
+        flags |= BACK_FLAG;
+        flags &= ~(PLAY_FLAG | LB_FLAG);
+        emulating |= EMULATING_SELECT;
+    }
+
+    if ((controller.supportedEmulationFlags & EMULATING_SPECIAL)
+        && (controller.physicalButtonFlags & PLAY_FLAG)) {
+        // If Select is emulated, we use RB+Start to emulate special, otherwise we use Start+Select.
+        // The physical set decides: an emulated BACK (above)
+        // must not itself feed the Start+Select combo.
+        if (controller.supportedEmulationFlags & EMULATING_SELECT) {
+            if (controller.physicalButtonFlags & RB_FLAG) {
+                flags |= SPECIAL_FLAG;
+                flags &= ~(PLAY_FLAG | RB_FLAG);
+                emulating |= EMULATING_SPECIAL;
             }
         }
-        else if (controller.supportedEmulationFlags & EMULATING_SPECIAL) {
-            // If Select is emulated too, use RB+Start to emulate special
-            if (controller.supportedEmulationFlags & EMULATING_SELECT) {
-                if (controller.lastButtonFlags & RB_FLAG) {
-                    controller.lastButtonFlags |= SPECIAL_FLAG;
-                    controller.lastButtonFlags &= ~(pressedButtons & (PLAY_FLAG | RB_FLAG));
-                    controller.emulatingButtonFlags |= EMULATING_SPECIAL;
-                }
-            }
-            else {
-                // If Select is physical, use Start+Select to emulate special
-                if (controller.lastButtonFlags & BACK_FLAG) {
-                    controller.lastButtonFlags |= SPECIAL_FLAG;
-                    controller.lastButtonFlags &= ~(pressedButtons & (PLAY_FLAG | BACK_FLAG));
-                    controller.emulatingButtonFlags |= EMULATING_SPECIAL;
-                }
-            }
+        else if (controller.physicalButtonFlags & BACK_FLAG) {
+            flags |= SPECIAL_FLAG;
+            flags &= ~(PLAY_FLAG | BACK_FLAG);
+            emulating |= EMULATING_SPECIAL;
         }
     }
+
+    controller.lastButtonFlags = flags;
+    controller.emulatingButtonFlags = emulating;
 }
 
 // Review-4 A-L1: updateButtonFlags:flags: deleted — no callers,
@@ -351,16 +338,16 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
 -(void) setButtonFlag:(Controller*)controller flags:(int)flags
 {
     @synchronized(controller) {
-        controller.lastButtonFlags |= flags;
-        [self handleSpecialCombosPressed:controller pressedButtons:flags];
+        controller.physicalButtonFlags |= flags;
+        [self recomputeButtonFlags:controller];
     }
 }
 
 -(void) clearButtonFlag:(Controller*)controller flags:(int)flags
 {
     @synchronized(controller) {
-        controller.lastButtonFlags &= ~flags;
-        [self handleSpecialCombosReleased:controller releasedButtons:flags];
+        controller.physicalButtonFlags &= ~flags;
+        [self recomputeButtonFlags:controller];
     }
 }
 
@@ -383,6 +370,7 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
         // Handle Start+Select+L1+R1 gamepad quit combo
         if (controller.lastButtonFlags == (PLAY_FLAG | BACK_FLAG | LB_FLAG | RB_FLAG)) {
             controller.lastButtonFlags = 0;
+            controller.physicalButtonFlags = 0; // Review-11 A-L4
             exitRequested = YES;
         }
         
@@ -739,6 +727,15 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
 
 -(void) handleControllerTouchpad:(Controller*)controller touch:(GCControllerDirectionPad*)touch index:(int)index
 {
+    // Review-11 A-L1: no slot / no touchpad element / arrival
+    // not yet reported — sending touch events for a pad the
+    // host does not know (or messaging a nil controller's
+    // playerIndex 0) corrupts player 0. Returning before the
+    // context update means a touch still held when arrival
+    // lands generates its DOWN then.
+    if (controller == nil || touch == nil || !controller.reportedArrival) {
+        return;
+    }
     controller_touch_context_t context = index == 0 ? controller.primaryTouch : controller.secondaryTouch;
     
     // This magic is courtesy of SDL
@@ -1346,7 +1343,13 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
             [self registerControllerCallbacks:controller];
             
             // Report the controller arrival to the host if we're connected
-            [self reportControllerArrival:limeController];
+            // Review-11 A-L2: then send the held state — buttons/
+            // sticks pressed before arrival were accumulated but
+            // never sent, and no valueChanged fires for a state
+            // that simply stays held.
+            if ([self reportControllerArrival:limeController]) {
+                [self updateFinished:limeController];
+            }
             
             // Re-evaluate the on-screen control mode
             [self updateAutoOnScreenControlMode];
@@ -1395,6 +1398,7 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
             // merge is dropped AFTER that event, so a merged OSC's
             // live state is still what player 1 reports.
             limeController.lastButtonFlags = 0;
+            limeController.physicalButtonFlags = 0; // Review-11 A-L4
             limeController.emulatingButtonFlags = 0;
             [self updateTriggers:limeController left:0 right:0];
             [self updateLeftStick:limeController x:0 y:0];
@@ -1432,7 +1436,10 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
                 Controller* promoted = [self assignController:candidate];
                 if (promoted != nil) {
                     [self registerControllerCallbacks:candidate];
-                    [self reportControllerArrival:promoted];
+                    // Review-11 A-L2: held state after arrival (see connect).
+                    if ([self reportControllerArrival:promoted]) {
+                        [self updateFinished:promoted];
+                    }
                 }
                 break;
             }
@@ -1445,7 +1452,10 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
             // the slot), announce it so the host keeps a gamepad.
             if (self->_oscEnabled
                 && [self->_controllers objectForKey:@0] == nil) {
-                [self reportControllerArrival:self->_oscController];
+                // Review-11 A-L2: held OSC state after arrival.
+                if ([self reportControllerArrival:self->_oscController]) {
+                    [self updateFinished:self->_oscController];
+                }
             }
             
             // Notify the delegate
@@ -1511,7 +1521,12 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
     _oscController.reportedArrival = NO;
     for (Controller* controller in [_controllers allValues]) {
         controller.reportedArrival = NO;
-        [self reportControllerArrival:controller];
+        // Review-11 A-L2: state held across the (re)connect —
+        // accumulated while arrival was gated — goes out now,
+        // not whenever the user next moves something.
+        if ([self reportControllerArrival:controller]) {
+            [self updateFinished:controller];
+        }
     }
 
     // GameParks: report the on-screen controller's arrival too, so the
@@ -1525,7 +1540,10 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
     // announces if that pad disconnects.
     if (_oscEnabled && _oscController != nil
         && [_controllers objectForKey:@0] == nil) {
-        [self reportControllerArrival:_oscController];
+        // Review-11 A-L2: held OSC state after arrival.
+        if ([self reportControllerArrival:_oscController]) {
+            [self updateFinished:_oscController];
+        }
     }
 }
 
@@ -1551,6 +1569,7 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
     else if (_oscEnabled) {
         _oscEnabled = NO;
         _oscController.lastButtonFlags = 0;
+        _oscController.physicalButtonFlags = 0; // Review-11 A-L4
         _oscController.emulatingButtonFlags = 0;
         [self updateTriggers:_oscController left:0 right:0];
         [self updateLeftStick:_oscController x:0 y:0];

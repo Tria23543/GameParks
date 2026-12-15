@@ -37,7 +37,11 @@
     host.currentGame = [[self getStringTag:TAG_CURRENT_GAME] trim];
     
     NSInteger httpsPort;
-    if ([self getIntTag:TAG_HTTPS_PORT value:&httpsPort]) {
+    // Review-11 B-L8: a server-supplied port outside 1-65535
+    // truncated into a wrong port (99999 -> 34463); fall back
+    // to the default instead.
+    if ([self getIntTag:TAG_HTTPS_PORT value:&httpsPort]
+        && httpsPort >= 1 && httpsPort <= 65535) {
         host.httpsPort = (unsigned short)httpsPort;
     }
     else {
@@ -71,7 +75,10 @@
     
     // This is a Sunshine extension for WAN port remapping
     NSInteger externalHttpPort;
-    if (![self getIntTag:TAG_EXTERNAL_PORT value:&externalHttpPort]) {
+    // Review-11 B-L8: validate before it truncates into the
+    // unsigned-short port parameter below.
+    if (![self getIntTag:TAG_EXTERNAL_PORT value:&externalHttpPort]
+        || externalHttpPort < 1 || externalHttpPort > 65535) {
         // Use our active port if it's not specified
         if (host.activeAddress) {
             externalHttpPort = [Utils addressPortStringToPort:host.activeAddress];
@@ -90,7 +97,13 @@
     }
     else if (host.externalAddress) {
         // If we have an external address (via STUN) already, we still need to populate the port
-        host.externalAddress = [Utils addressAndPortToAddressPortString:[Utils addressPortStringToAddress:host.externalAddress] port:externalHttpPort];
+        // Review-11 B-L4: an unparseable stored address yields
+        // nil here — keep the old value rather than storing
+        // nil/"(null):port" over it.
+        NSString *rebuilt = [Utils addressAndPortToAddressPortString:[Utils addressPortStringToAddress:host.externalAddress] port:(unsigned short)externalHttpPort];
+        if (rebuilt != nil) {
+            host.externalAddress = rebuilt;
+        }
     }
     
     NSString *state = [[self getStringTag:TAG_STATE] trim];

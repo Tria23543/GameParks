@@ -21,6 +21,12 @@ typedef struct {
 @property (nullable, nonatomic, retain) GCController* gamepad;
 @property (nonatomic)                   int playerIndex;
 @property (nonatomic)                   int lastButtonFlags;
+// Review-11 A-L4: buttons physically held, before combo
+// emulation rewrites lastButtonFlags. Recomputing the
+// emulated state from this on every change makes combo
+// formation/release order-independent and reasserts a
+// partner still held when the combo breaks.
+@property (nonatomic)                   int physicalButtonFlags;
 @property (nonatomic)                   int emulatingButtonFlags;
 @property (nonatomic)                   int supportedEmulationFlags;
 @property (nonatomic)                   unsigned char lastLeftTrigger;

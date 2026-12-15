@@ -43,6 +43,14 @@
     // for different hosts could copy the same stored dictionary and
     // the later write lost the earlier host's signature update.
     NSObject* _signatureLock;
+    // Review-11 B-L7: stop epochs. stopRetrieving bumps the
+    // global epoch, stopRetrievingForHost: the host's. A
+    // retriever captures both at creation; its stale-write
+    // re-queue fires only if neither has moved — a stop (host
+    // removed, app backgrounded, leaving the screens) since
+    // creation means nobody wants that work restarted.
+    NSUInteger _globalStopEpoch;
+    NSMutableDictionary<NSString*, NSNumber*>* _stopEpochsByHost;
 }
 
 static const int MAX_REQUEST_COUNT = 4;
@@ -144,6 +152,7 @@ static const int MAX_REQUEST_COUNT = 4;
     _noArtAppKeys = [NSMutableDictionary dictionary];
     _artEpochsByHost = [NSMutableDictionary dictionary];
     _signatureLock = [[NSObject alloc] init];
+    _stopEpochsByHost = [NSMutableDictionary dictionary]; // Review-11 B-L7
 
     return self;
 }
@@ -356,6 +365,13 @@ static NSString * const GPBoxArtSignatureDefaultsKey = @"GPBoxArtListSignaturesV
         // cannot keep the manager — or, through it, the in-flight
         // dictionary — alive).
         NSUInteger epochAtCreation = [self artEpochForHostKey:hostKey];
+        // Review-11 B-L7: stop epochs at creation (see ivars).
+        NSUInteger globalStopEpochAtCreation;
+        NSUInteger hostStopEpochAtCreation;
+        @synchronized (_stopEpochsByHost) {
+            globalStopEpochAtCreation = _globalStopEpoch;
+            hostStopEpochAtCreation = [_stopEpochsByHost[hostKey] unsignedIntegerValue];
+        }
         retriever.artEpoch = epochAtCreation;
         __weak AppAssetManager *weakSelf = self;
         retriever.artEpochStillCurrentBlock = ^BOOL{
@@ -448,6 +464,28 @@ static NSString * const GPBoxArtSignatureDefaultsKey = @"GPBoxArtListSignaturesV
             if (finished.retrievalOutcome == AppAssetRetrievalOutcomeStaleWriteDeleted) {
                 TemporaryHost *host = finished.host;
                 dispatch_async(dispatch_get_main_queue(), ^{
+                    // Review-11 B-L7: re-queue only if no stop
+                    // landed since this retriever was created
+                    // AND the callback still knows the host
+                    // with the app active. The old unconditional
+                    // re-queue resurrected removed hosts (art +
+                    // signature re-persisted) and restarted
+                    // retrieval in the background after
+                    // stopRetrieving.
+                    BOOL stopEpochCurrent;
+                    @synchronized (manager->_stopEpochsByHost) {
+                        stopEpochCurrent =
+                            manager->_globalStopEpoch == globalStopEpochAtCreation
+                            && [manager->_stopEpochsByHost[hostKey] unsignedIntegerValue] == hostStopEpochAtCreation;
+                    }
+                    if (!stopEpochCurrent) {
+                        return;
+                    }
+                    id<AppAssetCallback> callback = manager->_callback;
+                    if ([callback respondsToSelector:@selector(appAssetManagerShouldRequeueForHost:)]
+                        && ![callback appAssetManagerShouldRequeueForHost:host]) {
+                        return;
+                    }
                     [manager retrieveAssetsFromHost:host];
                 });
             }
@@ -472,6 +510,11 @@ static NSString * const GPBoxArtSignatureDefaultsKey = @"GPBoxArtListSignaturesV
 }
 
 - (void) stopRetrieving {
+    // Review-11 B-L7: any retriever created before this stop
+    // loses its re-queue (see _globalStopEpoch).
+    @synchronized (_stopEpochsByHost) {
+        _globalStopEpoch++;
+    }
     [_opQueue cancelAllOperations];
     // GP v2.6 (B-01): cancelAllOperations alone left the cancelled
     // retrievers' keys in the in-flight set until their completion
@@ -501,6 +544,10 @@ static NSString * const GPBoxArtSignatureDefaultsKey = @"GPBoxArtListSignaturesV
         // No scoped namespace exists for a UUID-less host (C-10);
         // there is nothing of its own to cancel.
         return;
+    }
+    // Review-11 B-L7: bump the host stop epoch (see ivars).
+    @synchronized (_stopEpochsByHost) {
+        _stopEpochsByHost[host.uuid] = @([_stopEpochsByHost[host.uuid] unsignedIntegerValue] + 1);
     }
     [self cancelInFlightRetrieversForHostKey:host.uuid];
 }

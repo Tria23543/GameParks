@@ -54,6 +54,14 @@ final class GPPairingViewController: UIViewController {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     deinit {
+        // Review-11 B-L6: a sheet that leaves while its attempt
+        // is still live (terminal card shown from hostsChanged/
+        // hostInfoError, presenter dismissal) must cancel it —
+        // otherwise pairing continues behind the closed sheet.
+        if GPSessionController.shared().pairingCallbackOwner === callbackToken,
+           GPSessionController.shared().pairingInProgress {
+            GPSessionController.shared().cancelPairing()
+        }
         // Review-4 B-L4: if the sheet leaves without
         // cleanupAndDismiss (dismissed by a presenter, stack
         // reset), hand the callback slots back under the same
@@ -276,6 +284,13 @@ final class GPPairingViewController: UIViewController {
     }
 
     @objc private func closeTapped() {
+        // Review-11 B-L6: Done on a terminal card can leave a
+        // live attempt behind (the card can arrive via
+        // hostsChanged/hostInfoError while pairing still runs).
+        if ownsPairingCallbacks,
+           GPSessionController.shared().pairingInProgress {
+            GPSessionController.shared().cancelPairing()
+        }
         cleanupAndDismiss()
     }
 

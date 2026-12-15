@@ -430,11 +430,11 @@ final class GPConnectingViewController: GPBaseViewController {
             return
         }
         setStep(0, state: .active)
-        GPSessionController.shared().wakeHost(host)
+        _ = GPSessionController.shared().wakeHost(host) // Review-11 B-L5
         // A-49: an absolute deadline, not a poll count; the failure
         // copy only blames Wake-on-LAN when a wake could be sent.
         let hostName = host.name ?? "Your PC"
-        let hasUsableMAC = !(host.mac ?? "").isEmpty && host.mac != "00:00:00:00:00:00"
+        let hasUsableMAC = GPSessionController.shared().canWakeHost(host) // Review-11 B-L5
         waitForOnline(timeout: 30, onOnline: { [weak self] in
             self?.setStep(0, state: .done)
             self?.stepStart()

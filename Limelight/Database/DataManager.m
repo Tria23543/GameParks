@@ -93,11 +93,23 @@
 }
 
 - (void) updateHost:(TemporaryHost *)host {
+    // Review-11 B-L2: a nil/empty UUID is unmatchable — there
+    // is no record this host could be identified with, and
+    // persisting it created a fresh duplicate record on every
+    // update (nil never matched) or merged distinct hosts
+    // into one record (empty matched empty). Don't persist.
+    if (host.uuid.length == 0) {
+        Log(LOG_W, @"DataManager: not persisting host with no UUID: %@", host.name);
+        return;
+    }
     [_managedObjectContext performBlockAndWait:^{
         // Add a new persistent managed object if one doesn't exist
         Host* parent = [self getHostForTemporaryHost:host withHostRecords:[self fetchRecords:@"Host"]];
         if (parent == nil) {
             NSEntityDescription* entity = [NSEntityDescription entityForName:@"Host" inManagedObjectContext:self->_managedObjectContext];
+            if (entity == nil) {
+                return; // Review-11 B-M1: no store — surface, don't crash
+            }
             parent = [[Host alloc] initWithEntity:entity insertIntoManagedObjectContext:self->_managedObjectContext];
         }
         
@@ -123,6 +135,9 @@
             App* parentApp = [self getAppForTemporaryApp:app withAppRecords:appRecords];
             if (parentApp == nil) {
                 NSEntityDescription* entity = [NSEntityDescription entityForName:@"App" inManagedObjectContext:self->_managedObjectContext];
+                if (entity == nil) {
+                    continue; // Review-11 B-M1: no store
+                }
                 parentApp = [[App alloc] initWithEntity:entity insertIntoManagedObjectContext:self->_managedObjectContext];
             }
             
@@ -152,6 +167,9 @@
     if (fetchedRecords.count == 0) {
         // create a new settings object with the default values
         NSEntityDescription* entity = [NSEntityDescription entityForName:@"Settings" inManagedObjectContext:_managedObjectContext];
+        if (entity == nil) {
+            return nil; // Review-11 B-M1: no store — callers nil-message
+        }
         Settings* settings = [[Settings alloc] initWithEntity:entity insertIntoManagedObjectContext:_managedObjectContext];
         
         return settings;
@@ -206,24 +224,34 @@
 
 // Only call from within performBlockAndWait!!!
 - (Host*) getHostForTemporaryHost:(TemporaryHost*)tempHost withHostRecords:(NSArray*)hosts {
+    // Review-11 B-L2: nil/empty UUID matches nothing — not
+    // even another nil/empty record.
+    if (tempHost.uuid.length == 0) {
+        return nil;
+    }
     for (Host* host in hosts) {
         if ([tempHost.uuid isEqualToString:host.uuid]) {
             return host;
         }
     }
-    
+
     return nil;
 }
 
 // Only call from within performBlockAndWait!!!
 - (App*) getAppForTemporaryApp:(TemporaryApp*)tempApp withAppRecords:(NSArray*)apps {
+    // Review-11 B-L2: an app with no id, or on a host with no
+    // UUID, is unmatchable (empty==empty merged distinct apps).
+    if (tempApp.id.length == 0 || tempApp.host.uuid.length == 0) {
+        return nil;
+    }
     for (App* app in apps) {
         if ([app.id isEqualToString:tempApp.id] &&
             [app.host.uuid isEqualToString:tempApp.host.uuid]) {
             return app;
         }
     }
-    
+
     return nil;
 }
 
@@ -232,6 +260,9 @@
     
     NSFetchRequest* fetchRequest = [[NSFetchRequest alloc] init];
     NSEntityDescription* entity = [NSEntityDescription entityForName:entityName inManagedObjectContext:_managedObjectContext];
+    if (entity == nil) {
+        return @[]; // Review-11 B-M1: no store — empty, not a crash
+    }
     [fetchRequest setEntity:entity];
     
     NSError* error;

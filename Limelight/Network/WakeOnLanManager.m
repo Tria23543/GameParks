@@ -37,9 +37,35 @@ static const int dynamicPorts[numDynamicPorts] = {
     }
 }
 
-+ (void) wakeHost:(TemporaryHost*)host {
++ (BOOL) isValidMacAddress:(NSString*)mac {
+    NSString *hex = [[mac stringByReplacingOccurrencesOfString:@":" withString:@""]
+                     stringByReplacingOccurrencesOfString:@"-" withString:@""];
+    hex = [hex stringByReplacingOccurrencesOfString:@"." withString:@""];
+    if (hex.length != 12) {
+        return NO;
+    }
+    NSCharacterSet *nonHex = [[NSCharacterSet characterSetWithCharactersInString:
+        @"0123456789abcdefABCDEF"] invertedSet];
+    if ([hex rangeOfCharacterFromSet:nonHex].location != NSNotFound) {
+        return NO;
+    }
+    // All-zero is "no MAC reported", not an address.
+    return [hex rangeOfCharacterFromSet:
+        [NSCharacterSet characterSetWithCharactersInString:@"123456789abcdefABCDEF"]].location != NSNotFound;
+}
+
++ (BOOL) wakeHost:(TemporaryHost*)host {
+    // Review-11 B-L5: validate first; success is only
+    // reported for a packet that could actually wake.
+    if (![WakeOnLanManager isValidMacAddress:host.mac]) {
+        Log(LOG_W, @"WOL: unusable MAC address: %@", host.mac);
+        return NO;
+    }
     NSData* wolPayload = [WakeOnLanManager createPayload:host];
-    
+    if (wolPayload.length != 102) {
+        return NO;
+    }
+
     for (int i = 0; i < 5; i++) {
         NSString* address;
         struct addrinfo hints, *res, *curr;
@@ -122,6 +148,7 @@ static const int dynamicPorts[numDynamicPorts] = {
         }
         freeaddrinfo(res);
     }
+    return YES;
 }
 
 + (NSData*) createPayload:(TemporaryHost*)host {
@@ -143,7 +170,11 @@ static const int dynamicPorts[numDynamicPorts] = {
 }
 
 + (NSData*) macStringToBytes:(NSString*)mac {
-    NSString* macString = [mac stringByReplacingOccurrencesOfString:@":" withString:@""];
+    // Review-11 B-L5: strip every separator the validator
+    // accepts, so the payload bytes match the validated MAC.
+    NSString* macString = [[mac stringByReplacingOccurrencesOfString:@":" withString:@""]
+                           stringByReplacingOccurrencesOfString:@"-" withString:@""];
+    macString = [macString stringByReplacingOccurrencesOfString:@"." withString:@""];
     Log(LOG_D, @"MAC: %@", macString);
     return [Utils hexToBytes:macString];
 }

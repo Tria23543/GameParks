@@ -463,6 +463,12 @@ final class GPRow: GPGuardedControl {
     /// (Settings host rows) — identity never rides on
     /// accessibilityIdentifier.
     var hostUUID: String?
+    /// Review-11 B-L2: the host object itself, carried on the
+    /// row. A nil/empty UUID cannot identify a host (the tap
+    /// lookup matched the first nil/empty-UUID host), so the
+    /// row carries the object and only re-resolves by UUID
+    /// when the UUID is usable.
+    var host: TemporaryHost?
 
     /// A-27: spoken label/value from the visible title, subtitle
     /// and value.

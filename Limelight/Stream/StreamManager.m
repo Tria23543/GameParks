@@ -19,6 +19,10 @@
 
 #include <Limelight.h>
 
+@interface StreamManager ()
+- (void) gpQuitAppAfterStoppedLaunch:(HttpManager*)hMan; // Review-11 B-L10
+@end
+
 @implementation StreamManager {
     StreamConfiguration* _config;
 
@@ -35,6 +39,9 @@
     // flag the launch continued and started an invisible stream
     // after the user had already left.
     BOOL _gpStopped;
+    // Review-11 B-L10: quit the app if a launch/resume that
+    // was in flight at stop time then succeeds.
+    BOOL _gpQuitOnLaunchSuccess;
 }
 
 - (BOOL)gpIsStopped {
@@ -128,7 +135,26 @@
     
     // Populate RTSP session URL from launch/resume response
     _config.rtspSessionUrl = sessionUrl;
-    
+
+    // Review-11 B-L10: End Stream landed while the launch/
+    // resume HTTP was in flight and it has now succeeded —
+    // the game is running on the host for a stream nobody is
+    // watching, and the delayed end-session quit already
+    // fired (too early) or will find this same session.
+    // Quit it here, where success is known, unless a relaunch
+    // superseded this exit (guard block).
+    BOOL gpShouldQuit;
+    @synchronized (self) {
+        gpShouldQuit = _gpStopped && _gpQuitOnLaunchSuccess;
+    }
+    if (gpShouldQuit) {
+        [self gpQuitAppAfterStoppedLaunch:hMan];
+        return;
+    }
+    if ([self gpIsStopped]) {
+        return;
+    }
+
     // Initializing the renderer must be done on the main thread
     dispatch_async(dispatch_get_main_queue(), ^{
         // Review-5: stopped while the launch HTTP ran — never
@@ -140,14 +166,27 @@
         // left a window where stopStream saw no connection to
         // terminate and this block then started an invisible
         // stream.
+        // Review-11 B-L10: the same atomic check decides the
+        // stopped-launch quit, so an End Stream landing at any
+        // point before connection creation still quits the
+        // game the launch started (off the main queue —
+        // synchronous HTTP).
+        BOOL gpQuitAfterStop = NO;
         @synchronized (self) {
             if (self->_gpStopped) {
-                return;
+                gpQuitAfterStop = self->_gpQuitOnLaunchSuccess;
             }
-            VideoDecoderRenderer* renderer = [[VideoDecoderRenderer alloc] initWithView:self->_renderView callbacks:self->_callbacks streamAspectRatio:(float)self->_config.width / (float)self->_config.height useFramePacing:self->_config.useFramePacing];
-            self->_connection = [[Connection alloc] initWithConfig:self->_config renderer:renderer connectionCallbacks:self->_callbacks];
-            NSOperationQueue* opQueue = [[NSOperationQueue alloc] init];
-            [opQueue addOperation:self->_connection];
+            else {
+                VideoDecoderRenderer* renderer = [[VideoDecoderRenderer alloc] initWithView:self->_renderView callbacks:self->_callbacks streamAspectRatio:(float)self->_config.width / (float)self->_config.height useFramePacing:self->_config.useFramePacing];
+                self->_connection = [[Connection alloc] initWithConfig:self->_config renderer:renderer connectionCallbacks:self->_callbacks];
+                NSOperationQueue* opQueue = [[NSOperationQueue alloc] init];
+                [opQueue addOperation:self->_connection];
+            }
+        }
+        if (gpQuitAfterStop) {
+            dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+                [self gpQuitAppAfterStoppedLaunch:hMan];
+            });
         }
     });
 }
@@ -160,6 +199,31 @@
         connection = _connection;
     }
     [connection terminate];
+}
+
+// Review-11 B-L10: see the header.
+- (void) stopStreamAndQuitApp
+{
+    @synchronized (self) {
+        _gpQuitOnLaunchSuccess = YES;
+    }
+    [self stopStream];
+}
+
+// Review-11 B-L10: send the quit for a launch/resume that
+// succeeded after End Stream. Runs on a background thread
+// (the manager's operation thread or a global queue).
+- (void) gpQuitAppAfterStoppedLaunch:(HttpManager*)hMan
+{
+    if (_gpQuitGuardBlock != nil && !_gpQuitGuardBlock()) {
+        Log(LOG_I, @"GameParks: stopped-launch quit superseded by a relaunch; not quitting");
+        return;
+    }
+    Log(LOG_I, @"GameParks: launch succeeded after End Stream; quitting the app on the host");
+    HttpResponse* quitResp = [[HttpResponse alloc] init];
+    [hMan executeRequestSynchronously:[HttpRequest requestForResponse:quitResp
+                                                       withUrlRequest:[hMan newQuitAppRequest]]];
+    Log(LOG_I, @"GameParks: stopped-launch quit %@", [quitResp isStatusOk] ? @"succeeded" : @"did not complete");
 }
 
 - (BOOL) launchApp:(HttpManager*)hMan receiveSessionUrl:(NSString**)sessionUrl {
