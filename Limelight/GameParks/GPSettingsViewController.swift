@@ -78,9 +78,24 @@ enum GPSettingsStore {
 
     /// "AV1 (unsupported here)" — never claim a codec the
     /// engine will silently replace with HEVC/H.264.
-    static func codecSummary(pref: UInt32) -> String {
-        if pref == 3 && !av1Supported { return "Auto (AV1 unsupported)" }
-        return codecName(pref)
+    /// Round-31: HDR is the other silent replacement — with
+    /// HDR on, the stream config adds HEVC (and Main10)
+    /// whatever codec was forced, so a forced H.264 does
+    /// not stay H.264. Disclose that here instead of
+    /// summarising the stored pref as if it were the
+    /// negotiated codec.
+    static func codecSummary(pref: UInt32, hdrEnabled: Bool = false) -> String {
+        if pref == 3 && !av1Supported {
+            return hdrEnabled ? "H.265 for HDR (AV1 unsupported)"
+                : "Auto (AV1 unsupported)"
+        }
+        guard hdrEnabled else { return codecName(pref) }
+        switch pref {
+        case 1: return "H.265 (HDR overrides H.264)"
+        case 2: return "H.265 (HDR)"
+        case 3: return "AV1 (HDR)"
+        default: return "Auto (H.265 for HDR)"
+        }
     }
 
     /// "120 fps (60 on this display)" when clamped.
@@ -142,10 +157,19 @@ enum GPSettingsStore {
         let expectHeight = sizeOk ? wantHeight : 1080
         let expectBitrate = wantBitrate <= 0 ? 20000 : min(max(wantBitrate, 1000), 200000)
         let expectFps = wantFps <= 0 ? 60 : min(max(wantFps, 1), 240)
+        // Round-31: codec and audio were written but never
+        // verified — a save that dropped either still
+        // reported success (and Apply restarted on it).
+        // Expectations mirror DataManager's save clamps:
+        // codec > 3 stores as Auto, audio steps to 8/6/2.
+        let expectCodec: UInt32 = wantCodec > 3 ? 0 : wantCodec
+        let expectAudio = wantAudio >= 8 ? 8 : (wantAudio >= 6 ? 6 : 2)
         let verified = after.width?.intValue == expectWidth
             && after.height?.intValue == expectHeight
             && after.bitrate?.intValue == expectBitrate
             && after.framerate?.intValue == expectFps
+            && codecPref(of: after) == expectCodec
+            && after.audioConfig?.intValue == expectAudio
             && (statsOverlay == nil || after.statsOverlay == statsOverlay)
             && (optimizeGames == nil || after.optimizeGames == optimizeGames)
             && (onscreenControls == nil
@@ -310,7 +334,7 @@ final class GPSettingsViewController: GPBaseViewController {
         let session = GPSessionController.shared()
         let host = gpCurrentHost() // Review-14 membership
         let subtitle = host != nil && host!.pairState == .paired
-            ? "GameParks · paired to \(host!.name ?? "your PC")"
+            ? "GameParks · paired to \(host!.gpDisplayName(fallback: "your PC"))"
             : "GameParks"
         let header = makeHeader(title: "Settings", subtitle: subtitle)
         headerView = header
@@ -346,7 +370,7 @@ final class GPSettingsViewController: GPBaseViewController {
              resolutionText),
             ("Bitrate", "Higher = sharper picture", gpFormatBitrate(cur?.bitrate?.intValue ?? 20000)),
             ("Codec", "Auto recommended",
-             GPSettingsStore.codecSummary(pref: cur != nil ? GPSettingsStore.codecPref(of: cur!) : 0)),
+             GPSettingsStore.codecSummary(pref: cur != nil ? GPSettingsStore.codecPref(of: cur!) : 0, hdrEnabled: cur?.enableHdr ?? false)),
             ("Frame rate", nil, GPSettingsStore.fpsSummary(stored: cur?.framerate?.intValue ?? 60)),
         ]
         for (title, subtitle, value) in rows {
@@ -365,11 +389,17 @@ final class GPSettingsViewController: GPBaseViewController {
         // next to the stream summary they belong to.
         let hdrRow = GPSwitchRow()
         hdrRow.titleLabel.text = "HDR"
+        // Round-31: disclose the codec override at the switch
+        // itself, not only in the Codec summary above.
         hdrRow.subtitle = GPSettingsStore.hdrDisplaySupported
-            ? "HDR10 picture, when the game and PC support it"
-            : "This display can't show HDR10 — streams stay SDR"
+            ? "HDR10 picture when the game and PC support it — uses H.265/AV1, overriding a forced H.264 codec"
+            : "This display can't show HDR10 — streams stay SDR, and HDR still adds H.265 over a forced H.264 codec"
         hdrRow.isOn = cur?.enableHdr ?? false
-        hdrRow.onToggle = { isOn in GPSettingsStore.save(enableHdr: isOn) }
+        hdrRow.onToggle = { [weak self] isOn in
+            GPSettingsStore.save(enableHdr: isOn)
+            // The Codec summary above changes with HDR.
+            self?.performContentRebuild()
+        }
         dynamicStack.addArrangedSubview(hdrRow)
 
         let audioOnPCRow = GPSwitchRow()
@@ -408,7 +438,7 @@ final class GPSettingsViewController: GPBaseViewController {
         oscRow.titleLabel.text = "On-screen controls"
         oscRow.subtitle = Self.oscSubtitle(level: oscLevel)
         oscRow.isOn = oscLevel != 0
-        oscRow.onToggle = { isOn in
+        oscRow.onToggle = { [weak self] isOn in
             if isOn {
                 let stored = UserDefaults.standard.integer(forKey: "GPOscPreviousLevel")
                 // Review-12 B-L14: clamp a corrupt/exotic stash.
@@ -420,6 +450,11 @@ final class GPSettingsViewController: GPBaseViewController {
                 }
                 GPSettingsStore.save(onscreenControls: 0)
             }
+            // Round-31: the subtitle (Off/Auto/Simple/Full)
+            // and the level segment below were built from
+            // the pre-toggle level and stayed stale — the
+            // segment handler rebuilt, this switch didn't.
+            self?.performContentRebuild()
         }
         dynamicStack.addArrangedSubview(oscRow)
 
@@ -446,8 +481,13 @@ final class GPSettingsViewController: GPBaseViewController {
                 font: GPFont.body(13), color: GPColor.textSecondary, lines: 0))
             oscRow.alpha = 0.55
             oscRow.isUserInteractionEnabled = false
+            // Round-31: VoiceOver must hear these as disabled,
+            // not as ordinary buttons that do nothing.
+            oscRow.isEnabled = false
+            oscRow.accessibilityTraits.insert(.notEnabled)
             oscLevelControl.isEnabled = false
             oscLevelControl.alpha = 0.55
+            oscLevelControl.accessibilityTraits.insert(.notEnabled)
         }
 
         // Round-30: the remaining legacy control switches.
@@ -502,7 +542,7 @@ final class GPSettingsViewController: GPBaseViewController {
         dynamicStack.addArrangedSubview(gpSectionHeader("Hosts"))
         for knownHost in session.hosts {
             let row = GPRow()
-            row.titleLabel.text = knownHost.name
+            row.titleLabel.text = knownHost.gpDisplayName()
             let ping = session.lastPingMs(for: knownHost)
             switch (knownHost.state, knownHost.pairState) {
             case (.online, .paired):
@@ -731,6 +771,16 @@ final class GPStreamSettingsViewController: GPBaseViewController {
                     : "AV1 isn't supported on this phone.",
                 font: GPFont.body(13), color: GPColor.textSecondary, lines: 0))
         }
+        // Round-31: HDR adds H.265/Main10 to the stream
+        // config whatever codec is forced here — say so at
+        // the codec control, especially for forced H.264.
+        if cur?.enableHdr ?? false {
+            dynamicStack.addArrangedSubview(gpLabel(
+                codecPref == 1
+                    ? "HDR is on (Settings → HDR), so streams use H.265 for HDR even though H.264 is selected here. Turn HDR off to force H.264."
+                    : "HDR is on (Settings → HDR), so streams use H.265/AV1 for HDR.",
+                font: GPFont.body(13), color: GPColor.textSecondary, lines: 0))
+        }
 
         // Bitrate stepper card
         let bitrateCard = UIView()
@@ -873,6 +923,9 @@ final class GPStreamSettingsViewController: GPBaseViewController {
     @objc private func codecChanged(_ sender: UISegmentedControl) {
         guard codecPrefs.indices.contains(sender.selectedSegmentIndex) else { return }
         GPSettingsStore.save(codec: codecPrefs[sender.selectedSegmentIndex])
+        // Round-31: the AV1/HDR notes under the control
+        // depend on the selected codec.
+        performContentRebuild()
     }
 
     @objc private func bitrateChanged(_ sender: UIStepper) {
@@ -1219,6 +1272,9 @@ final class GPStreamPanelViewController: UIViewController {
             oscRow.subtitle = "Hidden — absolute touch is on (Settings → Touch mode)"
             oscRow.isOn = false
             oscRow.isUserInteractionEnabled = false
+            // Round-31: disabled for VoiceOver too.
+            oscRow.isEnabled = false
+            oscRow.accessibilityTraits.insert(.notEnabled)
             oscRow.alpha = 0.55
         } else {
             oscRow.subtitle = GPSettingsViewController.oscSubtitle(level: oscLevel)

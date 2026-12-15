@@ -40,7 +40,7 @@ import GameController
     @objc init(host: TemporaryHost) { // Review-13 B-L20
         self.host = host
         self.hostUUID = host.uuid ?? ""
-        self.hostName = host.name ?? ""
+        self.hostName = (host.name as String?) ?? ""
         self.hostMAC = host.mac
         self.hostAddresses = gpKnownAddresses(of: host)
         super.init(nibName: nil, bundle: nil)
@@ -50,7 +50,7 @@ import GameController
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        let header = makeHeader(title: host.name ?? "Your PC",
+        let header = makeHeader(title: host.gpDisplayName(fallback: "Your PC"),
                                 subtitle: "Your host", showsBack: true)
         let headerLabels = (header as? UIStackView)?.arrangedSubviews.compactMap { $0 as? UILabel } ?? []
         headerTitleLabel = headerLabels.first
@@ -96,7 +96,7 @@ import GameController
     private func resolveMembership() -> Bool {
         let hosts = GPSessionController.shared().hosts
         if let current = gpResolveHost(in: hosts, uuid: hostUUID, name: hostName,
-                                       mac: hostMAC, addresses: hostAddresses) {
+                                       mac: hostMAC, addresses: hostAddresses, original: host) {
             host = current
             hostUnavailable = false
             return true
@@ -141,7 +141,7 @@ import GameController
         // path below (the B-09 latch is not cleared for it).
         let hosts = GPSessionController.shared().hosts
         if let current = gpResolveHost(in: hosts, uuid: hostUUID, name: hostName,
-                                       mac: hostMAC, addresses: hostAddresses) {
+                                       mac: hostMAC, addresses: hostAddresses, original: host) {
             host = current
             // B-09: a successful re-resolution clears the
             // unavailable latch — if the PC came back, the page
@@ -181,7 +181,7 @@ import GameController
         let session = GPSessionController.shared()
 
         // A-76: header follows the freshest host object.
-        headerTitleLabel?.text = (host.name as String?) ?? "Your PC"
+        headerTitleLabel?.text = host.gpDisplayName(fallback: "Your PC")
 
         if hostUnavailable {
             let message = GPMessageView()
@@ -213,8 +213,11 @@ import GameController
         }
         statusCard.stack.addArrangedSubview(gpLabel(statusLine, font: GPFont.display(20, weight: .extrabold), color: GPColor.textPrimary, lines: 2))
         statusCard.stack.addArrangedSubview(gpLabel(detailLine, font: GPFont.body(13), color: GPColor.textSecondary, lines: 2))
+        // Round-31: age-gated in the session; Home only
+        // for a local connection.
         if host.state == .online, session.lastPingMs(for: host) >= 0 {
-            statusCard.stack.addArrangedSubview(gpLabel("\(session.lastPingMs(for: host)) ms", font: GPFont.body(12, weight: .semibold), color: GPColor.accent, lines: 1))
+            let pingLabel = host.gpIsLocalConnection ? "Home ping" : "Ping"
+            statusCard.stack.addArrangedSubview(gpLabel("\(pingLabel) \(session.lastPingMs(for: host)) ms", font: GPFont.body(12, weight: .semibold), color: GPColor.accent, lines: 1))
         }
         dynamicStack.addArrangedSubview(statusCard)
 
@@ -349,7 +352,7 @@ import GameController
                 dynamicStack.addArrangedSubview(gpSectionHeader("Games on this host"))
                 for app in apps {
                     let row = GPAppRow()
-                    row.configure(name: app.name ?? "",
+                    row.configure(name: app.gpDisplayName(),
                                   subtitle: GPCatalog.info(for: app).sourceTag,
                                   cover: GPCatalog.coverImage(for: app, host: host))
                     row.accessibilityIdentifier = GPCatalog.appKey(host: host, app: app)
@@ -374,7 +377,7 @@ import GameController
         // Review-11 B-L5: success only when a packet was sent.
         if GPSessionController.shared().wakeHost(host) {
             presentAlert(title: "Wake-up sent",
-                         message: "A wake-up packet was sent to \((host.name as String?) ?? "your PC"). Give it a few moments, then this page updates by itself when the PC answers.")
+                         message: "A wake-up packet was sent to \(host.gpDisplayName(fallback: "your PC")). Give it a few moments, then this page updates by itself when the PC answers.")
         } else {
             presentAlert(title: "Wake isn't available",
                          message: "This PC never reported a usable MAC address, so a wake-up packet can't be addressed to it.")
@@ -413,7 +416,7 @@ import GameController
     @objc private func removeTapped() {
         guard resolveMembership() else { return } // Review-16 M1
         let alert = UIAlertController(title: "Remove this PC?",
-                                      message: "\(host.name ?? "This PC") will be forgotten on this phone, including its pairing. You can add it again any time.",
+                                      message: "\(host.gpDisplayName(fallback: "This PC")) will be forgotten on this phone, including its pairing. You can add it again any time.",
                                       preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
         alert.addAction(UIAlertAction(title: "Remove", style: .destructive) { [weak self] _ in

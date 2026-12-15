@@ -53,6 +53,13 @@ static dispatch_queue_t gpClickQueue(void) {
     // cancels a queued press whose finger already lifted.
     NSUInteger _gpDragGeneration;
     BOOL _gpDragButtonHeld;
+    // Review-31: drag press queued behind a tap click;
+    // moves in that window accumulate here and flush
+    // after the press lands instead of moving the cursor
+    // button-up first.
+    BOOL _gpDragPressPending;
+    double _gpPendingDragDeltaX;
+    double _gpPendingDragDeltaY;
     char _gpDragModifierMask;
     char _gpGestureModifierMask; // Review-30: at gesture start
     BOOL _gpInvalidated; // Review-28: teardown is terminal
@@ -190,6 +197,9 @@ static dispatch_queue_t gpClickQueue(void) {
             return;
         }
         isDragging = true;
+        _gpDragPressPending = YES; // Review-31
+        _gpPendingDragDeltaX = 0;
+        _gpPendingDragDeltaY = 0;
         // Union of gesture-start and current: a modifier
         // held for the tap that began a double-tap-drag
         // still modifies the drag if released in between.
@@ -209,6 +219,21 @@ static dispatch_queue_t gpClickQueue(void) {
                                       source:gpModifierSource];
                 [self gpMouseButton:BUTTON_LEFT pressed:YES];
                 self->_gpDragButtonHeld = YES;
+                self->_gpDragPressPending = NO;
+                // Review-31: flush moves accumulated while
+                // the press queued, now button-down.
+                int gpMoveX = (int)MAX(-32767.0, MIN(32767.0,
+                    trunc(self->_gpPendingDragDeltaX)));
+                int gpMoveY = (int)MAX(-32767.0, MIN(32767.0,
+                    trunc(self->_gpPendingDragDeltaY)));
+                self->_gpPendingDragDeltaX = 0;
+                self->_gpPendingDragDeltaY = 0;
+                if ((gpMoveX != 0 || gpMoveY != 0)
+                    && [GPInputGate gpIsEstablished]
+                    && ![GPInputGate gpIsInputSuspended]) {
+                    LiSendMouseMoveEvent(gpMoveX, gpMoveY);
+                    [GPInputGate gpNoteRelativeCursorMove];
+                }
             }
         });
     }
@@ -220,6 +245,9 @@ static dispatch_queue_t gpClickQueue(void) {
             return;
         }
         isDragging = false;
+        _gpDragPressPending = NO; // Review-31
+        _gpPendingDragDeltaX = 0;
+        _gpPendingDragDeltaY = 0;
         _gpDragGeneration += 1; // cancel a still-queued press
         if (_gpDragButtonHeld) {
             _gpDragButtonHeld = NO;
@@ -261,6 +289,7 @@ static dispatch_queue_t gpClickQueue(void) {
     [self gpEndDrag];
     [_gpActiveMouseTouches removeAllObjects];
     peakTouchCount = 0;
+    _gpGestureModifierMask = 0; // Review-31: no inheritance
     touchMoved = true; // this gesture can never tap
 }
 
@@ -292,6 +321,7 @@ static dispatch_queue_t gpClickQueue(void) {
     [self gpEndDrag]; // Review-30
     [_gpActiveMouseTouches removeAllObjects];
     peakTouchCount = 0;
+    _gpGestureModifierMask = 0; // Review-31
 }
 
 - (void)touchesBegan:(NSSet *)touches withEvent:(UIEvent *)event {
@@ -359,19 +389,36 @@ static dispatch_queue_t gpClickQueue(void) {
                 trunc((currentLocation.y - touchLocation.y) * scaleY)));
 
             if (deltaX != 0 || deltaY != 0) {
-                if ([GPInputGate gpIsEstablished]) {
-                    LiSendMouseMoveEvent(deltaX, deltaY); // Review-14 A-F1
-                    [GPInputGate gpNoteRelativeCursorMove]; // Review-23 L1
+                BOOL gpClamped =
+                    fabs((currentLocation.x - touchLocation.x) * scaleX) > 32767.0
+                    || fabs((currentLocation.y - touchLocation.y) * scaleY) > 32767.0;
+                @synchronized (self) {
+                    if (isDragging && _gpDragPressPending) {
+                        // Review-31: press not landed yet —
+                        // accumulate, do not move button-up.
+                        _gpPendingDragDeltaX += deltaX;
+                        _gpPendingDragDeltaY += deltaY;
+                    } else if ([GPInputGate gpIsEstablished]) {
+                        LiSendMouseMoveEvent(deltaX, deltaY); // Review-14 A-F1
+                        [GPInputGate gpNoteRelativeCursorMove]; // Review-23 L1
+                    }
                 }
-                // Review-28: advance each axis only by what
-                // was actually sent. Snapping touchLocation
-                // to the finger discarded the sub-unit
-                // residual of the other axis on every
-                // diagonal move — a slow diagonal whose Y
-                // scaled to <1 per event while X reached 1
-                // never moved the cursor in Y at all.
-                touchLocation.x += deltaX / scaleX;
-                touchLocation.y += deltaY / scaleY;
+                if (gpClamped) {
+                    // Review-31: drop clamped excess beyond
+                    // the send instead of refiring it as a
+                    // jump on the next move.
+                    touchLocation = currentLocation;
+                } else {
+                    // Review-28: advance each axis only by what
+                    // was actually sent. Snapping touchLocation
+                    // to the finger discarded the sub-unit
+                    // residual of the other axis on every
+                    // diagonal move — a slow diagonal whose Y
+                    // scaled to <1 per event while X reached 1
+                    // never moved the cursor in Y at all.
+                    touchLocation.x += deltaX / scaleX;
+                    touchLocation.y += deltaY / scaleY;
+                }
                 
                 // If we've moved far enough to confirm this wasn't just human/machine error,
                 // mark it as such.
@@ -391,11 +438,16 @@ static dispatch_queue_t gpClickQueue(void) {
             // Snapping it to the midpoint below discarded
             // the sub-unit remainder every event, so a slow
             // two-finger scroll (<0.1 pt/event) never moved.
+            double gpRawScroll = (avgLocation.y - touchLocation.y) * 10;
             double scrollUnits = MAX(-32767.0, MIN(32767.0,
-                trunc((avgLocation.y - touchLocation.y) * 10)));
+                trunc(gpRawScroll)));
             if (scrollUnits != 0) {
                 LiSendHighResScrollEvent((short)scrollUnits); // Review-14 A-F1
-                touchLocation.y += scrollUnits / 10;
+                // Review-31: clamped excess dropped, not
+                // stranded to refire on the next move.
+                touchLocation.y = fabs(gpRawScroll) > 32767.0
+                    ? avgLocation.y
+                    : touchLocation.y + scrollUnits / 10;
             }
             touchLocation.x = avgLocation.x;
         } else {
@@ -423,7 +475,7 @@ static dispatch_queue_t gpClickQueue(void) {
     // in-progress drag and fired the two-finger right-click
     // when the SECOND finger lifted, leaving the first finger
     // down with no drag and a stray click.
-    NSMutableSet *remainingTouches = [NSMutableSet setWithSet:_gpActiveMouseTouches ?: @[]];
+    NSMutableSet *remainingTouches = [NSMutableSet setWithSet:_gpActiveMouseTouches ?: [NSSet set]];
     [remainingTouches minusSet:touches];
     if ([remainingTouches count] > 0) {
         if ([remainingTouches count] == 2) {

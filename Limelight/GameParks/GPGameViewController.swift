@@ -58,7 +58,7 @@ final class GPGameViewController: GPBaseViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         let info = GPCatalog.info(for: app)
-        let header = makeHeader(title: app.name ?? "Game",
+        let header = makeHeader(title: app.gpDisplayName(),
                                 subtitle: info.detailLine ?? info.sourceTag,
                                 showsBack: true)
         let headerLabels = (header as? UIStackView)?.arrangedSubviews.compactMap { $0 as? UILabel } ?? []
@@ -85,7 +85,7 @@ final class GPGameViewController: GPBaseViewController {
         // nothing ever refreshed it from this page.
         let hosts = GPSessionController.shared().hosts
         if let current = gpResolveHost(in: hosts, uuid: hostUUID, name: hostName,
-                                       mac: hostMAC, addresses: hostAddresses) {
+                                       mac: hostMAC, addresses: hostAddresses, original: host) {
             host = current
             GPSessionController.shared().activateHost(
                 current, userInitiated: false, skipFastPath: false, mayPair: false)
@@ -132,7 +132,7 @@ final class GPGameViewController: GPBaseViewController {
         // result is no substitution, i.e. exactly the no-match
         // path below (the B-09 latch is not cleared for it).
         guard let currentHost = gpResolveHost(in: hosts, uuid: hostUUID, name: hostName,
-                                              mac: hostMAC, addresses: hostAddresses) else {
+                                              mac: hostMAC, addresses: hostAddresses, original: host) else {
             markUnavailable()
             return
         }
@@ -193,7 +193,7 @@ final class GPGameViewController: GPBaseViewController {
         let key = GPCatalog.appKey(host: host, app: app)
 
         // A-76: header follows the freshest app/host objects.
-        headerTitleLabel?.text = app.name ?? "Game"
+        headerTitleLabel?.text = app.gpDisplayName()
         headerSubtitleLabel?.text = info.detailLine ?? info.sourceTag
 
         if appUnavailable {
@@ -226,7 +226,7 @@ final class GPGameViewController: GPBaseViewController {
                 imageView.trailingAnchor.constraint(equalTo: banner.trailingAnchor),
             ])
         } else {
-            let tile = gpLabel(app.name, font: GPFont.display(24, weight: .extrabold), color: GPColor.textPrimary, lines: 3)
+            let tile = gpLabel(app.gpDisplayName(), font: GPFont.display(24, weight: .extrabold), color: GPColor.textPrimary, lines: 3)
             tile.textAlignment = .center
             tile.translatesAutoresizingMaskIntoConstraints = false
             banner.addSubview(tile)
@@ -243,7 +243,7 @@ final class GPGameViewController: GPBaseViewController {
         if host.state == .unknown {
             let message = GPMessageView()
             message.configure(title: "Checking this PC…",
-                              message: "GameParks is checking whether \(host.name ?? "your PC") is online. This page updates by itself.",
+                              message: "GameParks is checking whether \(host.gpDisplayName(fallback: "your PC")) is online. This page updates by itself.",
                               actionTitle: "Check again")
             message.actionButton.addTarget(self, action: #selector(checkAgainTapped), for: .touchUpInside)
             dynamicStack.addArrangedSubview(message)
@@ -257,20 +257,20 @@ final class GPGameViewController: GPBaseViewController {
         } else if host.pairState != .paired {
             let message = GPMessageView()
             message.configure(title: "Pair with your PC first",
-                              message: "This game lives on \(host.name ?? "your PC"), and this phone isn't paired with it yet. Pair once — one PIN — and you can play.",
+                              message: "This game lives on \(host.gpDisplayName(fallback: "your PC")), and this phone isn't paired with it yet. Pair once — one PIN — and you can play.",
                               actionTitle: "Go to the PC page")
             message.actionButton.addTarget(self, action: #selector(openHostPage), for: .touchUpInside)
             dynamicStack.addArrangedSubview(message)
         } else {
             let running = session.runningApp(for: host)
-            let playButton = gpPrimaryButton(isThisApp(running) ? "Resume on \(host.name ?? "your PC")" : "Play on \(host.name ?? "your PC")")
+            let playButton = gpPrimaryButton(isThisApp(running) ? "Resume on \(host.gpDisplayName(fallback: "your PC"))" : "Play on \(host.gpDisplayName(fallback: "your PC"))")
             playButton.isEnabled = !quitInFlight && !connectingInFlight // Review-4 B-M3, Review-12 B-M2
             playButton.alpha = (quitInFlight || connectingInFlight) ? 0.5 : 1.0
             self.playButton = playButton
             playButton.addTarget(self, action: #selector(playTapped(_:)), for: .touchUpInside)
             dynamicStack.addArrangedSubview(playButton)
             if let running = running, !isThisApp(running) {
-                dynamicStack.addArrangedSubview(gpLabel("\(running.name ?? "Another game") is currently running on this PC — you'll get the choice to resume it or switch.",
+                dynamicStack.addArrangedSubview(gpLabel("\(running.gpDisplayName(fallback: "Another game")) is currently running on this PC — you'll get the choice to resume it or switch.",
                                                          font: GPFont.body(12), color: GPColor.textFaint, lines: 0))
             }
         }
@@ -402,13 +402,13 @@ final class GPGameViewController: GPBaseViewController {
             return
         }
         // Another game is running — upstream's menu, as a sheet.
-        let sheet = UIAlertController(title: running.name,
-                                      message: "\(running.name ?? "Another game") is currently running",
+        let sheet = UIAlertController(title: running.gpDisplayName(),
+                                      message: "\(running.gpDisplayName(fallback: "Another game")) is currently running",
                                       preferredStyle: .actionSheet)
-        sheet.addAction(UIAlertAction(title: "Resume \(running.name ?? "running game")", style: .default) { [weak self] _ in
+        sheet.addAction(UIAlertAction(title: "Resume \(running.gpDisplayName(fallback: "running game"))", style: .default) { [weak self] _ in
             self?.pushConnecting(app: running)
         })
-        sheet.addAction(UIAlertAction(title: "Quit and start \(app.name ?? "this game")", style: .destructive) { [weak self] _ in
+        sheet.addAction(UIAlertAction(title: "Quit and start \(app.gpDisplayName(fallback: "this game"))", style: .destructive) { [weak self] _ in
             guard let self = self, !self.quitInFlight else { return }
             // Review-4 B-M3: one quit at a time, Play disabled
             // while it runs, and the completion acts only if
@@ -478,7 +478,7 @@ final class GPGameViewController: GPBaseViewController {
     @objc private func checkAgainTapped() {
         let hosts = GPSessionController.shared().hosts
         guard let current = gpResolveHost(in: hosts, uuid: hostUUID, name: hostName,
-                                          mac: hostMAC, addresses: hostAddresses) else {
+                                          mac: hostMAC, addresses: hostAddresses, original: host) else {
             markUnavailable()
             return
         }
@@ -510,6 +510,6 @@ final class GPGameViewController: GPBaseViewController {
 
     @objc private func launchOptionsTapped() {
         presentAlert(title: "Launch options",
-                     message: "\(app.name ?? "This game") starts exactly the way Sunshine launches it on the PC. Launch options live in Sunshine's app settings on the PC itself.")
+                     message: "\(app.gpDisplayName(fallback: "This game")) starts exactly the way Sunshine launches it on the PC. Launch options live in Sunshine's app settings on the PC itself.")
     }
 }

@@ -534,6 +534,17 @@ final class GPLibraryViewController: GPBaseViewController {
                               actionTitle: "Open PC page")
             message.actionButton.addTarget(self, action: #selector(openHostPage), for: .touchUpInside)
             dynamicStack.addArrangedSubview(message)
+            // Round-31: hidden apps were trapped behind the
+            // pairing gate — no section, no hint, even though
+            // the list is already known and the show/hide
+            // choice is device-local. Show the section here
+            // too; it takes effect once paired.
+            if !hiddenApps.isEmpty {
+                dynamicStack.addArrangedSubview(gpLabel(
+                    "These apps are hidden by Sunshine. You can choose which ones GameParks shows once you're paired.",
+                    font: GPFont.body(13), color: GPColor.textSecondary, lines: 0))
+                addHiddenSection(host: host, hiddenApps: hiddenApps)
+            }
             return
         }
 
@@ -566,7 +577,7 @@ final class GPLibraryViewController: GPBaseViewController {
         let countText = gameCount == 1 ? "1 game" : "\(gameCount) games"
         let desktopText = allApps.contains(where: { GPCatalog.isDesktop($0) })
             ? " + Desktop" : ""
-        subtitleLabel.text = "\(host.name ?? "Your PC") · \(countText)\(desktopText)"
+        subtitleLabel.text = "\(host.gpDisplayName(fallback: "Your PC")) · \(countText)\(desktopText)"
 
         var apps = allApps
         switch filter {
@@ -598,6 +609,10 @@ final class GPLibraryViewController: GPBaseViewController {
                                                     font: GPFont.body(14), color: GPColor.textSecondary, lines: 0))
             if filter == .all && query.isEmpty {
                 addHiddenSection(host: host, hiddenApps: hiddenApps)
+            } else {
+                // Round-31: a search/filter that matches
+                // nothing must not trap the hidden section.
+                addHiddenHint(hiddenApps: hiddenApps)
             }
             return
         }
@@ -605,7 +620,7 @@ final class GPLibraryViewController: GPBaseViewController {
         for app in apps {
             let row = GPAppRow()
             let info = GPCatalog.info(for: app)
-            row.configure(name: app.name ?? "",
+            row.configure(name: app.gpDisplayName(),
                           subtitle: info.sourceTag,
                           cover: GPCatalog.coverImage(for: app, host: host))
             row.accessibilityIdentifier = GPCatalog.appKey(host: host, app: app)
@@ -615,7 +630,33 @@ final class GPLibraryViewController: GPBaseViewController {
         }
         if filter == .all && query.isEmpty {
             addHiddenSection(host: host, hiddenApps: hiddenApps)
+        } else {
+            addHiddenHint(hiddenApps: hiddenApps)
         }
+    }
+
+    /// Round-31: when a search or filter is active the
+    /// hidden section itself is not rendered (it is not
+    /// part of the filtered list) — but it must not be
+    /// trapped there with no hint it exists. This route
+    /// clears the search/filter and lands on the section.
+    private func addHiddenHint(hiddenApps: [TemporaryApp]) {
+        guard !hiddenApps.isEmpty else { return }
+        let count = hiddenApps.count
+        let button = gpSecondaryButton(
+            count == 1 ? "1 app hidden by Sunshine — show it"
+                : "\(count) apps hidden by Sunshine — show them")
+        button.addTarget(self, action: #selector(showHiddenTapped), for: .touchUpInside)
+        dynamicStack.addArrangedSubview(button)
+    }
+
+    @objc private func showHiddenTapped() {
+        searchWorkItem?.cancel()
+        searchWorkItem = nil
+        searchField.text = ""
+        filter = .all
+        refreshChips()
+        performContentRebuild()
     }
 
     /// Round-30: Sunshine-hidden apps get an unhide route —
@@ -627,7 +668,7 @@ final class GPLibraryViewController: GPBaseViewController {
             subtitle: "Turn one on to show it in GameParks"))
         for app in hiddenApps {
             let row = GPSwitchRow()
-            row.titleLabel.text = app.name ?? "Game"
+            row.titleLabel.text = app.gpDisplayName()
             row.subtitle = GPAppPrefs.isShownDespiteHidden(host: host, app: app)
                 ? "Shown in GameParks" : "Hidden"
             row.isOn = GPAppPrefs.isShownDespiteHidden(host: host, app: app)

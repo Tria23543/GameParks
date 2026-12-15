@@ -61,7 +61,16 @@ enum GPCatalog {
         if !uuid.isEmpty {
             hostKey = uuid
         } else {
-            let mac = host.mac ?? ""
+            // Review-31: the all-zero MAC is a placeholder
+            // with no identity (the same rule the connecting
+            // screen and MainFrame already apply) — keying
+            // on it merged every such host into one. Treat
+            // it as absent and fall back to the address.
+            let rawMac = (host.mac ?? "")
+                .trimmingCharacters(in: .whitespaces)
+            let mac = ["00:00:00:00:00:00", "00-00-00-00-00-00",
+                       "000000000000"].contains(rawMac.lowercased())
+                ? "" : rawMac
             let address = host.activeAddress ?? host.address ?? host.localAddress ?? ""
             let identity = (host.name ?? "") + "|" + (mac.isEmpty ? address : mac)
             // Review-12 B-L3: with no UUID, name, MAC or address
@@ -420,9 +429,19 @@ enum GPCatalog {
         boxArtOrder.removeAll()
         boxArtTotalCost = 0
         boxArtFileDates.removeAll()
-        // In-flight keys stay until their (now stale)
-        // completions remove them, so a rebuild cannot
-        // queue a duplicate decode of the same cover.
+        // Review-31: in-flight keys go too. A decode still
+        // QUEUED when cancelAllOperations ran never executes
+        // its block, so the main-queue cleanup inside it
+        // never fires and its key stranded in
+        // boxArtRequested for the life of the process —
+        // that cover could never decode again. Clearing is
+        // safe: the generation bump above means a stale
+        // completion (executing decode, or a cancelled
+        // operation's completionBlock) only ever removes an
+        // entry stamped with its own generation, never a
+        // newer decode's. At worst a cover still decoding
+        // is queued once more at 512 px.
+        boxArtRequested.removeAll()
         // Tombstones go: after a shed, visible covers may
         // re-decode immediately rather than sitting on
         // placeholders for the cooldown.
@@ -484,6 +503,13 @@ enum GPCatalog {
     /// total/count over budget, before evicting live
     /// entries (see there).
     private static func pruneDeadBoxArtEntries() {
+        // Review-31: capture the dates BEFORE filtering —
+        // the tombstones below read boxArtFileDates[key]
+        // for exactly the entries the filter just removed,
+        // so they always recorded a nil file date and the
+        // cooldown check (tombstone.1 == fileDate) never
+        // matched a real file, defeating the tombstone.
+        let datesBeforePrune = boxArtFileDates
         boxArtFileDates = boxArtFileDates.filter {
             boxArtCache.object(forKey: $0.key) != nil
         }
@@ -496,7 +522,7 @@ enum GPCatalog {
         // them straight back into the same pressure.
         for key in boxArtCosts.keys
         where boxArtCache.object(forKey: key) == nil {
-            boxArtEvictedAt[key] = (Date(), boxArtFileDates[key])
+            boxArtEvictedAt[key] = (Date(), datesBeforePrune[key])
         }
         boxArtCosts = boxArtCosts.filter {
             boxArtCache.object(forKey: $0.key) != nil
@@ -678,7 +704,17 @@ enum GPCatalog {
         let generation = boxArtGeneration
         boxArtRequested[key] = generation
         let decodedDate = fileDate
-        boxArtDecodeQueue.addOperation {
+        // Review-31: an explicit operation, so a decode
+        // cancelled while still queued (memory-warning
+        // clear) gets a completionBlock — its execution
+        // block never runs, and without this its
+        // boxArtRequested key stranded forever. The
+        // completion only clears a key still stamped with
+        // this decode's generation, so it can never remove
+        // a newer decode's entry; clearBoxArtCache also
+        // drops the whole map, making this belt-and-braces
+        // for any future cancel path.
+        let decodeOperation = BlockOperation {
             var decoded: UIImage?
             var cost = 0
             var decodeFailed = false
@@ -822,6 +858,16 @@ enum GPCatalog {
                 scheduleBoxArtNotification(host: host, key: key)
             }
         }
+        weak var weakDecodeOperation = decodeOperation
+        decodeOperation.completionBlock = {
+            guard weakDecodeOperation?.isCancelled == true else { return }
+            DispatchQueue.main.async {
+                if boxArtRequested[key] == generation {
+                    boxArtRequested.removeValue(forKey: key)
+                }
+            }
+        }
+        boxArtDecodeQueue.addOperation(decodeOperation)
         return nil
     }
 
@@ -840,47 +886,323 @@ enum GPCatalog {
 
     // MARK: - Favourites
 
+    // Same defaults key and same stored format as before
+    // (an array of app-key strings), so existing
+    // favourites carry over untouched. What changed is
+    // the bookkeeping around it: the stored array is
+    // decoded ONCE into a cached set instead of on every
+    // check (isFavourite runs per tile per render), the
+    // set is capped, and legacy-key migration no longer
+    // writes UserDefaults from inside a render — checks
+    // are pure lookups against the cache, and migration
+    // is batched into one deferred write after the
+    // current run-loop turn.
     private static let favouritesKey = "GPFavouriteAppKeys"
+    /// Hard bound on stored favourites. Enforced on
+    /// every write (toggle or migration flush), never
+    /// by evicting the key that write just set or
+    /// migrated — see trimFavouriteKeysLocked.
+    private static let favouritesCap = 500
+
+    /// Guards every piece of favourites state below.
+    /// Checks normally run on the main thread during
+    /// render, but the old UserDefaults-backed version
+    /// was safe from any thread and this one stays so.
+    private static let favouritesLock = NSLock()
+    /// Serialises the actual UserDefaults writes (see
+    /// persistFavouriteKeys). Never held while taking
+    /// favouritesLock in the opposite order: writes are
+    /// issued after favouritesLock is released.
+    private static let favouritePersistLock = NSLock()
+    private static var favouriteKeysLoaded = false
+    /// The cached favourites. Loaded once, then kept
+    /// current by setFavourite and the migration flush;
+    /// nothing else writes the defaults key.
+    private static var favouriteKeyCache: Set<String> = []
+    /// The same keys oldest-first, mirroring the cache.
+    /// Stored order is this order, so the cap evicts
+    /// the longest-untouched favourites first; a key
+    /// that is set or migrated moves to the newest end.
+    /// (Arrays written by the old code were Array(Set)
+    /// in arbitrary order — that order is taken as-is
+    /// on first load and becomes meaningful from the
+    /// first write under this code.)
+    private static var favouriteKeyOrder: [String] = []
+    /// Legacy keys seen by isFavourite and awaiting
+    /// migration, legacy -> name-bearing key, in
+    /// first-seen order. Bounded by the cache itself:
+    /// only keys already in the cache can be queued.
+    private static var pendingFavouriteMigrations: [String: String] = [:]
+    private static var pendingFavouriteMigrationOrder: [String] = []
+    /// The stored array needs a deferred rewrite even
+    /// without a migration: it held duplicates, or more
+    /// keys than the cap (accumulated under the old
+    /// unbounded code). Set on load, cleared by the
+    /// first write that trims/persists the cache.
+    private static var pendingFavouriteTrim = false
+    /// Favourite keys actually hit by isFavourite while
+    /// a trim is pending. The deferred trim preserves
+    /// them, so bounding an over-cap store cannot drop
+    /// a favourite the current screens are showing just
+    /// because it sat at the old end of the stored
+    /// array; untouched stale keys go first.
+    private static var touchedFavouriteKeys: Set<String> = []
+    private static var favouriteFlushScheduled = false
+    /// Bumped on every cache mutation that a write must
+    /// cover; persistedFavouriteKeysVersion is the
+    /// newest version known written. Together they stop
+    /// a deferred flush whose snapshot was overtaken by
+    /// a toggle from writing its older state back over
+    /// the toggle's.
+    private static var favouriteKeysVersion = 0
+    private static var persistedFavouriteKeysVersion = 0
 
     static func isFavourite(host: TemporaryHost, app: TemporaryApp) -> Bool {
-        var keys = favouriteKeys()
         let key = appKey(host: host, app: app)
-        if keys.contains(key) {
-            return true
-        }
-        // Migration: a stored legacy key (host|id, no app
-        // name) for this app is rewritten to the
-        // name-bearing key on first sight, so an existing
-        // favourite survives the format change and a
-        // later id reuse cannot inherit it. The legacy
-        // key carries no name, so the app currently
-        // holding that id is the one that claims it —
-        // no worse than the bleed the old format already
-        // had, and bounded to this one rewrite.
         let legacyKey = legacyAppKey(host: host, app: app)
-        guard keys.contains(legacyKey) else { return false }
-        keys.remove(legacyKey)
-        keys.insert(key)
-        UserDefaults.standard.set(Array(keys), forKey: favouritesKey)
-        return true
+        favouritesLock.lock()
+        loadFavouriteCacheLocked()
+        let isKeyFavourite = favouriteKeyCache.contains(key)
+        var isLegacyFavourite = favouriteKeyCache.contains(legacyKey)
+        if isLegacyFavourite,
+           let claimedKey = pendingFavouriteMigrations[legacyKey],
+           claimedKey != key {
+            // Another app sharing this legacy id already
+            // claimed the migration earlier in this batch
+            // (first claim wins, as it did when migration
+            // was immediate): this app does not inherit
+            // the favourite, even though the legacy key
+            // is still in the cache until the flush.
+            isLegacyFavourite = false
+        } else if isLegacyFavourite {
+            // Migration is queued, not performed: a
+            // stored legacy key (host|id, no app name)
+            // for this app will be rewritten to the
+            // name-bearing key by the deferred flush, so
+            // an existing favourite survives the format
+            // change and a later id reuse cannot inherit
+            // it. The legacy key carries no name, so the
+            // app currently holding that id is the one
+            // that claims it — no worse than the bleed
+            // the old format already had, and bounded to
+            // this one rewrite. Until the flush runs the
+            // legacy key itself answers the check, and if
+            // the app dies first the legacy key is still
+            // stored and simply migrates next launch.
+            // A legacy key sitting alongside its migrated
+            // key is queued too, so the flush retires it
+            // instead of leaving it to claim a later app.
+            if pendingFavouriteMigrations[legacyKey] == nil {
+                pendingFavouriteMigrationOrder.append(legacyKey)
+            }
+            pendingFavouriteMigrations[legacyKey] = key
+        }
+        if pendingFavouriteTrim && (isKeyFavourite || isLegacyFavourite) {
+            touchedFavouriteKeys.insert(key)
+        }
+        let shouldSchedule = claimFavouriteFlushLocked()
+        favouritesLock.unlock()
+        if shouldSchedule {
+            // After the current turn: every legacy key
+            // this render pass turns up lands in the same
+            // batch and the same single defaults write.
+            DispatchQueue.main.async {
+                flushPendingFavouriteMigrations()
+            }
+        }
+        return isKeyFavourite || isLegacyFavourite
     }
 
     static func setFavourite(_ favourite: Bool, host: TemporaryHost, app: TemporaryApp) {
-        var keys = favouriteKeys()
         let key = appKey(host: host, app: app)
-        // Both formats go: unfavouriting must also retire
-        // a not-yet-migrated legacy key, or isFavourite
-        // would migrate it straight back.
-        keys.remove(key)
-        keys.remove(legacyAppKey(host: host, app: app))
-        if favourite {
-            keys.insert(key)
+        let legacyKey = legacyAppKey(host: host, app: app)
+        favouritesLock.lock()
+        loadFavouriteCacheLocked()
+        // A queued migration for this app is superseded
+        // by the toggle either way: favouriting writes
+        // the name-bearing key directly, and
+        // unfavouriting must not be undone by the flush
+        // migrating the legacy key straight back.
+        if pendingFavouriteMigrations.removeValue(forKey: legacyKey) != nil {
+            pendingFavouriteMigrationOrder.removeAll { $0 == legacyKey }
         }
-        UserDefaults.standard.set(Array(keys), forKey: favouritesKey)
+        let supersededLegacies = pendingFavouriteMigrations
+            .filter { $0.value == key }.map { $0.key }
+        if !supersededLegacies.isEmpty {
+            for legacy in supersededLegacies {
+                pendingFavouriteMigrations.removeValue(forKey: legacy)
+            }
+            let superseded = Set(supersededLegacies)
+            pendingFavouriteMigrationOrder.removeAll { superseded.contains($0) }
+        }
+        // Both formats go, for the same reason as above.
+        removeFavouriteKeyLocked(key)
+        removeFavouriteKeyLocked(legacyKey)
+        if favourite {
+            insertFavouriteKeyLocked(key)
+        }
+        var preserved = touchedFavouriteKeys
+        if favourite {
+            preserved.insert(key)
+        }
+        trimFavouriteKeysLocked(preserving: preserved)
+        // This write covers any pending trim/dedup too.
+        pendingFavouriteTrim = false
+        touchedFavouriteKeys.removeAll()
+        favouriteKeysVersion += 1
+        let snapshot = favouriteKeyOrder
+        let version = favouriteKeysVersion
+        favouritesLock.unlock()
+        // Synchronous, as before: a toggle is durable
+        // in defaults before this returns. Only the
+        // render-path migration is deferred.
+        persistFavouriteKeys(snapshot, version: version)
     }
 
-    private static func favouriteKeys() -> Set<String> {
+    /// One-time decode of the stored array into the
+    /// cache. Duplicates collapse; an over-cap store is
+    /// NOT trimmed here — trimming blind at load could
+    /// drop a legacy key before its app is ever checked
+    /// and migrated, or a favourite the first screen is
+    /// about to show. Instead the trim is deferred to
+    /// the flush (or the next toggle), preserving the
+    /// keys those paths touch.
+    /// Caller must hold favouritesLock.
+    private static func loadFavouriteCacheLocked() {
+        guard !favouriteKeysLoaded else { return }
+        favouriteKeysLoaded = true
         let stored = UserDefaults.standard.stringArray(forKey: favouritesKey) ?? []
-        return Set(stored)
+        var seen = Set<String>()
+        seen.reserveCapacity(min(stored.count, 1024))
+        var order: [String] = []
+        order.reserveCapacity(min(stored.count, favouritesCap))
+        for key in stored where seen.insert(key).inserted {
+            order.append(key)
+        }
+        favouriteKeyOrder = order
+        favouriteKeyCache = seen
+        if stored.count != order.count || order.count > favouritesCap {
+            pendingFavouriteTrim = true
+        }
+    }
+
+    /// Caller must hold favouritesLock.
+    private static func removeFavouriteKeyLocked(_ key: String) {
+        guard favouriteKeyCache.remove(key) != nil else { return }
+        if let index = favouriteKeyOrder.firstIndex(of: key) {
+            favouriteKeyOrder.remove(at: index)
+        }
+    }
+
+    /// Inserts (or moves) a key to the newest end, so
+    /// cap eviction reaches it last.
+    /// Caller must hold favouritesLock.
+    private static func insertFavouriteKeyLocked(_ key: String) {
+        removeFavouriteKeyLocked(key)
+        favouriteKeyCache.insert(key)
+        favouriteKeyOrder.append(key)
+    }
+
+    /// Enforces the cap, evicting oldest-first but
+    /// never a preserved key while any unpreserved key
+    /// remains — the just-set/migrated key (and any
+    /// favourite hit while a trim was pending) survives
+    /// its own write. Only if preserved keys alone
+    /// exceed the cap are the oldest of those evicted;
+    /// just-set/migrated keys sit at the newest end, so
+    /// they are the last preserved keys that can go.
+    /// Caller must hold favouritesLock.
+    private static func trimFavouriteKeysLocked(preserving preserved: Set<String>) {
+        guard favouriteKeyOrder.count > favouritesCap else { return }
+        var excess = favouriteKeyOrder.count - favouritesCap
+        var victims = Set<String>()
+        for key in favouriteKeyOrder where excess > 0 && !preserved.contains(key) {
+            victims.insert(key)
+            excess -= 1
+        }
+        if excess > 0 {
+            for key in favouriteKeyOrder where excess > 0 && preserved.contains(key) {
+                victims.insert(key)
+                excess -= 1
+            }
+        }
+        favouriteKeyOrder.removeAll { victims.contains($0) }
+        favouriteKeyCache.subtract(victims)
+    }
+
+    /// Claims the one deferred flush, if there is work
+    /// for it and none is already queued. Caller must
+    /// hold favouritesLock, and dispatch the flush
+    /// after releasing it when this returns true.
+    private static func claimFavouriteFlushLocked() -> Bool {
+        guard !favouriteFlushScheduled,
+              !pendingFavouriteMigrations.isEmpty || pendingFavouriteTrim
+        else { return false }
+        favouriteFlushScheduled = true
+        return true
+    }
+
+    /// Applies every queued migration (and any pending
+    /// trim/dedup) to the cache and persists the result
+    /// in one write. Runs on the main queue, after the
+    /// render pass that queued it.
+    private static func flushPendingFavouriteMigrations() {
+        favouritesLock.lock()
+        favouriteFlushScheduled = false
+        loadFavouriteCacheLocked()
+        let migrationOrder = pendingFavouriteMigrationOrder
+        let migrations = pendingFavouriteMigrations
+        pendingFavouriteMigrationOrder.removeAll()
+        pendingFavouriteMigrations.removeAll()
+        var migratedKeys: [String] = []
+        for legacyKey in migrationOrder {
+            // Skip a legacy key no longer in the cache
+            // (a toggle already retired it): migrating
+            // it now would resurrect a favourite the
+            // user just removed.
+            guard let migratedKey = migrations[legacyKey],
+                  favouriteKeyCache.contains(legacyKey) else { continue }
+            removeFavouriteKeyLocked(legacyKey)
+            insertFavouriteKeyLocked(migratedKey)
+            migratedKeys.append(migratedKey)
+        }
+        let shouldPersist = !migratedKeys.isEmpty || pendingFavouriteTrim
+        var snapshot: [String] = []
+        var version = 0
+        if shouldPersist {
+            trimFavouriteKeysLocked(
+                preserving: Set(migratedKeys).union(touchedFavouriteKeys))
+            pendingFavouriteTrim = false
+            touchedFavouriteKeys.removeAll()
+            favouriteKeysVersion += 1
+            snapshot = favouriteKeyOrder
+            version = favouriteKeysVersion
+        }
+        favouritesLock.unlock()
+        if shouldPersist {
+            persistFavouriteKeys(snapshot, version: version)
+        }
+    }
+
+    /// Writes one snapshot to defaults, unless a newer
+    /// snapshot has already been written (a toggle that
+    /// overtook a deferred flush): the newer write
+    /// already contains this state, and writing the
+    /// older snapshot over it would resurrect whatever
+    /// the toggle removed. The persist lock makes the
+    /// check-and-write atomic against other writers;
+    /// favouritesLock is only taken briefly inside it,
+    /// never the other way round.
+    private static func persistFavouriteKeys(_ order: [String], version: Int) {
+        favouritePersistLock.lock()
+        defer { favouritePersistLock.unlock() }
+        favouritesLock.lock()
+        let superseded = version <= persistedFavouriteKeysVersion
+        favouritesLock.unlock()
+        guard !superseded else { return }
+        UserDefaults.standard.set(order, forKey: favouritesKey)
+        favouritesLock.lock()
+        persistedFavouriteKeysVersion = max(persistedFavouriteKeysVersion, version)
+        favouritesLock.unlock()
     }
 }

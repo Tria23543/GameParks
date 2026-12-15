@@ -16,6 +16,7 @@
 #import <net/if.h> // Review-14 B-F14 zone scope
 #include <ifaddrs.h>
 #include <limits.h>
+#include <mach/mach_time.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -515,26 +516,119 @@ static BOOL GPParseStunBindingSuccess(const unsigned char *buf,
     return NO;
 }
 
+// Review-31: monotonic clock for the STUN deadline.
+// CFAbsoluteTimeGetCurrent is wall clock: an NTP step or
+// manual clock change mid-exchange could stretch the 3 s
+// deadline (or the retransmit schedule) arbitrarily, or
+// end it instantly. mach_absolute_time never steps.
+static double GPMonotonicSeconds(void) {
+    mach_timebase_info_data_t timebase;
+    mach_timebase_info(&timebase);
+    long double nanos = (long double)mach_absolute_time()
+        * (long double)timebase.numer
+        / (long double)timebase.denom;
+    return (double)(nanos / 1000000000.0L);
+}
+
+// Review-31: bounded DNS. getaddrinfo has no timeout
+// parameter and can block for tens of seconds on a broken
+// resolver — on the mDNS resolve thread, the manual-add
+// thread, and inside the subnet scanner's validation
+// bound. Run it on a side queue and wait at most
+// GPStunDNSTimeoutSeconds; on timeout the context is
+// marked abandoned and the resolver block frees its own
+// result when it eventually returns, so nothing leaks and
+// no late result is used.
+static const double GPStunDNSTimeoutSeconds = 2.0;
+
+@interface GPStunResolveContext : NSObject
+@property (nonatomic, copy) NSString *server;
+@property (nonatomic) unsigned short port;
+@property (nonatomic) struct addrinfo *result;
+@property (nonatomic) int error;
+@property (nonatomic) BOOL completed;
+@property (nonatomic) BOOL abandoned;
+@property (nonatomic, strong) dispatch_semaphore_t done;
+@end
+
+@implementation GPStunResolveContext
+@end
+
+// On success *outAddrs is caller-owned (freeaddrinfo).
+static BOOL GPResolveStunServer(const char *server,
+                                unsigned short port,
+                                struct addrinfo **outAddrs) {
+    *outAddrs = NULL;
+    GPStunResolveContext *context =
+        [[GPStunResolveContext alloc] init];
+    context.server = [NSString stringWithUTF8String:server];
+    if (context.server == nil) {
+        return NO;
+    }
+    context.port = port;
+    context.done = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(
+                       DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        struct addrinfo hints;
+        memset(&hints, 0, sizeof(hints));
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_DGRAM;
+        hints.ai_protocol = IPPROTO_UDP;
+        char portString[6];
+        snprintf(portString, sizeof(portString), "%u", context.port);
+        struct addrinfo *result = NULL;
+        int error = getaddrinfo([context.server UTF8String],
+                                portString, &hints, &result);
+        @synchronized (context) {
+            if (context.abandoned) {
+                if (result != NULL) {
+                    freeaddrinfo(result);
+                }
+            } else {
+                context.result = result;
+                context.error = error;
+                context.completed = YES;
+            }
+        }
+        dispatch_semaphore_signal(context.done);
+    });
+    long waitResult = dispatch_semaphore_wait(
+        context.done,
+        dispatch_time(DISPATCH_TIME_NOW,
+                      (int64_t)(GPStunDNSTimeoutSeconds
+                                * NSEC_PER_SEC)));
+    @synchronized (context) {
+        if (!context.completed) {
+            // Timed out (or the resolver is between setting
+            // the result and signalling, which the lock
+            // above already excluded): abandon it; the
+            // block frees its result when it returns.
+            context.abandoned = YES;
+            (void)waitResult;
+            return NO;
+        }
+        if (context.error != 0 || context.result == NULL) {
+            if (context.result != NULL) {
+                freeaddrinfo(context.result);
+                context.result = NULL;
+            }
+            return NO;
+        }
+        *outAddrs = context.result;
+        context.result = NULL;
+        return YES;
+    }
+}
+
 int LiFindExternalAddressIP4(const char *stunServer,
                              unsigned short stunPort,
                              unsigned int *wanAddr) {
     if (stunServer == NULL || wanAddr == NULL) {
         return -1;
     }
-    struct addrinfo hints;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_INET;
-    hints.ai_socktype = SOCK_DGRAM;
-    hints.ai_protocol = IPPROTO_UDP;
-    char portString[6];
-    snprintf(portString, sizeof(portString), "%u", stunPort);
     struct addrinfo *stunAddrs = NULL;
-    if (getaddrinfo(stunServer, portString, &hints, &stunAddrs) != 0
-        || stunAddrs == NULL) {
+    if (!GPResolveStunServer(stunServer, stunPort, &stunAddrs)) {
         Log(LOG_W, @"STUN: failed to resolve server");
-        if (stunAddrs != NULL) {
-            freeaddrinfo(stunAddrs);
-        }
         return -1;
     }
     int sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
@@ -553,14 +647,15 @@ int LiFindExternalAddressIP4(const char *stunServer,
     request[7] = 0x42; // magic cookie
     arc4random_buf(request + 8, 12); // transaction ID
 
-    // CFAbsoluteTime, not clock_gettime: <time.h> resolves to
-    // FFmpeg's libavutil/time.h on this project's header paths.
-    double start = CFAbsoluteTimeGetCurrent();
+    // Monotonic deadline (Review-31, GPMonotonicSeconds
+    // above): wall clock could step mid-exchange and
+    // stretch or collapse the 3 s window.
+    double start = GPMonotonicSeconds();
     const double timeoutSeconds = 3.0;
     double nextRetransmit = 0;
     int result = -2; // no usable response before the deadline
     while (result != 0) {
-        double elapsed = CFAbsoluteTimeGetCurrent() - start;
+        double elapsed = GPMonotonicSeconds() - start;
         if (elapsed >= timeoutSeconds) {
             break;
         }
@@ -581,7 +676,11 @@ int LiFindExternalAddressIP4(const char *stunServer,
         pfd.fd = sock;
         pfd.events = POLLIN;
         pfd.revents = 0;
-        int ready = poll(&pfd, 1, (int)(waitSeconds * 1000));
+        int waitMs = (int)(waitSeconds * 1000);
+        if (waitMs < 1) {
+            waitMs = 1; // never busy-spin on a sub-ms slice
+        }
+        int ready = poll(&pfd, 1, waitMs);
         if (ready <= 0 || !(pfd.revents & POLLIN)) {
             continue; // timeout slice or EINTR: re-check deadline
         }

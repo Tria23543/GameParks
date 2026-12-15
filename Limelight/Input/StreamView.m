@@ -23,7 +23,14 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
 // Review-30: private helpers used before their definitions.
 - (void)sendLowLevelEvent:(struct KeyEvent)event;
 - (void)gpDispatchToolbarMomentary:(short)keyCode;
+- (void)gpDispatchToolbarMomentary:(short)keyCode cancelPaste:(BOOL)cancelPaste;
 - (void)gpDispatchTypedText:(NSString *)inputText;
+- (void)gpDispatchTypedText:(NSString *)inputText cancelPaste:(BOOL)cancelPaste;
+- (void)sendLowLevelEvent:(struct KeyEvent)event
+               generation:(NSUInteger)gpGeneration
+              arrivalTime:(NSTimeInterval)arrivalTime
+              cancelPaste:(BOOL)cancelPaste;
+- (void)gpReseedIndirectShadowIfNeeded;
 - (void)gpFlushPendingMomentary;
 - (void)gpCheckModalPresentation;
 @end
@@ -39,6 +46,12 @@ static _Atomic NSUInteger gpKeyGenerationStorage;
 // Review-30: paste cancellation + keyboard-focus generation.
 static _Atomic NSUInteger gpPasteGenerationStorage;
 static _Atomic NSUInteger gpKeyboardGenerationStorage;
+// Review-31: momentary key-queue work (typed/toolbar/
+// key-command/Return) queued before a modal suspension
+// must not land after the panel closes; suspension bumps
+// this and queued blocks abort. Live work after resume
+// captures the new value.
+static _Atomic NSUInteger gpMomentaryGenerationStorage;
 
 
 // Review-6: press/release EVERY modifier keycode the mask names.
@@ -110,6 +123,15 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
     // button re-seeds when the GCMouse disconnects.
     NSInteger _gpIndirectShadowMask;
     NSTimeInterval _gpLastScrollGestureEnd; // Review-30
+    // Review-31: pen DOWN actually sent to the host (vs
+    // parked in _gpStylusDownPending), hover actually
+    // sent, scroll rebaseline after suspension/owner
+    // change, teardown-imminent local latch.
+    NSMutableSet* _gpStylusDownSent;
+    BOOL _gpHoverActive;
+    BOOL _gpDiscreteScrollNeedsRebaseline;
+    BOOL _gpContinuousScrollNeedsRebaseline;
+    BOOL _gpTeardownImminent;
     
     // Citrix X1 mouse support
     X1Mouse* x1mouse;
@@ -262,6 +284,13 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
     }
     if (suspended) {
         [self gpCancelPaste];
+        // Review-31: momentary input queued before the
+        // panel (pending entries and key-queue blocks)
+        // must not resurrect/land after it closes.
+        [_gpPendingMomentary removeAllObjects];
+        atomic_fetch_add(&gpMomentaryGenerationStorage, 1);
+        _gpDiscreteScrollNeedsRebaseline = YES;
+        _gpContinuousScrollNeedsRebaseline = YES;
         // Release a live mouse drag / absolute hold and any
         // pen contact; OSC fingers keep their flags (resume
         // resends them), mouse/keys are gate-held records.
@@ -271,9 +300,59 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
         }
         _gpPendingCursorValid = NO;
         _gpPendingHoverValid = NO;
+        // Review-31: pen contact/hover release behind the
+        // panel like every other source; a still-down pen
+        // parks as pending and re-DOWNs on resume (exactly
+        // once — the UP below is what prevents a duplicate).
+        if ([GPInputGate gpIsEstablished]
+            && (LiGetHostFeatureFlags() & LI_FF_PEN_TOUCH_EVENTS)) {
+            CGSize gpVideoSize = [self getVideoAreaSize];
+            if (_gpHoverActive) {
+                LiSendPenEvent(LI_TOUCH_EVENT_HOVER_LEAVE,
+                               LI_TOOL_TYPE_PEN, 0, 0.0f, 0.0f,
+                               0.0f, 0.0f, 0.0f,
+                               LI_ROT_UNKNOWN, LI_TILT_UNKNOWN);
+                _gpHoverActive = NO;
+            }
+            if (_gpStylusDownPending == nil) {
+                _gpStylusDownPending = [NSMutableSet set];
+            }
+            for (UITouch *gpPenTouch in [_gpStylusDownSent copy]) {
+                CGPoint gpLoc = [self adjustCoordinatesForVideoArea:
+                    [gpPenTouch locationInView:self]];
+                LiSendPenEvent(LI_TOUCH_EVENT_UP, LI_TOOL_TYPE_PEN, 0,
+                               gpLoc.x / gpVideoSize.width,
+                               gpLoc.y / gpVideoSize.height,
+                               0.0f, 0.0f, 0.0f,
+                               LI_ROT_UNKNOWN, LI_TILT_UNKNOWN);
+                [_gpStylusDownSent removeObject:gpPenTouch];
+                if (gpPenTouch.phase != UITouchPhaseEnded
+                    && gpPenTouch.phase != UITouchPhaseCancelled) {
+                    [_gpStylusDownPending addObject:gpPenTouch];
+                }
+            }
+        }
+        // Review-31: an LS/RS pulse spanning the panel
+        // must not re-land on resume.
+        [onScreenControls gpInvalidatePulseTimers];
         [_gpControllerSupport gpSetInputSuspended:YES];
     } else {
         [_gpControllerSupport gpSetInputSuspended:NO];
+        if (_gpTeardownImminent
+            || [GPInputGate gpIsTeardownSuppressed]) {
+            // Review-31: resume into teardown replays and
+            // flushes nothing (see gpSetTeardownImminent:).
+            return;
+        }
+        // Review-31: OSC fingers consumed by a move behind
+        // the panel are live again — un-consume the ones
+        // still claimed, or their moves stay swallowed
+        // and only the lift (as a cancel) ever lands.
+        if (_gpConsumedTouches.count > 0) {
+            [_gpConsumedTouches minusSet:
+                [onScreenControls gpClaimedTouches]];
+        }
+        [self gpReseedIndirectShadowIfNeeded];
         [self gpSyncPendingPenDowns];
         [self gpFlushPendingMomentary];
     }
@@ -299,6 +378,71 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
     if ([GPInputGate gpIsOwner:_gpControllerSupport]) {
         atomic_fetch_add(&gpPasteGenerationStorage, 1);
     }
+    // Review-31: a cancelled paste queued for
+    // establishment must not resurrect on flush (modal
+    // suspension and keyboard close both land here).
+    for (NSDictionary *item in [_gpPendingMomentary copy]) {
+        if ([item[@"type"] isEqualToString:@"paste"]) {
+            [_gpPendingMomentary removeObject:item];
+        }
+    }
+}
+
+- (void)gpSetTeardownImminent:(BOOL)imminent {
+    _gpTeardownImminent = imminent;
+    if (imminent) {
+        [self gpCancelPaste];
+        [_gpPendingMomentary removeAllObjects];
+        atomic_fetch_add(&gpMomentaryGenerationStorage, 1);
+    }
+    [_gpControllerSupport gpSetTeardownImminent:imminent];
+    if (!imminent) {
+        // A successor stream claims the gate fresh; only
+        // clear suppression this view still owns.
+        [GPInputGate gpSetTeardownSuppressed:NO
+                                       owner:_gpControllerSupport];
+    }
+}
+
+// Review-31: see the header. Finds the active touch
+// driving the recognizer, consumes it, and releases any
+// OSC/mouse state it already created as a cancel (never
+// a tap/click/pulse).
+- (void)gpConsumeEdgeExitSwipeTouch:(id)recognizer {
+#if !TARGET_OS_TV
+    if (![GPInputGate gpIsOwner:_gpControllerSupport]) {
+        return;
+    }
+    UIScreenEdgePanGestureRecognizer *edge = recognizer;
+    CGPoint location = [edge locationInView:self];
+    UITouch *swipeTouch = nil;
+    CGFloat bestDistance = CGFLOAT_MAX;
+    for (UITouch *touch in _gpActiveTouches) {
+        CGPoint touchLocation = [touch locationInView:self];
+        CGFloat distance = hypot(touchLocation.x - location.x,
+                                 touchLocation.y - location.y);
+        if (distance < bestDistance) {
+            bestDistance = distance;
+            swipeTouch = touch;
+        }
+    }
+    if (swipeTouch == nil) {
+        return;
+    }
+    if (_gpConsumedTouches == nil) {
+        _gpConsumedTouches = [NSMutableSet set];
+    }
+    if ([_gpConsumedTouches containsObject:swipeTouch]) {
+        return;
+    }
+    [_gpConsumedTouches addObject:swipeTouch];
+    NSSet *one = [NSSet setWithObject:swipeTouch];
+    if ([[onScreenControls gpClaimedTouches] containsObject:swipeTouch]) {
+        [onScreenControls handleTouchCancelledEvent:one];
+    } else if ([self gpMouseTouches:one].count > 0) {
+        [touchHandler touchesCancelled:one withEvent:nil];
+    }
+#endif
 }
 
 // Review-30: queue momentary input for establishment.
@@ -319,7 +463,9 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
     if (_gpPendingMomentary.count == 0
         || ![GPInputGate gpIsOwner:_gpControllerSupport]
         || ![GPInputGate gpIsEstablished]
-        || _gpInputSuspendedApplied) {
+        || _gpInputSuspendedApplied
+        || _gpTeardownImminent // Review-31
+        || [GPInputGate gpIsTeardownSuppressed]) {
         return;
     }
     NSArray<NSDictionary *> *items = [_gpPendingMomentary copy];
@@ -337,14 +483,20 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
             event.keycode = [item[@"keycode"] unsignedShortValue];
             event.modifier = [item[@"modifier"] unsignedCharValue];
             event.modifierKeycode = 0;
-            [self sendLowLevelEvent:event];
+            // Review-31: dedupe binds to the entry's
+            // arrival time, and a flush replay does not
+            // cancel a paste queued ahead of it.
+            [self sendLowLevelEvent:event
+                         generation:[StreamView gpCurrentKeyGeneration]
+                        arrivalTime:[item[@"time"] doubleValue]
+                        cancelPaste:NO];
         } else if ([type isEqualToString:@"toolbar"]) {
             [self gpDispatchToolbarMomentary:
-                [item[@"keycode"] shortValue]];
+                [item[@"keycode"] shortValue] cancelPaste:NO];
         } else if ([type isEqualToString:@"paste"]) {
             [self pasteText:item[@"text"]];
         } else if ([type isEqualToString:@"typed"]) {
-            [self gpDispatchTypedText:item[@"text"]];
+            [self gpDispatchTypedText:item[@"text"] cancelPaste:NO];
         }
     }
 }
@@ -415,6 +567,41 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
 // source and forget its diff mask / cursor dedupe /
 // retained position (owner only: the source is
 // device-stable across a restart swap).
+// Review-31: re-seed a still-held indirect button from
+// the shadow mask (GCMouse disconnect, or resume after a
+// disconnect during modal suspension — the shadow used
+// to be discarded in that case). No-op while suspended,
+// teardown-imminent, or a GCMouse owns input.
+- (void)gpReseedIndirectShadowIfNeeded {
+#if !TARGET_OS_TV
+    if (_gpIndirectShadowMask == 0
+        || _gpInputSuspendedApplied || _gpTeardownImminent
+        || [GPInputGate gpIsTeardownSuppressed]
+        || ![GPInputGate gpIsOwner:_gpControllerSupport]) {
+        return; // shadow retained for resume
+    }
+    if (@available(iOS 14.0, *)) {
+        if ([GCMouse current] != nil) {
+            return; // another GCMouse still owns input
+        }
+    }
+    NSInteger shadow = _gpIndirectShadowMask;
+    _gpIndirectShadowMask = 0;
+    lastMouseButtonMask = shadow;
+    struct { int button; NSInteger number; } buttons[] = {
+        { BUTTON_LEFT, 1 }, { BUTTON_RIGHT, 2 },
+        { BUTTON_MIDDLE, 3 }, { BUTTON_X1, 4 },
+        { BUTTON_X2, 5 },
+    };
+    for (int i = 0; i < 5; i++) {
+        if (shadow & UIEventButtonMaskForButtonNumber(buttons[i].number)) {
+            [GPInputGate gpMouseButton:buttons[i].button
+                pressed:YES source:@"indirect"];
+        }
+    }
+#endif
+}
+
 - (void)gpRetireIndirectPointerForGCMouse {
     if (![GPInputGate gpIsOwner:_gpControllerSupport]) {
         return;
@@ -451,6 +638,21 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
     _gpModalSuspended = NO;
     _gpExplicitSuspended = NO;
     _gpInputSuspendedApplied = NO;
+    _gpTeardownImminent = NO; // Review-31
+    _gpHoverActive = NO;
+    [_gpStylusDownSent removeAllObjects];
+    // Review-31: a scroll gesture spanning an owner
+    // change rebaselines on its next event.
+    _gpDiscreteScrollNeedsRebaseline = YES;
+    _gpContinuousScrollNeedsRebaseline = YES;
+    // Review-31: modal-lag probe for pad/mouse entry
+    // points in ControllerSupport (see GPInputGate).
+    {
+        __weak typeof(self) gpProbeSelf = self;
+        [GPInputGate gpSetModalRefreshHandler:^{
+            [gpProbeSelf gpCheckModalPresentation];
+        } owner:controllerSupport];
+    }
     // Review-30: modal presentation has no notification;
     // poll cheaply while this stream is set up.
     [_gpModalCheckTimer invalidate];
@@ -523,26 +725,9 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
                 }
                 strongSelf->_gpDiscreteScrollResidual = CGPointZero;
                 strongSelf->_gpContinuousScrollResidual = CGPointZero;
-                if ([GCMouse current] != nil) {
-                    return; // another GCMouse still owns input
-                }
-                NSInteger shadow = strongSelf->_gpIndirectShadowMask;
-                strongSelf->_gpIndirectShadowMask = 0;
-                if (shadow == 0 || strongSelf->_gpInputSuspendedApplied) {
-                    return;
-                }
-                strongSelf->lastMouseButtonMask = shadow;
-                struct { int button; NSInteger number; } buttons[] = {
-                    { BUTTON_LEFT, 1 }, { BUTTON_RIGHT, 2 },
-                    { BUTTON_MIDDLE, 3 }, { BUTTON_X1, 4 },
-                    { BUTTON_X2, 5 },
-                };
-                for (int i = 0; i < 5; i++) {
-                    if (shadow & UIEventButtonMaskForButtonNumber(buttons[i].number)) {
-                        [GPInputGate gpMouseButton:buttons[i].button
-                            pressed:YES source:@"indirect"];
-                    }
-                }
+                // Review-31: shadow retained while modal-
+                // suspended; resume re-seeds it.
+                [strongSelf gpReseedIndirectShadowIfNeeded];
             }];
         }
     }
@@ -875,6 +1060,9 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
     // the pre-establishment case and syncs on resume if
     // still down, or vanishes if it lifts first. An UP for
     // a DOWN the host already has still sends.
+    if (_gpStylusDownSent == nil) {
+        _gpStylusDownSent = [NSMutableSet set];
+    }
     if (_gpInputSuspendedApplied) {
         if (_gpStylusDownPending == nil) {
             _gpStylusDownPending = [NSMutableSet set];
@@ -882,10 +1070,18 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
         if (event.phase == UITouchPhaseBegan
             || event.phase == UITouchPhaseMoved) {
             _gpPendingHoverValid = NO;
-            [_gpStylusDownPending addObject:event];
+            // Review-31: a contact whose DOWN the host
+            // already has must not park as pending — resume
+            // re-sent a duplicate DOWN, and a lift behind
+            // the panel was swallowed as "never sent",
+            // leaving the host pen down forever.
+            if (![_gpStylusDownSent containsObject:event]) {
+                [_gpStylusDownPending addObject:event];
+            }
             return YES;
         }
-        if ([_gpStylusDownPending containsObject:event]) {
+        if ([_gpStylusDownPending containsObject:event]
+            && ![_gpStylusDownSent containsObject:event]) {
             [_gpStylusDownPending removeObject:event];
             return YES; // never sent down: nothing to release
         }
@@ -908,6 +1104,7 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
             [_gpStylusDownPending addObject:event];
         } else {
             [_gpStylusDownPending removeObject:event];
+            [_gpStylusDownSent removeObject:event]; // Review-31
         }
         return YES;
     }
@@ -949,6 +1146,8 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
                        0.0f, 0.0f,
                        [self getRotationFromAzimuthAngle:[event azimuthAngleInView:self]],
                        [self getTiltFromAltitudeAngle:event.altitudeAngle]);
+        [_gpStylusDownSent addObject:event]; // Review-31
+        _gpHoverActive = NO;
         [self gpInvalidateIndirectDedupeForPenPosition]; // Review-24
     } else if (type == LI_TOUCH_EVENT_DOWN) {
         [_gpStylusDownPending removeObject:event];
@@ -969,6 +1168,14 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
                           [self getTiltFromAltitudeAngle:event.altitudeAngle]);
     if (gpPenResult != LI_ERR_UNSUPPORTED) {
         [self gpInvalidateIndirectDedupeForPenPosition]; // Review-24
+        // Review-31: track host-side contact state.
+        if (type == LI_TOUCH_EVENT_DOWN) {
+            [_gpStylusDownSent addObject:event];
+            _gpHoverActive = NO;
+        } else if (type == LI_TOUCH_EVENT_UP
+                   || type == LI_TOUCH_EVENT_CANCEL) {
+            [_gpStylusDownSent removeObject:event];
+        }
     }
     // Review-11 A-L5: a forced (post-Began) phase stays stylus
     // whatever the host now says — reclassifying it here is
@@ -989,9 +1196,14 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
 - (void)gpSyncPendingPenDowns {
     if (_gpStylusDownPending.count == 0
         || _gpInputSuspendedApplied // Review-30: syncs on resume
+        || _gpTeardownImminent // Review-31
+        || [GPInputGate gpIsTeardownSuppressed]
         || ![GPInputGate gpIsEstablished]
         || ![GPInputGate gpIsOwner:_gpControllerSupport]) {
         return; // Review-21 A1: superseded view sends nothing
+    }
+    if (_gpStylusDownSent == nil) {
+        _gpStylusDownSent = [NSMutableSet set];
     }
     // Review-22 A2: draining the pending set below used to
     // defeat gpSyncPendingPositions' hover guard (it checked
@@ -1002,8 +1214,9 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
     for (UITouch* event in [_gpStylusDownPending copy]) {
         [_gpStylusDownPending removeObject:event];
         if (event.phase == UITouchPhaseEnded
-            || event.phase == UITouchPhaseCancelled) {
-            continue; // never sent, nothing to sync
+            || event.phase == UITouchPhaseCancelled
+            || [_gpStylusDownSent containsObject:event]) {
+            continue; // never sent / already sent (Review-31)
         }
         CGPoint location = [self adjustCoordinatesForVideoArea:[event locationInView:self]];
         LiSendPenEvent(LI_TOUCH_EVENT_DOWN, LI_TOOL_TYPE_PEN, 0,
@@ -1012,6 +1225,8 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
                        0.0f, 0.0f,
                        [self getRotationFromAzimuthAngle:[event azimuthAngleInView:self]],
                        [self getTiltFromAltitudeAngle:event.altitudeAngle]);
+        [_gpStylusDownSent addObject:event]; // Review-31
+        _gpHoverActive = NO;
         // Review-24: after the pre-replay cursor sync, so
         // the dedupe it seeded is already stale.
         [self gpInvalidateIndirectDedupeForPenPosition];
@@ -1041,6 +1256,7 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
             return;
     }
 
+    [self gpCheckModalPresentation]; // Review-31: modal lag
     // Review-21 A1: a superseded view must neither send hover
     // into the new stream nor capture a retained hover for a
     // sync it no longer owns.
@@ -1052,6 +1268,28 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
     // support must not receive it (contact already falls
     // back to normal touches there), and nothing hovers
     // behind a modal panel.
+    // Review-31: hover-LEAVE is release-like (as pen UP):
+    // dropping it while suspended/dragging left the host
+    // pen hovering forever. Send it whenever a hover was
+    // actually sent; a merely retained hover just clears.
+    if (type == LI_TOUCH_EVENT_HOVER_LEAVE) {
+        _gpPendingHoverValid = NO;
+        if (_gpHoverActive
+            && [GPInputGate gpIsEstablished]
+            && (LiGetHostFeatureFlags() & LI_FF_PEN_TOUCH_EVENTS)) {
+            CGPoint gpLeaveLocation =
+                [self adjustCoordinatesForVideoArea:[gesture locationInView:self]];
+            CGSize gpLeaveSize = [self getVideoAreaSize];
+            LiSendPenEvent(LI_TOUCH_EVENT_HOVER_LEAVE, LI_TOOL_TYPE_PEN, 0,
+                           gpLeaveLocation.x / gpLeaveSize.width,
+                           gpLeaveLocation.y / gpLeaveSize.height,
+                           0.0f, 0.0f, 0.0f,
+                           LI_ROT_UNKNOWN, LI_TILT_UNKNOWN);
+            [self gpInvalidateIndirectDedupeForPenPosition];
+        }
+        _gpHoverActive = NO;
+        return;
+    }
     if (_gpInputSuspendedApplied
         || !(LiGetHostFeatureFlags() & LI_FF_PEN_TOUCH_EVENTS)) {
         _gpPendingHoverValid = NO;
@@ -1102,6 +1340,7 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
         }
         LiSendPenEvent(type, LI_TOOL_TYPE_PEN, 0, location.x / videoSize.width, location.y / videoSize.height,
                        distance, 0.0f, 0.0f, rotationAngle, tiltAngle);
+        _gpHoverActive = type == LI_TOUCH_EVENT_HOVER; // Review-31
         [self gpInvalidateIndirectDedupeForPenPosition]; // Review-24
     } else if (type == LI_TOUCH_EVENT_HOVER
                && _gpStylusDownPending.count == 0
@@ -1140,7 +1379,9 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
 // channel is up, and establishment/replay follows immediately
 // on the same main-queue block.
 - (void)gpSyncPendingCursorPosition {
-    if (![GPInputGate gpIsOwner:_gpControllerSupport]) {
+    if (![GPInputGate gpIsOwner:_gpControllerSupport]
+        || _gpTeardownImminent // Review-31
+        || [GPInputGate gpIsTeardownSuppressed]) {
         _gpPendingCursorValid = NO;
         return; // superseded view: the new stream owns input
     }
@@ -1162,6 +1403,8 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
 - (void)gpSyncPendingPositions {
     if (![GPInputGate gpIsEstablished]
         || _gpInputSuspendedApplied // Review-30: flushes on resume
+        || _gpTeardownImminent // Review-31
+        || [GPInputGate gpIsTeardownSuppressed]
         || ![GPInputGate gpIsOwner:_gpControllerSupport]) {
         return; // superseded view: the new stream owns input
     }
@@ -1185,6 +1428,7 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
                            location.y / videoSize.height,
                            _gpPendingHoverDistance, 0.0f, 0.0f,
                            _gpPendingHoverRotation, _gpPendingHoverTilt);
+            _gpHoverActive = YES; // Review-31
             [self gpInvalidateIndirectDedupeForPenPosition]; // Review-24
         }
     }
@@ -1315,6 +1559,10 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
         _gpActiveTouches = [NSMutableSet set];
     }
     [_gpActiveTouches unionSet:touches]; // Review-13 A7
+    // Review-31: modal check BEFORE indirect-pointer
+    // handling — a press in the presentation-lag window
+    // used to send before suspension was applied.
+    [self gpCheckModalPresentation];
     NSSet *remaining = touches;
 #if !TARGET_OS_TV
     NSMutableSet *indirect = [NSMutableSet set];
@@ -1336,7 +1584,6 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
 #endif
 
     Log(LOG_D, @"Touch down");
-    [self gpCheckModalPresentation]; // Review-30: immediacy
 
     // Notify of user interaction and start expiration timer
     [self startInteractionTimer];
@@ -1360,7 +1607,14 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
             gpPalm = touch.type == UITouchTypeDirect
                 && touch.majorRadius > 45.0;
 #endif
-            if (_gpInputSuspendedApplied || gpPalm) {
+            // Review-31: a fourth finger landing while the
+            // three-finger gesture fingers are still down
+            // is part of that gesture — consume it, or it
+            // clicked / pressed OSC under the keyboard the
+            // gesture just opened.
+            BOOL gpGestureExtra = _gpKeyboardGestureTouches.count > 0
+                && ![_gpKeyboardGestureTouches containsObject:touch];
+            if (_gpInputSuspendedApplied || gpPalm || gpGestureExtra) {
                 [gpConsumedNow addObject:touch];
             }
         }
@@ -1384,6 +1638,31 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
     // so a mixed OSC+mouse gesture is counted by mouse fingers
     // alone (no phantom right-click / scroll).
     [onScreenControls handleTouchDownEvent:remaining];
+    // Review-31: a left-edge touch that cannot be an exit
+    // swipe (keyboard open, or another finger already
+    // down) and was not claimed by the OSC is consumed
+    // instead of leaking into mouse handling as a
+    // move/click. OSC-claimed edge touches are gameplay
+    // and pass. Successful/failed recognizer swipes are
+    // consumed via gpConsumeEdgeExitSwipeTouch:.
+    {
+        NSMutableSet *gpEdgeConsumed = [NSMutableSet set];
+        for (UITouch *touch in remaining) {
+            if (touch.view == self
+                && [touch locationInView:self].x <= 24.0
+                && (isInputingText || _gpActiveTouches.count > 1)
+                && ![[onScreenControls gpClaimedTouches]
+                        containsObject:touch]) {
+                [gpEdgeConsumed addObject:touch];
+            }
+        }
+        if (gpEdgeConsumed.count > 0) {
+            [_gpConsumedTouches unionSet:gpEdgeConsumed];
+            NSMutableSet *gpRest = [remaining mutableCopy];
+            [gpRest minusSet:gpEdgeConsumed];
+            remaining = gpRest;
+        }
+    }
     NSSet *mouseTouches = [self gpMouseTouches:remaining];
     if (mouseTouches.count > 0) {
         // Review-30: three-finger keyboard gesture, counted
@@ -1396,7 +1675,18 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
         // cannot also click/right-click/scroll under the
         // keyboard they just toggled. The handler is NOT
         // forwarded this began at all.
-        NSMutableSet *allMouseTouches = [[self gpMouseTouches:[event allTouches]] mutableCopy];
+        // Review-31: only THIS view's touches count toward
+        // the gesture — allTouches also carries touches in
+        // other views (keyboard/panel), which inflated the
+        // count and leaked foreign touches into the
+        // consumed sets, where their lift never arrives.
+        NSMutableSet *gpOwnTouches = [NSMutableSet set];
+        for (UITouch *touch in [event allTouches]) {
+            if (touch.view == self) {
+                [gpOwnTouches addObject:touch];
+            }
+        }
+        NSMutableSet *allMouseTouches = [[self gpMouseTouches:gpOwnTouches] mutableCopy];
         NSMutableSet *gpNonGestureConsumed =
             [_gpConsumedTouches mutableCopy];
         [gpNonGestureConsumed minusSet:_gpKeyboardGestureTouches];
@@ -1506,9 +1796,19 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
 }
 
 - (void)gpDispatchToolbarMomentary:(short)keyCode {
+    [self gpDispatchToolbarMomentary:keyCode cancelPaste:YES];
+}
+- (void)gpDispatchToolbarMomentary:(short)keyCode
+                       cancelPaste:(BOOL)cancelPaste {
+    [self gpCheckModalPresentation]; // Review-31: modal lag
     if (![GPInputGate gpIsOwner:_gpControllerSupport]
         || _gpInputSuspendedApplied) {
         return;
+    }
+    // Review-31: a live toolbar tap (Esc included) cancels
+    // an in-flight paste instead of queueing behind it.
+    if (cancelPaste) {
+        [self gpCancelPaste];
     }
     if (![GPInputGate gpIsEstablished]) {
         [self gpQueuePendingMomentary:
@@ -1517,11 +1817,16 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
     }
     NSUInteger gpGeneration = [StreamView gpCurrentKeyGeneration];
     NSUInteger gpGateGeneration = [GPInputGate gpGeneration];
+    NSUInteger gpMomentaryGeneration =
+        atomic_load(&gpMomentaryGenerationStorage); // Review-31
     NSString *source = [NSString stringWithFormat:@"toolbar:%p", self];
     dispatch_async([StreamView gpKeyQueue], ^{
         if (gpGeneration != [StreamView gpCurrentKeyGeneration]
+            || gpMomentaryGeneration
+                != atomic_load(&gpMomentaryGenerationStorage)
+            || [GPInputGate gpIsInputSuspended]
             || ![GPInputGate gpIsEstablished]) {
-            return;
+            return; // queued before a panel: never lands after
         }
         if (![GPInputGate gpKey:keyCode down:YES modifier:0
             nonNormalized:NO source:source
@@ -1544,6 +1849,11 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
         || _gpInputSuspendedApplied) { // Review-30: behind panel
         return;
     }
+    [self gpCheckModalPresentation]; // Review-31: modal lag
+    if (_gpInputSuspendedApplied) {
+        return;
+    }
+    [self gpCancelPaste]; // Review-31: toolbar is live input
     BOOL isToggleable = [objc_getAssociatedObject(sender, "isToggleable") boolValue];
     BOOL isOn = [objc_getAssociatedObject(sender, "isOn") boolValue];
     if (isToggleable){
@@ -1680,6 +1990,7 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
 }
 
 - (void)touchesMoved:(NSSet *)touches withEvent:(UIEvent *)event {
+    [self gpCheckModalPresentation]; // Review-31: modal lag
     if (![GPInputGate gpIsOwner:_gpControllerSupport]) {
         // Review-28: see touchesBegan: — no forwarding, and
         // release any pre-swap hold instead of moving it.
@@ -1697,15 +2008,54 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
         // join the consumed set; stylus phases still route
         // (their UP releases a pre-modal DOWN), indirect
         // shadow/release handling below still runs.
+        // Review-31: a normal-touch pencil is a direct
+        // touch for this purpose — it leaked relative
+        // moves and OSC slide-transfers through suspension
+        // because only UITouchTypeDirect was consumed.
         for (UITouch *touch in [gpRemaining copy]) {
 #if !TARGET_OS_TV
-            if (touch.type == UITouchTypeDirect) {
+            if (touch.type == UITouchTypeDirect
+                || (touch.type == UITouchTypePencil
+                    && ![_gpStylusTouches containsObject:touch])) {
                 [_gpConsumedTouches addObject:touch];
                 [gpRemaining removeObject:touch];
             }
 #endif
         }
     }
+#if !TARGET_OS_TV
+    // Review-31: palm rejection rechecked on move — a
+    // finger whose contact grows past the palm threshold
+    // mid-gesture is consumed and its OSC/mouse state
+    // released as a cancel, instead of clicking/scrolling
+    // with the palm edge.
+    {
+        NSMutableSet *gpPalms = [NSMutableSet set];
+        for (UITouch *touch in gpRemaining) {
+            if (touch.type == UITouchTypeDirect
+                && touch.majorRadius > 45.0) {
+                [gpPalms addObject:touch];
+            }
+        }
+        if (gpPalms.count > 0) {
+            [_gpConsumedTouches unionSet:gpPalms];
+            NSSet *gpClaimed = [onScreenControls gpClaimedTouches];
+            NSMutableSet *gpOscPalms = [gpPalms mutableCopy];
+            [gpOscPalms intersectSet:gpClaimed];
+            NSMutableSet *gpMousePalms = [gpPalms mutableCopy];
+            [gpMousePalms minusSet:gpClaimed];
+            if (gpOscPalms.count > 0) {
+                [onScreenControls handleTouchCancelledEvent:gpOscPalms];
+            }
+            if (gpMousePalms.count > 0
+                && [self gpMouseTouches:gpMousePalms].count > 0) {
+                [touchHandler touchesCancelled:gpMousePalms
+                                     withEvent:event];
+            }
+            [gpRemaining minusSet:gpPalms];
+        }
+    }
+#endif
     NSSet *remaining = gpRemaining;
 #if !TARGET_OS_TV
     remaining = [self gpTouchesAfterStylus:remaining];
@@ -1827,18 +2177,50 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
     }
 }
 
-- (void)touchesEnded:(NSSet *)touches withEvent:(UIEvent *)event {
-    [_gpActiveTouches minusSet:touches]; // Review-13 A7
-    // Review-30: consumed touches end here, nowhere else.
-    {
-        NSMutableSet *gpRest = [touches mutableCopy];
-        [gpRest minusSet:_gpConsumedTouches];
-        [_gpConsumedTouches minusSet:touches];
-        [_gpKeyboardGestureTouches minusSet:touches];
-        touches = gpRest;
-        if (touches.count == 0) {
-            return;
+// Review-31: consumed touches ending/cancelling. Their
+// lift must still release state created before they were
+// consumed — an OSC finger that moved behind a panel was
+// consumed, its lift swallowed, and resume re-sent its
+// button/stick forever. Release OSC-claimed consumed
+// touches as cancels (no tap pulse), clear pencil
+// classification, and return the unconsumed remainder.
+// Mouse-handler state was already cancelled when the
+// touch was consumed, so nothing forwards there.
+- (NSSet *)gpTouchesAfterConsumedEnded:(NSSet *)touches {
+    NSMutableSet *gpConsumed = [touches mutableCopy];
+    [gpConsumed intersectSet:_gpConsumedTouches ?: [NSSet set]];
+    if (gpConsumed.count > 0) {
+        NSSet *gpClaimed = [onScreenControls gpClaimedTouches];
+        NSMutableSet *gpOsc = [gpConsumed mutableCopy];
+        [gpOsc intersectSet:gpClaimed];
+        if (gpOsc.count > 0) {
+            [onScreenControls handleTouchCancelledEvent:gpOsc];
         }
+#if !TARGET_OS_TV
+        for (UITouch *touch in gpConsumed) {
+            [_gpNormalPencilTouches removeObject:touch];
+            if ([_gpStylusTouches containsObject:touch]) {
+                // Should not happen (stylus routes), but a
+                // consumed stylus lift must release its DOWN.
+                [self sendStylusEvent:touch force:YES];
+                [_gpStylusTouches removeObject:touch];
+            }
+        }
+#endif
+    }
+    [_gpConsumedTouches minusSet:touches];
+    [_gpKeyboardGestureTouches minusSet:touches];
+    NSMutableSet *gpRest = [touches mutableCopy];
+    [gpRest minusSet:gpConsumed];
+    return gpRest;
+}
+
+- (void)touchesEnded:(NSSet *)touches withEvent:(UIEvent *)event {
+    [self gpCheckModalPresentation]; // Review-31: modal lag
+    [_gpActiveTouches minusSet:touches]; // Review-13 A7
+    touches = [self gpTouchesAfterConsumedEnded:touches];
+    if (touches.count == 0) {
+        return;
     }
     Log(LOG_D, @"Touch up");
 
@@ -1886,16 +2268,11 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
 }
 
 - (void)touchesCancelled:(NSSet *)touches withEvent:(UIEvent *)event {
+    [self gpCheckModalPresentation]; // Review-31: modal lag
     [_gpActiveTouches minusSet:touches]; // Review-13 A7
-    {
-        NSMutableSet *gpRest = [touches mutableCopy];
-        [gpRest minusSet:_gpConsumedTouches];
-        [_gpConsumedTouches minusSet:touches];
-        [_gpKeyboardGestureTouches minusSet:touches];
-        touches = gpRest;
-        if (touches.count == 0) {
-            return;
-        }
+    touches = [self gpTouchesAfterConsumedEnded:touches];
+    if (touches.count == 0) {
+        return;
     }
     NSSet *remaining = touches;
 #if !TARGET_OS_TV
@@ -1927,6 +2304,7 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
 
 #if !TARGET_OS_TV
 - (void) updateCursorLocation:(CGPoint)location isMouse:(BOOL)isMouse {
+    [self gpCheckModalPresentation]; // Review-31: modal lag
     // Review-21 A1: superseded view — do not send its cursor
     // position into the new stream or capture a retained one.
     if (![GPInputGate gpIsOwner:_gpControllerSupport]
@@ -1988,6 +2366,7 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
 - (UIPointerRegion *)pointerInteraction:(UIPointerInteraction *)interaction
                        regionForRequest:(UIPointerRegionRequest *)request
                           defaultRegion:(UIPointerRegion *)defaultRegion API_AVAILABLE(ios(13.4)) {
+    [self gpCheckModalPresentation]; // Review-31: modal lag
     if (_gpInputSuspendedApplied) {
         return nil; // Review-30: no hidden pointer over the panel
     }
@@ -2030,14 +2409,24 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
 - (void)mouseWheelMovedContinuous:(UIPanGestureRecognizer *)gesture {
     // Review-26: owner only — established is the new
     // session's gate after a swap, not this view's.
-    if (![GPInputGate gpIsOwner:_gpControllerSupport]
-        || _gpInputSuspendedApplied) { // Review-30
-        _gpContinuousScrollBaseline = CGPointZero;
+    if (![GPInputGate gpIsOwner:_gpControllerSupport]) {
+        return;
+    }
+    [self gpCheckModalPresentation]; // Review-31: modal lag
+    if (_gpInputSuspendedApplied) { // Review-30
+        // Review-31: rebaseline to the live translation —
+        // zeroing it made the first post-resume event jump
+        // by the whole suspended travel.
+        _gpContinuousScrollBaseline = [gesture translationInView:self];
         _gpContinuousScrollResidual = CGPointZero;
+        _gpContinuousScrollNeedsRebaseline = YES;
         return;
     }
     switch (gesture.state) {
         case UIGestureRecognizerStateBegan:
+            _gpContinuousScrollBaseline =
+                [gesture translationInView:self]; // Review-31
+            _gpContinuousScrollNeedsRebaseline = NO;
             // Review-30: a residual from a gesture long past
             // (or another device) must not leak into this one.
             if ([NSDate timeIntervalSinceReferenceDate]
@@ -2065,6 +2454,14 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
     }
 
     CGPoint currentScrollTranslation = [gesture translationInView:self];
+    if (_gpContinuousScrollNeedsRebaseline) {
+        // Review-31: gesture spanned suspension/owner
+        // change with no event in between — rebaseline,
+        // send nothing for the covered travel.
+        _gpContinuousScrollNeedsRebaseline = NO;
+        _gpContinuousScrollBaseline = currentScrollTranslation;
+        return;
+    }
     const double translationMultiplier = 120 * 20; // WHEEL_DELTA * 20
     CGPoint delta = CGPointMake(
         currentScrollTranslation.x - _gpContinuousScrollBaseline.x,
@@ -2094,6 +2491,10 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
         if (sendY != 0) {
             LiSendHighResScrollEvent((short)sendY);
             _gpContinuousScrollResidual.y -= sendY;
+            // Review-31: drop clamped excess beyond the
+            // send; keep only the sub-unit fraction.
+            _gpContinuousScrollResidual.y -=
+                trunc(_gpContinuousScrollResidual.y);
         }
     }
     if (self.bounds.size.width > 0) {
@@ -2105,19 +2506,28 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
             // Direction is reversed from vertical scrolling
             LiSendHighResHScrollEvent((short)-sendX);
             _gpContinuousScrollResidual.x -= sendX;
+            _gpContinuousScrollResidual.x -=
+                trunc(_gpContinuousScrollResidual.x); // Review-31
         }
     }
 }
 
 - (void)mouseWheelMovedDiscrete:(UIPanGestureRecognizer *)gesture {
-    if (![GPInputGate gpIsOwner:_gpControllerSupport]
-        || _gpInputSuspendedApplied) { // Review-30
-        _gpDiscreteScrollBaseline = CGPointZero;
-        _gpDiscreteScrollResidual = CGPointZero;
+    if (![GPInputGate gpIsOwner:_gpControllerSupport]) {
         return; // Review-26: see mouseWheelMovedContinuous:
+    }
+    [self gpCheckModalPresentation]; // Review-31: modal lag
+    if (_gpInputSuspendedApplied) { // Review-30
+        _gpDiscreteScrollBaseline = [gesture translationInView:self];
+        _gpDiscreteScrollResidual = CGPointZero;
+        _gpDiscreteScrollNeedsRebaseline = YES; // Review-31
+        return;
     }
     switch (gesture.state) {
         case UIGestureRecognizerStateBegan:
+            _gpDiscreteScrollBaseline =
+                [gesture translationInView:self]; // Review-31
+            _gpDiscreteScrollNeedsRebaseline = NO;
             if ([NSDate timeIntervalSinceReferenceDate]
                     - _gpLastScrollGestureEnd > 2.0) {
                 _gpDiscreteScrollResidual = CGPointZero; // Review-30
@@ -2142,6 +2552,11 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
     // Using velocityInView is 0 for discrete scroll events
     // when scrolling very slowly, but translationInView does work.
     CGPoint currentScrollTranslation = [gesture translationInView:self];
+    if (_gpDiscreteScrollNeedsRebaseline) {
+        _gpDiscreteScrollNeedsRebaseline = NO; // Review-31
+        _gpDiscreteScrollBaseline = currentScrollTranslation;
+        return;
+    }
     CGPoint delta = CGPointMake(
         currentScrollTranslation.x - _gpDiscreteScrollBaseline.x,
         currentScrollTranslation.y - _gpDiscreteScrollBaseline.y);
@@ -2172,6 +2587,9 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
         if (clicksY != 0) {
             LiSendScrollEvent((signed char)clicksY);
             _gpDiscreteScrollResidual.y -= clicksY * pointsPerClick;
+            // Review-31: drop clamped excess, keep sub-click.
+            _gpDiscreteScrollResidual.y =
+                fmod(_gpDiscreteScrollResidual.y, pointsPerClick);
         }
     }
 
@@ -2183,6 +2601,8 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
             // Direction is reversed from vertical scrolling
             LiSendHScrollEvent((signed char)-clicksX);
             _gpDiscreteScrollResidual.x -= clicksX * pointsPerClick;
+            _gpDiscreteScrollResidual.x =
+                fmod(_gpDiscreteScrollResidual.x, pointsPerClick); // Review-31
         }
     }
 }
@@ -2224,10 +2644,16 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
             @"keycode": @(event.keycode), @"modifier": @0}];
         return NO;
     }
+    [self gpCancelPaste]; // Review-31: Return is live input
     NSUInteger gpGeneration = [StreamView gpCurrentKeyGeneration];
     NSUInteger gpGateGeneration = [GPInputGate gpGeneration];
+    NSUInteger gpMomentaryGeneration =
+        atomic_load(&gpMomentaryGenerationStorage);
     dispatch_async([StreamView gpKeyQueue], ^{
-        if (gpGeneration != [StreamView gpCurrentKeyGeneration]) {
+        if (gpGeneration != [StreamView gpCurrentKeyGeneration]
+            || gpMomentaryGeneration
+                != atomic_load(&gpMomentaryGenerationStorage)
+            || [GPInputGate gpIsInputSuspended]) {
             return;
         }
         [GPInputGate gpBeginTypedTextModifierSuspension];
@@ -2243,6 +2669,7 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
     // must not stay set or the next keyboard open is swallowed.
     isInputingText = false;
     atomic_fetch_add(&gpKeyboardGenerationStorage, 1); // Review-30
+    [self gpCancelPaste]; // Review-31: keyboard close drops pending paste
     // Review-24: owner only (a superseded view ending
     // editing dropped modifiers the new stream was using),
     // and deferred until every mouse button is up —
@@ -2346,9 +2773,19 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
 // physical/toolbar modifiers are neutralized around it so
 // it cannot become Ctrl+chars shortcuts.
 - (void)gpDispatchTypedText:(NSString *)inputText {
+    [self gpDispatchTypedText:inputText cancelPaste:YES];
+}
+- (void)gpDispatchTypedText:(NSString *)inputText
+                cancelPaste:(BOOL)cancelPaste {
     if (![GPInputGate gpIsOwner:_gpControllerSupport]
         || _gpInputSuspendedApplied) {
         return;
+    }
+    // Review-31: live typing cancels an in-flight paste
+    // instead of queueing behind it (flush replays pass
+    // cancelPaste:NO to keep arrival order).
+    if (cancelPaste) {
+        [self gpCancelPaste];
     }
     if (![GPInputGate gpIsEstablished]) {
         [self gpQueuePendingMomentary:
@@ -2358,8 +2795,13 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
     // Review-25: capture generations at queue time.
     NSUInteger gpGeneration = [StreamView gpCurrentKeyGeneration];
     NSUInteger gpGateGeneration = [GPInputGate gpGeneration];
+    NSUInteger gpMomentaryGeneration =
+        atomic_load(&gpMomentaryGenerationStorage); // Review-31
     dispatch_async([StreamView gpKeyQueue], ^{
         if (gpGeneration != [StreamView gpCurrentKeyGeneration]
+            || gpMomentaryGeneration
+                != atomic_load(&gpMomentaryGenerationStorage)
+            || [GPInputGate gpIsInputSuspended]
             || ![GPInputGate gpIsEstablished]) {
             return;
         }
@@ -2386,7 +2828,16 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
                 }
             }
             for (int i = 1; i < [inputText length]; i++) {
-                if (gpGeneration != [StreamView gpCurrentKeyGeneration]) {
+                // Review-31: typed text spanning a modal
+                // aborts instead of resuming as shortcuts
+                // under modifiers replayed on resume (the
+                // gate also withholds suppressed modifiers
+                // from replay while this block runs).
+                if (gpGeneration != [StreamView gpCurrentKeyGeneration]
+                    || gpMomentaryGeneration
+                        != atomic_load(&gpMomentaryGenerationStorage)
+                    || [GPInputGate gpIsInputSuspended]
+                    || [GPInputGate gpIsTeardownSuppressed]) {
                     break;
                 }
                 struct KeyEvent event = [KeyboardSupport translateKeyEvent:[inputText characterAtIndex:i] withModifierFlags:0];
@@ -2420,6 +2871,12 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
         || ![GPInputGate gpIsOwner:_gpControllerSupport]
         || _gpInputSuspendedApplied) {
         return;
+    }
+    // Review-31: a new paste supersedes a queued one.
+    for (NSDictionary *item in [_gpPendingMomentary copy]) {
+        if ([item[@"type"] isEqualToString:@"paste"]) {
+            [_gpPendingMomentary removeObject:item];
+        }
     }
     NSString *normalized = [[[text stringByReplacingOccurrencesOfString:@"\r\n" withString:@"\n"]
                             stringByReplacingOccurrencesOfString:@"\r" withString:@"\n"]
@@ -2506,10 +2963,19 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
 // double after release. Dedupe by keycode + press time,
 // here and again at queue execution (order can flip).
 - (BOOL)gpKeyCommandIsPhysicalDuplicate:(struct KeyEvent)event {
+    return [self gpKeyCommandIsPhysicalDuplicate:event
+        atTime:[NSDate timeIntervalSinceReferenceDate]];
+}
+// Review-31: dedupe binds to the command's ARRIVAL time,
+// not queue-execution time — queued behind a long paste
+// block, the 150 ms window expired and the duplicate
+// sent anyway. A physical press recorded slightly after
+// arrival still matches (fabs window in KeyboardSupport).
+- (BOOL)gpKeyCommandIsPhysicalDuplicate:(struct KeyEvent)event
+                                 atTime:(NSTimeInterval)time {
     return event.keycode != 0
         && [KeyboardSupport gpPhysicalKeyRecentlyPressed:
-                (short)event.keycode
-            atTime:[NSDate timeIntervalSinceReferenceDate]];
+                (short)event.keycode atTime:time];
 }
 
 - (void)specialCharPressed:(UIKeyCommand *)cmd {
@@ -2533,10 +2999,17 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
 }
 
 - (void)sendLowLevelEvent:(struct KeyEvent)event {
-    [self sendLowLevelEvent:event generation:[StreamView gpCurrentKeyGeneration]];
+    [self sendLowLevelEvent:event
+                 generation:[StreamView gpCurrentKeyGeneration]
+                arrivalTime:[NSDate timeIntervalSinceReferenceDate]
+                cancelPaste:YES];
 }
 
-- (void)sendLowLevelEvent:(struct KeyEvent)event generation:(NSUInteger)gpGeneration {
+- (void)sendLowLevelEvent:(struct KeyEvent)event
+               generation:(NSUInteger)gpGeneration
+              arrivalTime:(NSTimeInterval)arrivalTime
+              cancelPaste:(BOOL)cancelPaste {
+    [self gpCheckModalPresentation]; // Review-31: modal lag
     // Review-11 A-L6: skip unmapped keys before queueing.
     // Review-25: owner only, gate generation captured at
     // queue time (see onKeyboardPressed:).
@@ -2544,6 +3017,11 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
         || ![GPInputGate gpIsOwner:_gpControllerSupport]
         || _gpInputSuspendedApplied) { // Review-30
         return;
+    }
+    // Review-31: a live key command (Esc included) cancels
+    // an in-flight paste instead of queueing behind it.
+    if (cancelPaste) {
+        [self gpCancelPaste];
     }
     if (![GPInputGate gpIsEstablished]) {
         // Review-30: queue for establishment (5 s expiry in
@@ -2554,9 +3032,15 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
         return;
     }
     NSUInteger gpGateGeneration = [GPInputGate gpGeneration];
+    NSUInteger gpMomentaryGeneration =
+        atomic_load(&gpMomentaryGenerationStorage); // Review-31
     dispatch_async([StreamView gpKeyQueue], ^{
         if (gpGeneration != [StreamView gpCurrentKeyGeneration]
-            || [self gpKeyCommandIsPhysicalDuplicate:event]) {
+            || gpMomentaryGeneration
+                != atomic_load(&gpMomentaryGenerationStorage)
+            || [GPInputGate gpIsInputSuspended]
+            || [self gpKeyCommandIsPhysicalDuplicate:event
+                                               atTime:arrivalTime]) {
             return; // Review-30: held presses path owns it
         }
         [self gpSendKeyEventInline:event gateGeneration:gpGateGeneration];
@@ -2679,6 +3163,33 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
 }
 
 - (void)gpTeardown {
+    // Review-31: suppress replay/flush first (backstop;
+    // StreamFrame suppresses before its pre-teardown
+    // resume — see the header).
+    [self gpSetTeardownImminent:YES];
+    [GPInputGate gpSetModalRefreshHandler:nil
+                                    owner:_gpControllerSupport];
+    // Review-31: a sent hover leaves with the stream.
+    if (_gpHoverActive
+        && [GPInputGate gpIsOwner:_gpControllerSupport]
+        && [GPInputGate gpIsEstablished]
+        && (LiGetHostFeatureFlags() & LI_FF_PEN_TOUCH_EVENTS)) {
+        LiSendPenEvent(LI_TOUCH_EVENT_HOVER_LEAVE, LI_TOOL_TYPE_PEN, 0,
+                       0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                       LI_ROT_UNKNOWN, LI_TILT_UNKNOWN);
+    }
+    _gpHoverActive = NO;
+    if (_gpStylusDownSent.count > 0
+        && [GPInputGate gpIsOwner:_gpControllerSupport]
+        && [GPInputGate gpIsEstablished]
+        && (LiGetHostFeatureFlags() & LI_FF_PEN_TOUCH_EVENTS)) {
+        for (UITouch *gpPenTouch in [_gpStylusDownSent copy]) {
+            LiSendPenEvent(LI_TOUCH_EVENT_UP, LI_TOOL_TYPE_PEN, 0,
+                           0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                           LI_ROT_UNKNOWN, LI_TILT_UNKNOWN);
+        }
+    }
+    [_gpStylusDownSent removeAllObjects];
     [self gpCancelPaste]; // Review-30
     [_gpModalCheckTimer invalidate];
     _gpModalCheckTimer = nil;
@@ -2735,6 +3246,8 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
     [_gpStylusTouches removeAllObjects];
     [_gpNormalPencilTouches removeAllObjects];
     [_gpStylusDownPending removeAllObjects]; // Review-15 A3
+    [_gpStylusDownSent removeAllObjects]; // Review-31
+    _gpIndirectShadowMask = 0;
     _gpPendingCursorValid = NO; // Review-20 A1
     _gpPendingHoverValid = NO;
 }
@@ -2773,8 +3286,12 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
     // new stream's cursor (established alone is the new
     // session's gate, not this view's).
     if (![GPInputGate gpIsOwner:_gpControllerSupport]) return;
+    [self gpCheckModalPresentation]; // Review-31: modal lag
     if (![GPInputGate gpIsEstablished]
-        || _gpInputSuspendedApplied) return; // Review-14/30
+        || _gpInputSuspendedApplied) {
+        [_gpX1Accumulators removeObjectForKey:identifier.UUIDString];
+        return; // Review-14/30
+    }
     // Review-30: per-device accumulator, clamped send with
     // capped retained excess (the (short) cast wrapped).
     if (_gpX1Accumulators == nil) {
@@ -2792,8 +3309,9 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
         accumulator[1].doubleValue + deltaY / X1_MOUSE_SPEED_DIVISOR));
     short shortX = (short)MAX(-32767.0, MIN(32767.0, trunc(accX)));
     short shortY = (short)MAX(-32767.0, MIN(32767.0, trunc(accY)));
-    accumulator[0] = @(accX - shortX);
-    accumulator[1] = @(accY - shortY);
+    // Review-31: drop clamped excess, keep sub-unit only.
+    accumulator[0] = @((accX - shortX) - trunc(accX - shortX));
+    accumulator[1] = @((accY - shortY) - trunc(accY - shortY));
     if (shortX == 0 && shortY == 0) {
         return;
     }
@@ -2816,6 +3334,7 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
 
 - (void)mouseDownWithIdentifier:(NSUUID * _Nonnull)identifier button:(enum X1MouseButton)button {
     if (![GPInputGate gpIsOwner:_gpControllerSupport]) return; // Review-24
+    [self gpCheckModalPresentation]; // Review-31: modal lag
     int hostButton = [self buttonFromX1ButtonCode:button];
     if (hostButton < 0) {
         return; // Review-13 A5: never send button -1
@@ -2826,6 +3345,7 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
 
 - (void)mouseUpWithIdentifier:(NSUUID * _Nonnull)identifier button:(enum X1MouseButton)button {
     if (![GPInputGate gpIsOwner:_gpControllerSupport]) return; // Review-24
+    [self gpCheckModalPresentation]; // Review-31: modal lag
     int hostButton = [self buttonFromX1ButtonCode:button];
     if (hostButton < 0) {
         return; // Review-13 A5
@@ -2836,6 +3356,7 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
 
 - (void)wheelDidScrollWithIdentifier:(NSUUID * _Nonnull)identifier deltaZ:(int8_t)deltaZ {
     if (![GPInputGate gpIsOwner:_gpControllerSupport]) return; // Review-24
+    [self gpCheckModalPresentation]; // Review-31: modal lag
     if ([GPInputGate gpIsEstablished]
         && !_gpInputSuspendedApplied) LiSendScrollEvent(deltaZ); // Review-14/30
 }

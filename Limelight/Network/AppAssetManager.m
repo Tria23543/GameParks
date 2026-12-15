@@ -159,11 +159,17 @@ static const int MAX_REQUEST_COUNT = 4;
 // GPBoxArtCacheBudgetBytes, evict oldest-modified first —
 // stale hosts and long-unseen apps go before current art.
 // Runs on a serial background queue; calls coalesce, and the
-// protected paths of coalesced calls accumulate (a just-
-// written cover, or the directory of the host whose retrieve
-// pass triggered this, is never the eviction victim of the
-// pass that produced it — evicting it would just re-queue
-// the same fetch). Evicted covers are ordinary cache misses
+// protected paths of coalesced calls accumulate. A protected
+// FILE (a just-written cover) is never evicted by the pass
+// that produced it — evicting it would just re-queue the
+// same fetch. A protected DIRECTORY (the host whose retrieve
+// pass triggered this) only lowers its files' eviction
+// priority: Review-31, it used to exempt the whole directory,
+// so a current host whose own art alone exceeded the budget
+// defeated enforcement entirely and the cache grew without
+// bound. Unprotected files evict oldest-first, then files
+// inside protected directories oldest-first, until the
+// budget holds. Evicted covers are ordinary cache misses
 // and re-fetch on the next retrieve trigger.
 + (void) gpEnforceBoxArtCacheBudgetProtectingPath:(NSString*)protectedPath {
     static dispatch_queue_t enforcementQueue;
@@ -239,29 +245,54 @@ static const int MAX_REQUEST_COUNT = 4;
             if (bDate == nil) return NSOrderedDescending;
             return [aDate compare:bDate];
         }];
+        // Review-31: two eviction tiers over the same
+        // oldest-first order — unprotected files, then
+        // files inside a protected directory. A file that
+        // IS a protected path (just written) is in neither
+        // tier and is never evicted by this pass.
+        NSMutableArray<NSURL*> *unprotectedFiles =
+            [NSMutableArray array];
+        NSMutableArray<NSURL*> *directoryProtectedFiles =
+            [NSMutableArray array];
         for (NSURL *fileURL in files) {
-            if (totalBytes <= GPBoxArtCacheBudgetBytes) {
-                break;
-            }
             NSString *filePath = fileURL.path;
-            BOOL isProtected = NO;
+            BOOL isProtectedFile = NO;
+            BOOL isInProtectedDirectory = NO;
             for (NSString *protected in protectedPaths) {
-                if ([filePath isEqualToString:protected]
-                    || [filePath hasPrefix:
-                        [protected stringByAppendingString:@"/"]]) {
-                    isProtected = YES;
+                if ([filePath isEqualToString:protected]) {
+                    isProtectedFile = YES;
                     break;
                 }
+                if ([filePath hasPrefix:
+                        [protected stringByAppendingString:@"/"]]) {
+                    isInProtectedDirectory = YES;
+                }
             }
-            if (isProtected) {
+            if (isProtectedFile) {
                 continue;
             }
-            NSNumber *fileSize = nil;
-            [fileURL getResourceValue:&fileSize
-                               forKey:NSURLFileSizeKey error:nil];
-            if ([[NSFileManager defaultManager] removeItemAtURL:fileURL
-                                                          error:nil]) {
-                totalBytes -= fileSize.unsignedLongLongValue;
+            if (isInProtectedDirectory) {
+                [directoryProtectedFiles addObject:fileURL];
+            } else {
+                [unprotectedFiles addObject:fileURL];
+            }
+        }
+        for (NSArray<NSURL*> *tier in
+             @[unprotectedFiles, directoryProtectedFiles]) {
+            for (NSURL *fileURL in tier) {
+                if (totalBytes <= GPBoxArtCacheBudgetBytes) {
+                    break;
+                }
+                NSNumber *fileSize = nil;
+                [fileURL getResourceValue:&fileSize
+                                   forKey:NSURLFileSizeKey error:nil];
+                if ([[NSFileManager defaultManager] removeItemAtURL:fileURL
+                                                              error:nil]) {
+                    totalBytes -= fileSize.unsignedLongLongValue;
+                }
+            }
+            if (totalBytes <= GPBoxArtCacheBudgetBytes) {
+                break;
             }
         }
         Log(LOG_I, @"AppAssetManager: box-art cache budget "
@@ -652,8 +683,10 @@ static NSString * const GPBoxArtSignatureDefaultsKey = @"GPBoxArtListSignaturesV
     }
     // Also enforce the total budget on a pass that wrote
     // nothing (a pre-cap cache can already be far over it);
-    // this host's own directory is protected so the pass
-    // does not evict art it just decided to keep.
+    // this host's own directory is deprioritised, not
+    // exempt (Review-31): its oldest art still evicts once
+    // everything unprotected is gone, or a current host
+    // over budget alone would defeat enforcement.
     [AppAssetManager gpEnforceBoxArtCacheBudgetProtectingPath:
         [AppAssetManager boxArtDirectoryForHostKey:hostKey]];
 }

@@ -16,12 +16,30 @@
 
 +(AppListResponse*) getAppListForHost:(TemporaryHost*)host {
     HttpManager* hMan = [[HttpManager alloc] initWithHost:host];
-    
+
+    // Review-31: total budget across retries. Each applist
+    // attempt can burn HttpManager's 45 s overall deadline
+    // (plus an HTTPS-port lookup), and discovery is paused
+    // for the host while this runs — five deadline failures
+    // held the pause for ~229 s. Quick transient failures
+    // still retry up to 5 times, but no retry starts once
+    // the budget is spent, and an attempt that itself ran
+    // to the deadline is not retried at all: a host that
+    // trickled for 45 s will trickle again, and the next
+    // user-triggered fetch is the retry.
+    static const NSTimeInterval GPAppListRetryBudgetSeconds = 90;
+    NSTimeInterval budgetStart =
+        [NSProcessInfo processInfo].systemUptime;
+
     // Try up to 5 times to get the app list
     AppListResponse* appListResp = nil;
     for (int i = 0; i < 5; i++) {
+        NSTimeInterval attemptStart =
+            [NSProcessInfo processInfo].systemUptime;
         appListResp = [[AppListResponse alloc] init];
         [hMan executeRequestSynchronously:[HttpRequest requestForResponse:appListResp withUrlRequest:[hMan newAppListRequest]]];
+        NSTimeInterval attemptSeconds =
+            [NSProcessInfo processInfo].systemUptime - attemptStart;
         // Status-ok but EMPTY is not a usable list: applying
         // it wiped every stored app (and favourites/hidden
         // state). Retry it as transient; if it stays empty,
@@ -55,16 +73,30 @@
             BOOL transient = !definitiveTLSOrAuth
                 && (status <= 0 || status == 408 || status == 425
                     || status == 429 || status >= 500);
-            if (!transient || i == 4) {
+            // Review-31: deadline failure (the attempt ran
+            // ~the 45 s overall deadline): no further retry,
+            // however transient the code. And no retry
+            // STARTS unless a full deadline attempt still
+            // fits the budget — starting one at 59 s would
+            // hold the discovery pause to ~104 s.
+            NSTimeInterval elapsed =
+                [NSProcessInfo processInfo].systemUptime - budgetStart;
+            if (!transient || i == 4
+                || attemptSeconds >= 40
+                || elapsed + 45 >= GPAppListRetryBudgetSeconds) {
                 break;
             }
             // 429 (host busy/rate-limiting) and the empty-list
             // 502 (host still coming up) back off 1s, 2s, 3s,
             // 3s instead of hammering every second; every
             // other transient keeps the existing flat 1s.
+            // The sleep never runs past the budget.
             NSTimeInterval delay = (status == 429 || emptyAppList)
                 ? MIN(i + 1, 3) : 1;
-            [NSThread sleepForTimeInterval:delay];
+            delay = MIN(delay, GPAppListRetryBudgetSeconds - elapsed);
+            if (delay > 0) {
+                [NSThread sleepForTimeInterval:delay];
+            }
         }
         else {
             Log(LOG_I, @"App list successfully retreived - took %d tries", i);

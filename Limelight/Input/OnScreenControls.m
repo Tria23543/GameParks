@@ -267,6 +267,11 @@ static float L3_Y;
         [_gpParkedRsTouches removeAllObjects];
         [_gpParkedDpadTouches removeAllObjects];
         _gpPulseFlags = 0;
+        // Review-31: latch dies with Off even when the
+        // rebuild below is visibility-gated.
+        l3Set = NO; r3Set = NO;
+        _l3Button.borderWidth = 0.0f;
+        _r3Button.borderWidth = 0.0f;
         if (!_visible) {
             [_controllerSupport clearButtonFlag:_controller
                                           flags:A_FLAG | B_FLAG | X_FLAG | Y_FLAG
@@ -456,8 +461,19 @@ static float L3_Y;
     _rsTapStartDate = nil;
     _lsTapDragged = NO;
     _rsTapDragged = NO;
-    l3Set = NO;
-    r3Set = NO;
+    // Review-31: an L3/R3 latch survives a rebuild
+    // (rotation/layout/level re-apply) when the new
+    // layout still has latch buttons to unlatch it with;
+    // it clears only where they are absent (Off, Simple,
+    // frosted Xbox centre-tap, Auto variants without
+    // them), or it would stick with no way off.
+    BOOL gpLatchUiPresent =
+        (_level == OnScreenControlsLevelFull && _controllerLayout != 1)
+        || _level == OnScreenControlsLevelAutoGCExtendedGamepad;
+    if (!gpLatchUiPresent) {
+        l3Set = NO;
+        r3Set = NO;
+    }
     _l3Button.borderWidth = 0.0f;
     _r3Button.borderWidth = 0.0f;
     _leftStick.borderWidth = 0.0f;
@@ -582,6 +598,11 @@ static float L3_Y;
         default:
             Log(LOG_W, @"Unknown on-screen controls level: %d", (int)_level);
             break;
+    }
+    if (gpLatchUiPresent && (l3Set || r3Set)) {
+        _l3Button.borderWidth = l3Set ? 2.0f : 0.0f;
+        _r3Button.borderWidth = r3Set ? 2.0f : 0.0f;
+        [self gpRecomputeButtonFlags]; // Review-31: latch back in aggregate
     }
     // Review-30: resume still-down fingers into the new
     // layout/level by re-running touch-down hit-testing at
@@ -1157,7 +1178,9 @@ static float L3_Y;
 - (void) gpPulseStickClick:(BOOL)left {
     // Review-25: a superseded stream's OSC must not pulse
     // into the new session (see the timer guard below).
-    if (![GPInputGate gpIsOwner:_controllerSupport]) {
+    if (![GPInputGate gpIsOwner:_controllerSupport]
+        || [GPInputGate gpIsInputSuspended] // Review-31: lift behind panel
+        || [GPInputGate gpIsTeardownSuppressed]) {
         return;
     }
     CALayer* stick = left ? _leftStick : _rightStick;
@@ -1321,6 +1344,7 @@ static float L3_Y;
 }
 
 - (BOOL) handleTouchMovedEvent:touches {
+    [GPInputGate gpRefreshModalSuspension]; // Review-31: modal lag
     BOOL updated = false;
     BOOL buttonTouch = false;
     float rsMaxX = RS_CENTER_X + STICK_OUTER_SIZE / 2;
@@ -1483,7 +1507,45 @@ static float L3_Y;
         } else if (touch == _r3Touch) {
             buttonTouch = true;
         }
-        if ([_deadTouches containsObject:touch]) {
+        else if ([_deadTouches containsObject:touch]) {
+            // Review-31: a finger parked by an ABXY slot
+            // takeover kept its (possibly slide-transferred)
+            // flag frozen — sliding off the cluster while
+            // parked left the button stuck down until lift.
+            // Re-evaluate its transfer like a live ABXY
+            // finger. Other parked flags are held buttons
+            // and stay until lift/resume.
+            NSValue *gpKey = [NSValue valueWithPointer:
+                (__bridge const void *)touch];
+            int gpParkedFlag = [_gpTouchFlags[gpKey] intValue];
+            if (gpParkedFlag & (A_FLAG | B_FLAG | X_FLAG | Y_FLAG)) {
+                int gpFlag = 0;
+                if ([self gpFrosted]) {
+                    if (_frostAbxyBg.superlayer != nil
+                        && hypotf(touchLocation.x - BUTTON_CENTER_X,
+                                  touchLocation.y - BUTTON_CENTER_Y) < 76) {
+                        CALayer* layer = [self gpNearestLayer:
+                            @[_aButton, _bButton, _xButton, _yButton]
+                            point:touchLocation];
+                        gpFlag = (layer == _aButton) ? A_FLAG
+                            : (layer == _bButton) ? B_FLAG
+                            : (layer == _xButton) ? X_FLAG : Y_FLAG;
+                    }
+                } else if (_aButton.superlayer != nil
+                           && [_aButton.presentationLayer hitTest:touchLocation]) {
+                    gpFlag = A_FLAG;
+                } else if (_bButton.superlayer != nil
+                           && [_bButton.presentationLayer hitTest:touchLocation]) {
+                    gpFlag = B_FLAG;
+                } else if (_xButton.superlayer != nil
+                           && [_xButton.presentationLayer hitTest:touchLocation]) {
+                    gpFlag = X_FLAG;
+                } else if (_yButton.superlayer != nil
+                           && [_yButton.presentationLayer hitTest:touchLocation]) {
+                    gpFlag = Y_FLAG;
+                }
+                [self gpTouchFlag:touch flag:gpFlag];
+            }
             updated = true;
         }
     }
@@ -1494,6 +1556,7 @@ static float L3_Y;
 }
 
 - (BOOL)handleTouchDownEvent:touches {
+    [GPInputGate gpRefreshModalSuspension]; // Review-31: modal lag
     BOOL updated = false;
     BOOL stickTouch = false;
     for (UITouch* touch in touches) {
@@ -1646,6 +1709,15 @@ static float L3_Y;
     if (updated) {
         [_controllerSupport updateFinished:_controller];
     }
+    // Review-31: an OSC press is live input — it cancels
+    // an in-flight paste. Resume-finger re-hit-tests
+    // during suspension are excluded (paste already
+    // cancelled by the suspension itself).
+    if ((updated || stickTouch)
+        && ![GPInputGate gpIsInputSuspended]
+        && [GPInputGate gpIsOwner:_controllerSupport]) {
+        [GPInputGate gpNoteLiveInput];
+    }
     return updated || stickTouch;
 }
 
@@ -1654,6 +1726,7 @@ static float L3_Y;
 }
 
 - (BOOL)handleTouchUpEvent:(NSSet*)touches cancelled:(BOOL)cancelled {
+    [GPInputGate gpRefreshModalSuspension]; // Review-31: modal lag
     BOOL updated = false;
     BOOL touched = false;
     for (UITouch* touch in touches) {

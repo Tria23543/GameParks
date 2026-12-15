@@ -97,17 +97,35 @@ static NSMutableDictionary<NSNumber*, NSNumber*>* gpLastPhysicalDownTime;
 
 + (BOOL) gpPhysicalKeyRecentlyPressed:(short)keycode atTime:(NSTimeInterval)time {
     @synchronized ([KeyboardSupport class]) {
-        if (gpHeldKeys[@(keycode)] != nil) {
-            return YES; // held right now via presses
+        // Review-31: keypad Enter / Globe carry internal
+        // identity bits (below) but dedupe as Return/Escape.
+        NSArray<NSNumber *> *identities = @[@(keycode)];
+        if (keycode == 0x0D) identities = @[@0x0D, @0x200D];
+        else if (keycode == 0x1B) identities = @[@0x1B, @0x401B];
+        for (NSNumber *identity in identities) {
+            if (gpHeldKeys[identity] != nil) {
+                return YES; // held right now via presses
+            }
+            NSNumber *lastDown = gpLastPhysicalDownTime[identity];
+            if (lastDown != nil
+                && fabs(time - lastDown.doubleValue) < 0.150) {
+                return YES;
+            }
         }
-        NSNumber *lastDown = gpLastPhysicalDownTime[@(keycode)];
-        return lastDown != nil
-            && fabs(time - lastDown.doubleValue) < 0.150;
+        return NO;
     }
 }
 
-// Review-30: VK -> GCKeyCode (HID usage) for the keys
-// sendKeyEvent: can produce, minus Caps Lock (see header).
+// Review-30/31: VK -> GCKeyCode (HID usage) for every key
+// sendKeyEvent: can produce. Toggle keys are excluded
+// entirely — Caps Lock, Num Lock, Scroll Lock and Insert:
+// their sampled pressed state is a toggle state, not a
+// physical hold, so sample-pressing toggles the host
+// blind and sample-releasing drops a real hold (the Caps
+// rule, applied to all four). Keypad Enter (0x200D) and
+// Globe (0x401B) carry internal identity bits so they do
+// not conflate with main Enter / Escape in held tracking
+// or the gate; GPInputGate strips the bits on send.
 + (NSDictionary<NSNumber*, NSNumber*>*) gpVkToGcKeyCode {
     static NSDictionary<NSNumber*, NSNumber*>* map;
     static dispatch_once_t onceToken;
@@ -124,15 +142,31 @@ static NSMutableDictionary<NSNumber*, NSNumber*>* gpLastPhysicalDownTime;
         for (int i = 0; i < 12; i++) { // F1-F12
             m[@(0x70 + i)] = @(0x3A + i);
         }
+        for (int i = 0; i < 12; i++) { // F13-F24 (Review-31)
+            m[@(0x7C + i)] = @(0x68 + i);
+        }
+        for (int i = 0; i < 9; i++) { // keypad 1-9
+            m[@(0x61 + i)] = @(0x59 + i);
+        }
+        m[@0x60] = @0x62; // keypad 0
         NSDictionary<NSNumber*, NSNumber*>* specials = @{
             @0x0D: @0x28, @0x1B: @0x29, @0x08: @0x2A, @0x09: @0x2B,
             @0x20: @0x2C, @0xBD: @0x2D, @0xBB: @0x2E, @0xDB: @0x2F,
             @0xDD: @0x30, @0xDC: @0x31, @0xBA: @0x33, @0xDE: @0x34,
             @0xC0: @0x35, @0xBC: @0x36, @0xBE: @0x37, @0xBF: @0x38,
-            @0x2C: @0x46, @0x91: @0x47, @0x13: @0x48, @0x2D: @0x49,
+            @0x2C: @0x46, @0x13: @0x48,
             @0x24: @0x4A, @0x21: @0x4B, @0x2E: @0x4C, @0x23: @0x4D,
             @0x22: @0x4E, @0x27: @0x4F, @0x25: @0x50, @0x28: @0x51,
-            @0x26: @0x52, @0x90: @0x53,
+            @0x26: @0x52,
+            // Review-31: keypad operators, NonUS, misc —
+            // all producible by sendKeyEvent: but missing
+            // here, so a joining keyboard holding one was
+            // lost and a departed one stuck.
+            @0x6F: @0x54, @0x6A: @0x55, @0x6D: @0x56,
+            @0x6B: @0x57, @0x200D: @0x58, @0x6E: @0x63,
+            @0xE2: @0x64, @0x6C: @0x85, @0x03: @0x9B,
+            @0x0C: @0x9C, @0xF7: @0xA3, @0xF8: @0xA4,
+            @0x401B: @669, // Globe (not Escape's HID)
             @0xA0: @0xE1, @0xA1: @0xE5, @0xA2: @0xE0, @0xA3: @0xE4,
             @0xA4: @0xE2, @0xA5: @0xE6, @0x5B: @0xE3, @0x5C: @0xE7,
         };
@@ -144,13 +178,49 @@ static NSMutableDictionary<NSNumber*, NSNumber*>* gpLastPhysicalDownTime;
 
 + (void) gpReconcileHeldKeys {
     if (@available(iOS 14.0, tvOS 14.0, *)) {
+        if ([GPInputGate gpIsTeardownSuppressed]) {
+            return; // Review-31: no replay into a dying stream
+        }
         GCKeyboardInput *input = GCKeyboard.coalescedKeyboard.keyboardInput;
         if (input == nil) {
             return; // no keyboard to sample; disconnect path releases
         }
         NSDictionary<NSNumber*, NSNumber*>* map = [self gpVkToGcKeyCode];
         BOOL suspended = [GPInputGate gpIsInputSuspended];
+        // Review-31: modifier order + mask. Dictionary order
+        // could press a main key before its modifier (or
+        // release the modifier first), and sampled presses
+        // carried modifier 0 even with Shift/Ctrl held.
+        // Press modifiers first, then the rest with the
+        // sampled mask; release in the reverse grouping.
+        NSSet<NSNumber *> *modifiers = [NSSet setWithArray:
+            @[@0xA0, @0xA1, @0xA2, @0xA3, @0xA4, @0xA5, @0x5B, @0x5C]];
+        char sampledMask = 0;
+        for (NSNumber *vk in modifiers) {
+            GCControllerButtonInput *button =
+                [input buttonForKeyCode:(GCKeyCode)map[vk].integerValue];
+            if (button != nil && button.pressed) {
+                switch (vk.intValue) {
+                    case 0xA0: case 0xA1: sampledMask |= MODIFIER_SHIFT; break;
+                    case 0xA2: case 0xA3: sampledMask |= MODIFIER_CTRL; break;
+                    case 0xA4: case 0xA5: sampledMask |= MODIFIER_ALT; break;
+                    default: sampledMask |= MODIFIER_META; break;
+                }
+            }
+        }
+        NSMutableArray<NSNumber *> *pressOrder = [NSMutableArray array];
+        NSMutableArray<NSNumber *> *releaseOrder = [NSMutableArray array];
         for (NSNumber *vk in map) {
+            if ([modifiers containsObject:vk]) {
+                [pressOrder insertObject:vk atIndex:0];
+                [releaseOrder addObject:vk];
+            } else {
+                [pressOrder addObject:vk];
+                [releaseOrder insertObject:vk atIndex:0];
+            }
+        }
+        // Releases first (stale holds), then presses.
+        for (NSNumber *vk in releaseOrder) {
             GCControllerButtonInput *button =
                 [input buttonForKeyCode:(GCKeyCode)map[vk].integerValue];
             if (button == nil) {
@@ -160,17 +230,39 @@ static NSMutableDictionary<NSNumber*, NSNumber*>* gpLastPhysicalDownTime;
             @synchronized ([KeyboardSupport class]) {
                 tracked = gpHeldKeys[vk] != nil;
             }
-            if (button.pressed && !tracked && !suspended) {
-                // Held on a joining keyboard, no press event
-                // ever fired for it in this stream.
-                [self gpTrackKey:(short)vk.integerValue down:YES modifiers:0];
-                [GPInputGate gpKey:(short)(0x8000 | vk.integerValue)
-                    down:YES modifier:0 nonNormalized:NO source:@"physical"];
-            } else if (!button.pressed && tracked) {
+            if (!button.pressed && tracked) {
                 // Held only on a departed keyboard: stuck.
                 [self gpTrackKey:(short)vk.integerValue down:NO modifiers:0];
                 [GPInputGate gpKey:(short)(0x8000 | vk.integerValue)
                     down:NO modifier:0 nonNormalized:NO source:@"physical"];
+            }
+        }
+        if (suspended) {
+            // Review-31: presses behind a panel are not
+            // recorded here; resume re-reconciles and
+            // presses whatever is still held then.
+            return;
+        }
+        for (NSNumber *vk in pressOrder) {
+            GCControllerButtonInput *button =
+                [input buttonForKeyCode:(GCKeyCode)map[vk].integerValue];
+            if (button == nil) {
+                continue;
+            }
+            BOOL tracked;
+            @synchronized ([KeyboardSupport class]) {
+                tracked = gpHeldKeys[vk] != nil;
+            }
+            if (button.pressed && !tracked) {
+                // Held on a joining keyboard, no press event
+                // ever fired for it in this stream.
+                char mask = sampledMask;
+                if (vk.intValue == 0x200D) {
+                    mask |= MODIFIER_EXTENDED; // keypad Enter
+                }
+                [self gpTrackKey:(short)vk.integerValue down:YES modifiers:mask];
+                [GPInputGate gpKey:(short)(0x8000 | vk.integerValue)
+                    down:YES modifier:mask nonNormalized:NO source:@"physical"];
             }
         }
     }
@@ -366,7 +458,8 @@ static NSMutableDictionary<NSNumber*, NSNumber*>* gpLastPhysicalDownTime;
                 keyCode = 0x6B;
                 break;
             case UIKeyboardHIDUsageKeypadEnter:
-                keyCode = 0x0D;
+                // Review-31: internal identity bit (see map).
+                keyCode = 0x200D;
                 modifierFlags |= MODIFIER_EXTENDED;
                 break;
             case UIKeyboardHIDUsageKeypadPeriod:
@@ -415,7 +508,10 @@ static NSMutableDictionary<NSNumber*, NSNumber*>* gpLastPhysicalDownTime;
                 keyCode = 0xA5;
                 break;
             case 669: // This value corresponds to the "Globe" or "Language" key on most Apple branded iPad keyboards.
-                keyCode = 0x1B; // This value corresponds to "Escape", which is missing from most Apple branded iPad keyboards.
+                // Review-31: Escape on the host, but a
+                // distinct internal identity from a real
+                // Escape key (see map).
+                keyCode = 0x401B;
                 break;
             default:
                 // Review-25: an unhandled usage (media /

@@ -85,11 +85,27 @@ static const int MAX_ATTEMPTS = 5;
     // OtherFailure so a recovered host is re-asked on the next
     // trigger instead of being suppressed for an hour.
     AppAssetRetrievalOutcome outcome = AppAssetRetrievalOutcomeOtherFailure;
+    // Review-31: total budget across retries, like the
+    // app-list fetch. Each attempt can burn HttpManager's
+    // 45 s appasset deadline; five deadline failures held
+    // a retriever slot (4 total) for ~233 s per cover.
+    // Quick transient failures still retry up to
+    // MAX_ATTEMPTS, an attempt that ran to the deadline
+    // is not retried, and no retry starts unless a full
+    // deadline attempt still fits the budget.
+    static const NSTimeInterval GPBoxArtRetryBudgetSeconds = 90;
+    NSTimeInterval budgetStart =
+        [NSProcessInfo processInfo].systemUptime;
+    NSTimeInterval lastAttemptSeconds = 0;
     int attempts = 0;
     while (![self isCancelled] && attempts++ < MAX_ATTEMPTS) {
+        NSTimeInterval attemptStart =
+            [NSProcessInfo processInfo].systemUptime;
         HttpManager* hMan = [[HttpManager alloc] initWithHost:_host];
         AppAssetResponse* appAssetResp = [[AppAssetResponse alloc] init];
         [hMan executeRequestSynchronously:[HttpRequest requestForResponse:appAssetResp withUrlRequest:[hMan newAppAssetRequestWithAppId:self.app.id]]];
+        lastAttemptSeconds =
+            [NSProcessInfo processInfo].systemUptime - attemptStart;
 
         // Whether THIS attempt proved the host has no art for this
         // app via a 200 with an undecodable body; reset per attempt
@@ -105,6 +121,28 @@ static const int MAX_ATTEMPTS = 5;
         // for empty bodies, so Sunshine's normal no-art shape — a
         // bare 404 with no body — was retried all 5 attempts.)
         NSInteger statusCode = appAssetResp.statusCode;
+        // Review-31: definitive TLS/auth failures are
+        // neither retryable nor proof of no art. A 401
+        // (Sunshine no longer paired with this client) used
+        // to fall into the 4xx arm below, stamp the
+        // definitive-no-art memory, and suppress the cover
+        // for an hour — including after the user re-paired,
+        // when the art would have fetched fine. TLS pin /
+        // certificate failures (-1200..-1207), authentication
+        // required (-1013) and user-cancelled authentication
+        // (-1012, HttpManager's raw pin-failure code) were
+        // retried all MAX_ATTEMPTS. All of these break at
+        // once as OtherFailure: no stamp, re-asked on the
+        // next trigger (e.g. after re-pairing).
+        BOOL definitiveTLSOrAuth = statusCode == 401
+            || statusCode == 403 || statusCode == 407
+            || (statusCode >= -1207 && statusCode <= -1200)
+            || statusCode == NSURLErrorUserAuthenticationRequired
+            || statusCode == NSURLErrorUserCancelledAuthentication;
+        if (definitiveTLSOrAuth) {
+            outcome = AppAssetRetrievalOutcomeOtherFailure;
+            break;
+        }
         // Review-12 B-L10: 408/425/429 are transient — treating
         // every 4xx as definitive suppressed art for an hour
         // after a timeout or rate-limit.
@@ -418,9 +456,20 @@ static const int MAX_ATTEMPTS = 5;
         // actually follow — after the final failed attempt the old
         // code still slept the full delay, holding a queue slot
         // ~2 s longer than necessary.
-        if (![self isCancelled] && attempts < MAX_ATTEMPTS) {
-            [NSThread sleepForTimeInterval:RETRY_DELAY];
+        // Review-31: and only when the budget allows another
+        // attempt (see GPBoxArtRetryBudgetSeconds above) —
+        // a deadline-length attempt, or elapsed time that
+        // leaves no room for one, ends the loop here instead
+        // of starting a retry that runs past the budget.
+        NSTimeInterval elapsed =
+            [NSProcessInfo processInfo].systemUptime - budgetStart;
+        if ([self isCancelled] || attempts >= MAX_ATTEMPTS
+            || lastAttemptSeconds >= 40
+            || elapsed + RETRY_DELAY + 45
+                >= GPBoxArtRetryBudgetSeconds) {
+            break;
         }
+        [NSThread sleepForTimeInterval:RETRY_DELAY];
     }
     self.retrievalOutcome = outcome;
     // GP v2.5 (A-65): report success/failure, not unconditional success.

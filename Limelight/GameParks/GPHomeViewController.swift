@@ -234,7 +234,7 @@ final class GPHomeViewController: GPBaseViewController {
         row.translatesAutoresizingMaskIntoConstraints = false
         scroll.addSubview(row)
         for (index, candidate) in switcherHosts.enumerated() {
-            let chip = GPChipButton(title: candidate.name ?? "PC")
+            let chip = GPChipButton(title: candidate.gpDisplayName())
             chip.tag = index
             chip.chipSelected = candidate === current
                 || (!(candidate.uuid?.isEmpty ?? true) && candidate.uuid == current.uuid)
@@ -285,7 +285,7 @@ final class GPHomeViewController: GPBaseViewController {
             dot.heightAnchor.constraint(equalToConstant: 10),
         ])
 
-        let nameLabel = gpLabel(host.name, font: GPFont.display(18, weight: .bold), color: GPColor.textPrimary, lines: 2)
+        let nameLabel = gpLabel(host.gpDisplayName(), font: GPFont.display(18, weight: .bold), color: GPColor.textPrimary, lines: 2)
         let titleRow = UIStackView(arrangedSubviews: [dot, nameLabel])
         titleRow.axis = .horizontal
         titleRow.alignment = .center
@@ -312,8 +312,11 @@ final class GPHomeViewController: GPBaseViewController {
         card.stack.addArrangedSubview(gpLabel(statusText, font: GPFont.body(13), color: GPColor.textSecondary, lines: 2))
 
         let session = GPSessionController.shared()
+        // Round-31: lastPingMs is age-gated in the session;
+        // label it Home only for a local connection.
         if host.state == .online, session.lastPingMs(for: host) >= 0 {
-            card.stack.addArrangedSubview(gpLabel("\(session.lastPingMs(for: host)) ms", font: GPFont.body(12, weight: .semibold), color: GPColor.accent, lines: 1))
+            let pingLabel = host.gpIsLocalConnection ? "Home ping" : "Ping"
+            card.stack.addArrangedSubview(gpLabel("\(pingLabel) \(session.lastPingMs(for: host)) ms", font: GPFont.body(12, weight: .semibold), color: GPColor.accent, lines: 1))
         }
 
         card.addTarget(self, action: #selector(hostCardTapped), for: .touchUpInside)
@@ -327,7 +330,7 @@ final class GPHomeViewController: GPBaseViewController {
         card.appKey = key
         card.accessibilityIdentifier = key
         heroAppKey = key
-        let nameLabel = gpLabel(app.name, font: GPFont.display(20, weight: .extrabold), color: GPColor.textPrimary, lines: 2)
+        let nameLabel = gpLabel(app.gpDisplayName(), font: GPFont.display(20, weight: .extrabold), color: GPColor.textPrimary, lines: 2)
         let played = GPStats.shared.seconds(forAppKey: key)
         // B-39: lowercase only the relative forms ("today",
         // "yesterday", "2 days ago"); the absolute "12 Nov 2026"
@@ -357,6 +360,21 @@ final class GPHomeViewController: GPBaseViewController {
         playPill.clipsToBounds = true
         playPill.heightAnchor.constraint(equalToConstant: 34).isActive = true
         playPill.addTarget(self, action: #selector(heroPlayTapped), for: .touchUpInside)
+        // Round-31: the card is a single VoiceOver element,
+        // which hid the Play pill entirely — its title was
+        // folded into the card label ("…, Play") while
+        // double-tap opened the game page. Play is now a
+        // proper custom action on the card (the pill title
+        // no longer pollutes the label — GPComponents), and
+        // the hint says where it lives.
+        playPill.isAccessibilityElement = false
+        card.accessibilityCustomActions = [
+            UIAccessibilityCustomAction(
+                name: "Play \(app.gpDisplayName())",
+                target: self,
+                selector: #selector(heroPlayAccessibilityAction)),
+        ]
+        card.accessibilityHint = "Double tap to open the game page. Play is available in the actions rotor."
         card.stack.isUserInteractionEnabled = true
         let pillRow = UIStackView(arrangedSubviews: [playPill, UIView()])
         pillRow.axis = .horizontal
@@ -433,7 +451,7 @@ final class GPHomeViewController: GPBaseViewController {
             let played = GPStats.shared.seconds(forAppKey: key)
             let info = GPCatalog.info(for: app)
             let poster = GPPosterView()
-            poster.configure(name: app.name ?? "",
+            poster.configure(name: app.gpDisplayName(),
                              subtitle: played > 0 ? "\(gpFormatPlaytime(played)) played" : info.sourceTag,
                              cover: GPCatalog.coverImage(for: app, host: host))
             poster.translatesAutoresizingMaskIntoConstraints = false
@@ -513,17 +531,27 @@ final class GPHomeViewController: GPBaseViewController {
     /// running, the game page owns the resume/quit choice,
     /// so Play opens it instead of silently switching.
     @objc private func heroPlayTapped() {
+        _ = heroPlay()
+    }
+
+    /// Round-31: the hero card's VoiceOver Play action.
+    @objc private func heroPlayAccessibilityAction() -> Bool {
+        return heroPlay()
+    }
+
+    @discardableResult
+    private func heroPlay() -> Bool {
         guard let host = currentHost(), let key = heroAppKey,
               let app = GPAppPrefs.visibleApps(for: host).first(where: {
                   GPCatalog.appKey(host: host, app: $0) == key })
-        else { return }
+        else { return false }
         let running = GPSessionController.shared().runningApp(for: host)
         let runningID = running?.id ?? ""
         let appID = app.id ?? ""
         if running == nil || (!runningID.isEmpty && runningID == appID) {
-            gpPushOnce(GPConnectingViewController(host: host, app: app))
+            return gpPushOnce(GPConnectingViewController(host: host, app: app))
         } else {
-            gpPushOnce(GPGameViewController(host: host, app: app))
+            return gpPushOnce(GPGameViewController(host: host, app: app))
         }
     }
 

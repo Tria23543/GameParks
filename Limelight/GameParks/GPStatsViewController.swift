@@ -53,9 +53,14 @@ final class GPStatsViewController: GPBaseViewController {
 
         // Tiles — A-47: the home ping is the selected (or first)
         // host's own measured ping, not an average across hosts.
+        // Round-31: lastPingMs is age-gated and offline-gated
+        // in the session, and "Home" is claimed only for a
+        // local connection — a remote PC's ping is just Ping.
         let homeHost = gpCurrentHost() // Review-14 membership
         let homePingMs = homeHost != nil ? session.lastPingMs(for: homeHost!) : -1
         let homePing = homePingMs >= 0 ? "\(homePingMs) ms" : "—"
+        let pingTitle = (homeHost?.gpIsLocalConnection ?? false)
+            ? "Home ping" : "Ping"
         let dataText = stats.totalStreamedGB >= 10
             ? String(format: "%.0f GB", stats.totalStreamedGB)
             : String(format: "%.1f GB", stats.totalStreamedGB)
@@ -66,7 +71,7 @@ final class GPStatsViewController: GPBaseViewController {
         ])
         let row2 = UIStackView(arrangedSubviews: [
             tile(value: dataText, title: "Est. streamed data"),
-            tile(value: homePing, title: "Home ping"),
+            tile(value: homePing, title: pingTitle),
         ])
         for row in [row1, row2] {
             row.axis = .horizontal
@@ -122,6 +127,18 @@ final class GPStatsViewController: GPBaseViewController {
 
         let maxCount = max(days.max() ?? 0, 1)
         let dayNames = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+        // Round-31: the bars carried no counts for VoiceOver
+        // (only the day labels were reachable). The chart is
+        // one static-text element speaking every day's count.
+        let fullDayNames = ["Monday", "Tuesday", "Wednesday", "Thursday",
+                            "Friday", "Saturday", "Sunday"]
+        let spoken = days.enumerated().map { index, count in
+            let day = index < fullDayNames.count ? fullDayNames[index] : "Day \(index + 1)"
+            return "\(day) \(count) \(count == 1 ? "session" : "sessions")"
+        }.joined(separator: ", ")
+        card.isAccessibilityElement = true
+        card.accessibilityTraits = [.staticText]
+        card.accessibilityLabel = "Sessions this week: \(spoken)"
         let bars = UIStackView()
         bars.axis = .horizontal
         bars.distribution = .fillEqually

@@ -184,6 +184,8 @@ extern NSString * const GPHostInfoErrorMessageKey;
 
 /// Last measured server-info round trip for the host, in ms
 /// (-1 when unknown). A relative indicator, like upstream's timing.
+/// Round-31: -1 unless the host is online and a sample was
+/// measured within the last 120 seconds — pings expire.
 - (NSInteger)lastPingMsForHost:(TemporaryHost *)host;
 
 @end

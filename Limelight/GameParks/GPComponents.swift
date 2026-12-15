@@ -12,6 +12,40 @@
 import UIKit
 import Darwin // Review-14 B-F8 inet_pton
 
+// MARK: - Display names (Round-31)
+
+extension TemporaryHost {
+    /// The host's name for display, or `fallback` when Sunshine
+    /// reported an empty/whitespace-only name. `name` is
+    /// non-optional in the bridging, so every `host.name ?? "…"`
+    /// fallback was dead code for the empty-name case (and the
+    /// `(host.name as String?) ?? "…"` sites only added a cast);
+    /// this is the one empty-check every display site uses.
+    func gpDisplayName(fallback: String = "PC") -> String {
+        let trimmed = ((name as String?) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? fallback : trimmed
+    }
+
+    /// Round-31: "Home" may only be claimed when the address
+    /// actually in use is the host's local address (the A-48
+    /// rule, shared by the ping labels).
+    var gpIsLocalConnection: Bool {
+        guard let active = activeAddress, let local = localAddress,
+              !active.isEmpty else { return false }
+        return active == local
+    }
+}
+
+extension TemporaryApp {
+    /// Same empty-check for app names shown to the user.
+    func gpDisplayName(fallback: String = "Game") -> String {
+        let trimmed = (name ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? fallback : trimmed
+    }
+}
+
 // MARK: - Scroll view
 
 /// The scroll view every GameParks screen uses. Scroll-safety for
@@ -206,17 +240,39 @@ class GPBaseViewController: UIViewController, UIScrollViewDelegate {
     // was up or dismissing (quit-failure under the running-game
     // sheet, host-info error under an alert). They now wait
     // their turn and present once the presenter is free.
-    private var gpPendingAlerts: [(title: String, message: String, buttonTitle: String)] = []
+    // Round-31: the queue is bound to THIS screen (the context
+    // that asked for the alert). It used to present from
+    // whatever controller was topmost when the retry landed —
+    // an unrelated screen the user had since opened, or the
+    // stream itself — up to ~31 s later, and a burst evicted
+    // the oldest (first, usually most relevant) alert. Now:
+    // present only from this screen while it is the visible
+    // one, never while a stream is on the stack, expire each
+    // alert after 8 s, de-duplicate, and drop NEW alerts past
+    // the bound instead of evicting queued ones.
+    private struct GPPendingAlert {
+        let title: String
+        let message: String
+        let buttonTitle: String
+        let enqueuedAt: Date
+    }
+    private var gpPendingAlerts: [GPPendingAlert] = []
     private var gpAlertQueueDraining = false
     private var gpQueuedAlertUp = false
+    private static let gpAlertExpiry: TimeInterval = 8
 
     func presentAlert(title: String, message: String, buttonTitle: String = "OK") {
-        gpPendingAlerts.append((title, message, buttonTitle))
-        // Bound the queue: a burst of identical errors must not
-        // stack a dozen OK taps. Keep the newest few.
-        if gpPendingAlerts.count > 3 {
-            gpPendingAlerts.removeFirst(gpPendingAlerts.count - 3)
-        }
+        // De-duplicate: the same alert already queued (or the
+        // burst that produced it) must not stack OK taps.
+        guard !gpPendingAlerts.contains(where: {
+            $0.title == title && $0.message == message
+        }) else { return }
+        // Bound the queue by refusing new alerts, never by
+        // evicting the oldest queued one.
+        guard gpPendingAlerts.count < 3 else { return }
+        gpPendingAlerts.append(GPPendingAlert(
+            title: title, message: message,
+            buttonTitle: buttonTitle, enqueuedAt: Date()))
         drainPendingAlerts()
     }
 
@@ -224,47 +280,68 @@ class GPBaseViewController: UIViewController, UIScrollViewDelegate {
         guard !gpAlertQueueDraining, !gpQueuedAlertUp,
               !gpPendingAlerts.isEmpty else { return }
         gpAlertQueueDraining = true
-        attemptPendingAlert(remainingAttempts: 90)
+        attemptPendingAlert()
     }
 
-    private func attemptPendingAlert(remainingAttempts: Int) {
-        guard !gpPendingAlerts.isEmpty else {
+    /// Whether this screen is the one the user is looking at:
+    /// a pushed screen must be topmost; a tab root must be the
+    /// selected tab with the tab bar topmost. A modal this
+    /// screen presented (sheet/alert/pairing) does not change
+    /// that — the presenter-free check below waits it out.
+    private var gpIsVisibleAlertContext: Bool {
+        guard view.window != nil, !isBeingDismissed else { return false }
+        guard let navigation = navigationController else { return true }
+        if navigation.topViewController === self { return true }
+        if let tabBar = tabBarController,
+           navigation.topViewController === tabBar,
+           tabBar.selectedViewController === self {
+            return true
+        }
+        return false
+    }
+
+    /// A stream anywhere on this navigation stack: queued
+    /// alerts are dropped outright rather than landing over
+    /// the stream (or stale, right after it).
+    private var gpStreamOnStack: Bool {
+        return navigationController?.viewControllers.contains(where: {
+            NSStringFromClass(type(of: $0)).contains("StreamFrame")
+        }) ?? false
+    }
+
+    private func attemptPendingAlert() {
+        // Expire stale alerts first — an alert whose moment
+        // has passed is dropped, never shown late.
+        let now = Date()
+        gpPendingAlerts.removeAll {
+            now.timeIntervalSince($0.enqueuedAt) > Self.gpAlertExpiry
+        }
+        guard let next = gpPendingAlerts.first else {
             gpAlertQueueDraining = false
             return
         }
-        // Review-4 B-M4: present from the topmost controller.
-        var presenter: UIViewController = navigationController?.topViewController ?? self
-        while true {
-            if let presented = presenter.presentedViewController {
-                presenter = presented
-            } else if let nav = presenter as? UINavigationController,
-                      let top = nav.topViewController {
-                presenter = top
-            } else {
-                break
-            }
+        if gpStreamOnStack {
+            gpPendingAlerts.removeAll()
+            gpAlertQueueDraining = false
+            return
         }
-        let presenterFree = !(presenter is UIAlertController)
-            && presenter.presentedViewController == nil
-            && !presenter.isBeingDismissed
-            && !presenter.isBeingPresented
-            && presenter.transitionCoordinator == nil
-            && presenter.view.window != nil
+        let presenterFree = gpIsVisibleAlertContext
+            && presentedViewController == nil
+            && tabBarController?.presentedViewController == nil
+            && navigationController?.presentedViewController == nil
+            && !isBeingPresented
+            && transitionCoordinator == nil
+            && navigationController?.transitionCoordinator == nil
         guard presenterFree else {
-            // Sheet/alert up or dismissing: wait and retry
-            // instead of dropping the alert. Bounded (~30 s)
-            // so a permanently covered screen cannot spin.
-            guard remainingAttempts > 0 else {
-                gpAlertQueueDraining = false
-                gpPendingAlerts.removeAll()
-                return
-            }
+            // Sheet/alert up, dismissing, mid-transition, or
+            // this screen is covered: wait briefly and retry
+            // until the head alert expires (checked above).
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-                self?.attemptPendingAlert(remainingAttempts: remainingAttempts - 1)
+                self?.attemptPendingAlert()
             }
             return
         }
-        let next = gpPendingAlerts.removeFirst()
+        gpPendingAlerts.removeFirst()
         let alert = UIAlertController(title: next.title, message: next.message,
                                       preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: next.buttonTitle, style: .default) { [weak self] _ in
@@ -279,7 +356,7 @@ class GPBaseViewController: UIViewController, UIScrollViewDelegate {
         })
         gpQueuedAlertUp = true
         gpAlertQueueDraining = false
-        presenter.present(alert, animated: true)
+        present(alert, animated: true)
     }
 
     /// Review-12 B-L7: mirror of the engine's address parse —
@@ -654,6 +731,13 @@ final class GPCardButton: GPGuardedControl {
     }
 
     private static func labelTexts(in view: UIView) -> [String] {
+        // Round-31: a real button inside the card (the hero
+        // Play pill) is a separate action, exposed as a
+        // VoiceOver custom action by the screen — its title
+        // must not be folded into the card's own label, where
+        // "…, Play" was spoken but double-tap opened the game
+        // page instead of playing.
+        if view is UIButton { return [] }
         var out: [String] = []
         if let label = view as? UILabel, let text = label.text, !text.isEmpty { out.append(text) }
         for sub in view.subviews { out += labelTexts(in: sub) }
@@ -1140,17 +1224,45 @@ enum GPAppPrefs {
     private static let shownHiddenKey = "GPShownHiddenAppKeysV1"
     private static let classicOverrideKey = "GPClassicOverrideV1"
 
-    static func isShownDespiteHidden(host: TemporaryHost, app: TemporaryApp) -> Bool {
+    // Round-31: both stores are read per app on every screen
+    // rebuild (visibleApps/isClassic filter the whole list),
+    // so they are decoded once and cached; the setters below
+    // are the only writers and keep cache and defaults in
+    // step. (Favourites have the same shape but live in
+    // GPCatalog — reported to that worker, not duplicated
+    // here.)
+    private static var shownHiddenCache: [String]?
+    private static var classicOverrideCache: [String: Bool]?
+
+    private static func shownHiddenKeys() -> [String] {
+        if let cached = shownHiddenCache { return cached }
         let keys = UserDefaults.standard.stringArray(forKey: shownHiddenKey) ?? []
-        return keys.contains(GPCatalog.appKey(host: host, app: app))
+        shownHiddenCache = keys
+        return keys
+    }
+
+    private static func classicOverrides() -> [String: Bool] {
+        if let cached = classicOverrideCache { return cached }
+        let overrides = UserDefaults.standard.dictionary(forKey: classicOverrideKey)
+            as? [String: Bool] ?? [:]
+        classicOverrideCache = overrides
+        return overrides
+    }
+
+    static func isShownDespiteHidden(host: TemporaryHost, app: TemporaryApp) -> Bool {
+        return shownHiddenKeys().contains(GPCatalog.appKey(host: host, app: app))
     }
 
     static func setShownDespiteHidden(_ shown: Bool, host: TemporaryHost, app: TemporaryApp) {
-        var keys = UserDefaults.standard.stringArray(forKey: shownHiddenKey) ?? []
+        var keys = shownHiddenKeys()
         let key = GPCatalog.appKey(host: host, app: app)
         keys.removeAll { $0 == key }
         if shown { keys.append(key) }
-        UserDefaults.standard.set(Array(keys.suffix(500)), forKey: shownHiddenKey)
+        // Bounded, keeping the most recent — the just-set key
+        // was appended last, so the cap cannot evict it.
+        keys = Array(keys.suffix(500))
+        shownHiddenCache = keys
+        UserDefaults.standard.set(keys, forKey: shownHiddenKey)
     }
 
     /// Every app the screens should render: Sunshine-visible
@@ -1176,8 +1288,7 @@ enum GPAppPrefs {
     /// catalog, then the known own-install classics its list
     /// misses. Exact/phrase matches only, like the catalog.
     static func isClassic(host: TemporaryHost, app: TemporaryApp) -> Bool {
-        let overrides = UserDefaults.standard.dictionary(forKey: classicOverrideKey) as? [String: Bool] ?? [:]
-        if let override = overrides[GPCatalog.appKey(host: host, app: app)] {
+        if let override = classicOverrides()[GPCatalog.appKey(host: host, app: app)] {
             return override
         }
         if GPCatalog.info(for: app).isClassic { return true }
@@ -1191,11 +1302,21 @@ enum GPAppPrefs {
     }
 
     static func setClassicOverride(_ classic: Bool, host: TemporaryHost, app: TemporaryApp) {
-        var overrides = UserDefaults.standard.dictionary(forKey: classicOverrideKey) as? [String: Bool] ?? [:]
-        overrides[GPCatalog.appKey(host: host, app: app)] = classic
+        var overrides = classicOverrides()
+        let key = GPCatalog.appKey(host: host, app: app)
+        overrides[key] = classic
         if overrides.count > 500 {
-            overrides = Dictionary(uniqueKeysWithValues: Array(overrides.prefix(500)))
+            // Round-31: dictionary order is arbitrary, so
+            // prefix(500) could evict the override just set.
+            // Pin it and keep 499 others.
+            var kept: [String: Bool] = [key: classic]
+            for (otherKey, value) in overrides where otherKey != key {
+                if kept.count >= 500 { break }
+                kept[otherKey] = value
+            }
+            overrides = kept
         }
+        classicOverrideCache = overrides
         UserDefaults.standard.set(overrides, forKey: classicOverrideKey)
     }
 }

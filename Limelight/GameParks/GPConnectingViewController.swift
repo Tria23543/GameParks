@@ -56,22 +56,46 @@ func gpNormalisedMAC(_ mac: String?) -> String? {
 /// a placeholder/all-zero MAC now counts as no MAC on either
 /// side and the candidate falls through to the address test.
 func gpResolveHost(in hosts: [TemporaryHost], uuid: String, name: String,
-                   mac: String?, addresses: Set<String>) -> TemporaryHost? {
+                   mac: String?, addresses: Set<String>,
+                   original: TemporaryHost? = nil) -> TemporaryHost? {
+    // The very instance the screen was opened with, still
+    // in the list, is conclusively the same PC — no name
+    // or evidence test applies to it.
+    if let original = original,
+       hosts.contains(where: { $0 === original }) {
+        return original
+    }
     if !uuid.isEmpty, let byUUID = hosts.first(where: { $0.uuid == uuid }) {
         return byUUID
     }
-    let nameMatches = hosts.filter { $0.name == name }
-    if nameMatches.count == 1 {
-        return nameMatches.first
-    }
-    guard nameMatches.count > 1 else { return nil }
-    let survivors = nameMatches.filter { candidate in
+    // Round-31: a name is not identity on its own, and an
+    // EMPTY name is not even a name — the old fallback
+    // matched the one other empty-named PC in the list and
+    // substituted it (streaming/pairing the wrong PC), and
+    // a single same-named PC substituted with no evidence
+    // at all. Substitution now always requires secondary
+    // evidence (normalised MAC where both sides have one,
+    // else known-address overlap) and exactly one survivor:
+    // - non-empty name: same-named hosts, filtered by
+    //   evidence;
+    // - empty/whitespace name: no name matching at all —
+    //   evidence alone, unique survivor only.
+    func hasEvidence(_ candidate: TemporaryHost) -> Bool {
         if let capturedMAC = gpNormalisedMAC(mac),
            let candidateMAC = gpNormalisedMAC(candidate.mac) {
             return candidateMAC == capturedMAC
         }
-        return !gpKnownAddresses(of: candidate).isDisjoint(with: addresses)
+        return !addresses.isEmpty
+            && !gpKnownAddresses(of: candidate).isDisjoint(with: addresses)
     }
+    let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+    let pool = trimmedName.isEmpty
+        ? hosts
+        : hosts.filter {
+            (($0.name as String?) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines) == trimmedName
+        }
+    let survivors = pool.filter(hasEvidence)
     return survivors.count == 1 ? survivors.first : nil
 }
 
@@ -140,7 +164,7 @@ final class GPConnectingViewController: GPBaseViewController {
         self.host = host
         self.app = app
         self.hostUUID = host.uuid ?? ""
-        self.hostName = host.name ?? "" // Review-9 B-L2: nil name trapped
+        self.hostName = (host.name as String?) ?? "" // Review-9 B-L2: nil name trapped
         self.hostMAC = host.mac
         self.hostAddresses = gpKnownAddresses(of: host)
         super.init(nibName: nil, bundle: nil)
@@ -159,7 +183,7 @@ final class GPConnectingViewController: GPBaseViewController {
         GPSessionController.shared().noteLaunchBegan()
         contentStack.addArrangedSubview(makeHeader(
             title: "Connecting…",
-            subtitle: "\(app.name ?? "Game") · \(host.name ?? "your PC")",
+            subtitle: "\(app.gpDisplayName()) · \(host.gpDisplayName(fallback: "your PC"))",
             showsBack: true))
 
         let settings = DataManager().getSettings()
@@ -178,7 +202,7 @@ final class GPConnectingViewController: GPBaseViewController {
         let appID = app.id ?? ""
         let resuming = !runningID.isEmpty && !appID.isEmpty && runningID == appID
         let stepTitles = [
-            "Waking \(host.name ?? "your PC")",
+            "Waking \(host.gpDisplayName(fallback: "your PC"))",
             resuming ? "Resuming the game" : "Starting the game",
             "Negotiating stream · \(streamSummary)",
             "Controller connected",
@@ -563,7 +587,7 @@ final class GPConnectingViewController: GPBaseViewController {
         _ = GPSessionController.shared().wakeHost(host) // Review-11 B-L5
         // A-49: an absolute deadline, not a poll count; the failure
         // copy only blames Wake-on-LAN when a wake could be sent.
-        let hostName = host.name ?? "Your PC"
+        let hostName = host.gpDisplayName(fallback: "Your PC")
         let hasUsableMAC = GPSessionController.shared().canWakeHost(host) // Review-11 B-L5
         waitForOnline(timeout: 30, onOnline: { [weak self] in
             self?.setStep(0, state: .done)
@@ -598,7 +622,7 @@ final class GPConnectingViewController: GPBaseViewController {
         }, onTimeout: { [weak self] in
             guard let self = self else { return }
             self.setStep(1, state: .failed)
-            self.showFailure(message: "Lost contact with \(self.host.name ?? "your PC") while starting. Check the PC and your Wi-Fi, then try again.")
+            self.showFailure(message: "Lost contact with \(self.host.gpDisplayName(fallback: "your PC")) while starting. Check the PC and your Wi-Fi, then try again.")
         })
     }
 
@@ -617,7 +641,7 @@ final class GPConnectingViewController: GPBaseViewController {
         // Fail through this step's existing failure path instead.
         if hostAmbiguous {
             setStep(2, state: .failed)
-            showFailure(message: "The stream couldn't be set up for \(app.name ?? "this game"). Try again, or restart Sunshine on the PC.")
+            showFailure(message: "The stream couldn't be set up for \(app.gpDisplayName(fallback: "this game")). Try again, or restart Sunshine on the PC.")
             return
         }
         // Review-4 B-L7 (partial): validate what the stream
@@ -626,26 +650,26 @@ final class GPConnectingViewController: GPBaseViewController {
         // Review-13 B-M1: paired without a pinned cert must re-pair.
         if host.pairState != .paired || (host.serverCert?.isEmpty ?? true) {
             setStep(2, state: .failed)
-            showFailure(message: "This phone isn't paired with \(host.name ?? "your PC") yet. Pair with your PC first, then try again.",
+            showFailure(message: "This phone isn't paired with \(host.gpDisplayName(fallback: "your PC")) yet. Pair with your PC first, then try again.",
                         action: .pair)
             return
         }
         if (host.activeAddress ?? "").isEmpty {
             setStep(2, state: .failed)
-            showFailure(message: "GameParks doesn't have an address for \(host.name ?? "your PC") yet. Open the PC page and reconnect, then try again.",
+            showFailure(message: "GameParks doesn't have an address for \(host.gpDisplayName(fallback: "your PC")) yet. Open the PC page and reconnect, then try again.",
                         action: .openHostPage)
             return
         }
         if (app.id ?? "").isEmpty {
             setStep(2, state: .failed)
-            showFailure(message: "\(app.name ?? "This game") has no launch ID from Sunshine, so it can't be started. Check it in Sunshine's app list on the PC.")
+            showFailure(message: "\(app.gpDisplayName(fallback: "This game")) has no launch ID from Sunshine, so it can't be started. Check it in Sunshine's app list on the PC.")
             return
         }
         app.host = host
         let session = GPSessionController.shared()
         guard let streamVC = session.streamViewController(for: app) else {
             setStep(2, state: .failed)
-            showFailure(message: "The stream couldn't be set up for \(app.name ?? "this game"). Try again, or restart Sunshine on the PC.")
+            showFailure(message: "The stream couldn't be set up for \(app.gpDisplayName(fallback: "this game")). Try again, or restart Sunshine on the PC.")
             return
         }
         setStep(2, state: .done)
@@ -733,7 +757,7 @@ final class GPConnectingViewController: GPBaseViewController {
         // screen's connectionStarted) — a failed connection
         // counts no playtime/session/last-played/data.
         GPStats.shared.beginPendingSession(appKey: GPCatalog.appKey(host: host, app: app),
-                                    appName: app.name ?? "Game",
+                                    appName: app.gpDisplayName(),
                                     bitrateKbps: settings?.bitrate?.intValue ?? 20000)
         GPSessionController.shared().noteStreamStarted()
     }
@@ -754,19 +778,28 @@ final class GPConnectingViewController: GPBaseViewController {
         // nothing when the tie-break is itself ambiguous.
         let hosts = GPSessionController.shared().hosts
         if let current = gpResolveHost(in: hosts, uuid: hostUUID, name: hostName,
-                                       mac: hostMAC, addresses: hostAddresses) {
+                                       mac: hostMAC, addresses: hostAddresses, original: host) {
             host = current
             hostAmbiguous = false
             hostRemoved = false
         } else {
-            // No substitution. Several same-named hosts with
-            // no survivor is the ambiguous case stepNegotiate
-            // must fail on; no same-named host at all means
-            // this PC is gone from the list — removed while
-            // connecting (Review-26).
-            let sameNamed = hosts.filter { $0.name == hostName }.count
+            // No substitution. Round-31: with the evidence
+            // rule, a single same-named (or empty-named)
+            // host without MAC/address evidence is also no
+            // substitution — it must fail terminally here,
+            // never proceed on the stale host object. Only
+            // several same-named hosts is the ambiguous
+            // case stepNegotiate fails on; everything else
+            // is treated as removed while connecting
+            // (Review-26).
+            let trimmedName = hostName
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let sameNamed = trimmedName.isEmpty ? 0 : hosts.filter {
+                (($0.name as String?) ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines) == trimmedName
+            }.count
             hostAmbiguous = sameNamed > 1
-            hostRemoved = sameNamed == 0
+            hostRemoved = !hostAmbiguous
         }
     }
 
@@ -786,7 +819,8 @@ final class GPConnectingViewController: GPBaseViewController {
         clearWait()
         pendingLaunchVC = nil
         setStep(step, state: .failed)
-        showFailure(message: "\(hostName.isEmpty ? "This PC" : hostName) was removed, so the game can't start. Add the PC again, then try again.",
+        let displayName = hostName.trimmingCharacters(in: .whitespacesAndNewlines)
+        showFailure(message: "\(displayName.isEmpty ? "This PC" : displayName) was removed, so the game can't start. Add the PC again, then try again.",
                     action: .addPC)
         return true
     }

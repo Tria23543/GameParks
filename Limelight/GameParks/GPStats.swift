@@ -335,9 +335,18 @@ struct GPSessionRecord {
         }
         lifetimePerGame[record.appKey] = gameEntry
         if lifetimePerGame.count > 500 { // Review-14 B-F15 cap
-            let keep = lifetimePerGame.sorted { $0.value.seconds > $1.value.seconds }
-                .prefix(500)
-            lifetimePerGame = Dictionary(uniqueKeysWithValues: keep.map { ($0.key, $0.value) })
+            // Round-31: top-500-by-seconds evicted the game
+            // just played whenever it was new/short — its
+            // playtime and last-played vanished immediately
+            // after the session that created them. Pin the
+            // just-recorded game and keep the best 499 others.
+            var keep = lifetimePerGame
+                .filter { $0.key != record.appKey }
+                .sorted { $0.value.seconds > $1.value.seconds }
+                .prefix(499)
+                .map { ($0.key, $0.value) }
+            keep.append((record.appKey, gameEntry))
+            lifetimePerGame = Dictionary(uniqueKeysWithValues: keep)
         }
         lifetimeSeconds = Self.clampAggregateSeconds(lifetimeSeconds)
         lifetimeSessions = min(max(lifetimeSessions, 0), 1_000_000)
@@ -463,8 +472,22 @@ struct GPSessionRecord {
 
     /// A-46: per-game playtime reads the lifetime per-game
     /// aggregates, not the pruned record list.
+    /// Round-31: when the aggregate has no entry (evicted
+    /// by the cap in an earlier build, or predating the
+    /// aggregates), fall back to the records still on
+    /// disk — the same fallback lastPlayed already had.
+    /// Returning 0 claimed "never played" for a game with
+    /// sessions in the record list. The fallback only
+    /// fires when the aggregate is absent, so it can
+    /// never double-count against it.
     func seconds(forAppKey key: String) -> TimeInterval {
-        return lifetimePerGame[Self.storedKey(forLookupKey: key)]?.seconds ?? 0
+        let storedKey = Self.storedKey(forLookupKey: key)
+        if let aggregated = lifetimePerGame[storedKey]?.seconds {
+            return aggregated
+        }
+        return Self.clampAggregateSeconds(
+            records.filter { $0.appKey == storedKey }
+                .reduce(0) { $0 + $1.duration })
     }
 
     func lastPlayed(forAppKey key: String) -> Date? {

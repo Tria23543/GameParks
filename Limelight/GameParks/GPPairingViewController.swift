@@ -60,7 +60,7 @@ final class GPPairingViewController: UIViewController {
     init(host: TemporaryHost) {
         self.host = host
         self.hostUUID = host.uuid ?? ""
-        self.hostName = host.name ?? ""
+        self.hostName = (host.name as String?) ?? ""
         self.hostMAC = host.mac
         self.hostAddresses = gpKnownAddresses(of: host)
         super.init(nibName: nil, bundle: nil)
@@ -104,7 +104,7 @@ final class GPPairingViewController: UIViewController {
         card.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(card)
 
-        titleLabel.text = "Pairing with \(host.name ?? "your PC")"
+        titleLabel.text = "Pairing with \(host.gpDisplayName(fallback: "your PC"))"
         messageLabel.text = "Contacting your PC…"
         messageLabel.textAlignment = .center
         pinLabel.textAlignment = .center
@@ -399,7 +399,7 @@ final class GPPairingViewController: UIViewController {
         // Round-30: reset the terminal card back to working.
         finished = false
         terminalFailure = false
-        titleLabel.text = "Pairing with \(host.name ?? "your PC")"
+        titleLabel.text = "Pairing with \(host.gpDisplayName(fallback: "your PC"))"
         cancelButton.isHidden = false
         closeButton.isHidden = true
         tryAgainButton.isHidden = true
@@ -467,7 +467,7 @@ final class GPPairingViewController: UIViewController {
         closeButton.isHidden = false
         if success {
             titleLabel.text = "Paired"
-            messageLabel.text = "This phone is now paired with \(host.name ?? "your PC"). Your games are loading."
+            messageLabel.text = "This phone is now paired with \(host.gpDisplayName(fallback: "your PC")). Your games are loading."
         } else {
             titleLabel.text = "Pairing failed"
             messageLabel.text = message ?? "Pairing did not complete. Check the PC is on and Sunshine is running, then try again."

@@ -88,6 +88,10 @@ static BOOL gpInputSuspended;
 static int gpTypedModifierSuspensionDepth;
 static NSMutableSet<NSNumber *> *gpSuppressedModifierIdentities;
 static NSUInteger gpLiveInputGeneration;
+// Review-31: teardown suppression + modal-refresh probe.
+static BOOL gpTeardownSuppressed;
+static void (^gpModalRefreshHandler)(void);
+static __weak id gpModalRefreshOwner;
 
 static BOOL gpIsModifierIdentity(NSNumber *identity) {
     switch ([identity intValue]) {
@@ -211,6 +215,9 @@ static BOOL gpIsTypedSource(NSString *source) {
         gpGateOwner = owner;
         gpGateEstablished = NO;
         gpInputSuspended = NO; // Review-30: a new stream starts unsuspended
+        gpTeardownSuppressed = NO; // Review-31: new stream, not dying
+        gpModalRefreshHandler = nil;
+        gpModalRefreshOwner = nil;
         gpTypedModifierSuspensionDepth = 0;
         [gpSuppressedModifierIdentities removeAllObjects];
         gpGateGeneration += 1;
@@ -412,7 +419,11 @@ static BOOL gpIsTypedSource(NSString *source) {
     return count;
 }
 + (void)gpSendKeyLocked:(NSDictionary *)spec down:(BOOL)down {
-    short keycode = (short)[spec[@"keycode"] intValue];
+    // Review-31: 0x2000/0x4000 are internal identity bits
+    // (keypad Enter vs main Enter, Globe vs Escape — see
+    // KeyboardSupport); they distinguish gate records but
+    // must never reach the host keycode.
+    short keycode = (short)([spec[@"keycode"] intValue] & ~0x6000);
     char modifier = (char)[spec[@"modifier"] intValue];
     if ([spec[@"nonNormalized"] boolValue]) {
         LiSendKeyboardEvent2(keycode, down ? KEY_ACTION_DOWN : KEY_ACTION_UP,
@@ -712,7 +723,8 @@ static BOOL gpIsTypedSource(NSString *source) {
     }
 }
 + (void)gpReplayHeldInputLocked {
-    if (!gpGateEstablished || gpInputSuspended) { // Review-30
+    if (!gpGateEstablished || gpInputSuspended // Review-30
+        || gpTeardownSuppressed) { // Review-31: dying stream
         return;
     }
     // Review-15 A2: idempotent — only held input this host
@@ -725,6 +737,15 @@ static BOOL gpIsTypedSource(NSString *source) {
     // see gpReleaseMouseSource:/gpReleaseKeySource: and
     // cleanup's ordering).
     for (NSNumber *identity in [gpKeyOrder copy]) {
+        // Review-31: a resume/establishment replay while a
+        // typed/paste block still holds modifier suspension
+        // must not re-press the suppressed modifiers — the
+        // block's remaining characters would become
+        // shortcuts. End-of-suspension re-presses them.
+        if (gpTypedModifierSuspensionDepth > 0
+            && [gpSuppressedModifierIdentities containsObject:identity]) {
+            continue;
+        }
         if ([self gpKeyCountLocked:identity] > 0
             && gpKeySpecs[identity] != nil
             && ![gpSentKeys containsObject:identity]) {
@@ -848,7 +869,8 @@ static BOOL gpIsTypedSource(NSString *source) {
         NSSet<NSNumber *> *suppressed =
             [gpSuppressedModifierIdentities copy];
         [gpSuppressedModifierIdentities removeAllObjects];
-        if (!gpGateEstablished || gpInputSuspended) {
+        if (!gpGateEstablished || gpInputSuspended
+            || gpTeardownSuppressed) { // Review-31
             return; // resume/establishment replay sends them
         }
         for (NSNumber *identity in gpKeyOrder) {
@@ -873,7 +895,13 @@ static BOOL gpIsTypedSource(NSString *source) {
         [self gpEnsureStorage];
         char mask = 0;
         for (NSString *source in gpKeysBySource) {
-            if (gpIsTypedSource(source)) {
+            // Review-31: tap/drag modifier SNAPSHOTS are not
+            // held modifiers — counting them let the next
+            // tap inherit a modifier the user had already
+            // released while the first click slept.
+            if (gpIsTypedSource(source)
+                || [source hasPrefix:@"relative-modifier:"]
+                || [source hasPrefix:@"relative-drag-modifier:"]) {
                 continue;
             }
             for (NSNumber *identity in gpKeysBySource[source]) {
@@ -887,6 +915,49 @@ static BOOL gpIsTypedSource(NSString *source) {
             }
         }
         return mask;
+    }
+}
++ (void)gpNoteLiveInput {
+    @synchronized ([GPInputGate class]) {
+        gpLiveInputGeneration += 1; // Review-31: cancels paste
+    }
+}
++ (void)gpSetTeardownSuppressed:(BOOL)suppressed owner:(id)owner {
+    @synchronized ([GPInputGate class]) {
+        if (owner == nil || gpGateOwner != owner) {
+            return;
+        }
+        if (suppressed && !gpTeardownSuppressed) {
+            gpLiveInputGeneration += 1; // abort in-flight paste
+        }
+        gpTeardownSuppressed = suppressed;
+    }
+}
++ (BOOL)gpIsTeardownSuppressed {
+    @synchronized ([GPInputGate class]) {
+        return gpTeardownSuppressed;
+    }
+}
++ (void)gpSetModalRefreshHandler:(void (^)(void))handler owner:(id)owner {
+    @synchronized ([GPInputGate class]) {
+        if (handler != nil && (owner == nil || gpGateOwner != owner)) {
+            return;
+        }
+        gpModalRefreshHandler = [handler copy];
+        gpModalRefreshOwner = handler != nil ? owner : nil;
+    }
+}
++ (void)gpRefreshModalSuspension {
+    void (^handler)(void);
+    id owner;
+    @synchronized ([GPInputGate class]) {
+        handler = gpModalRefreshHandler;
+        owner = gpModalRefreshOwner;
+    }
+    // Handler re-enters the gate (owner/suspend checks);
+    // never call it under the lock.
+    if (handler != nil && [self gpIsOwner:owner]) {
+        handler();
     }
 }
 @end
@@ -920,7 +991,15 @@ static BOOL gpIsTypedSource(NSString *source) {
     // variants) + disarm-until-break latch (modal/establish).
     NSUInteger _gpQuitHoldGeneration;
     Controller *_gpQuitHoldController;
-    BOOL _gpQuitDisarmedUntilBreak;
+    // Review-31: disarm latch is per source-pair + variant
+    // (keys from gpQuitDisarmKey:variant:), not one global
+    // BOOL an unrelated controller's updateFinished:
+    // cleared while the disarmed combo was still held.
+    NSMutableSet<NSString *> *_gpQuitDisarmed;
+    // Review-31: controllers with a synthetic legacy
+    // Start currently pressed, so suspension/cleanup can
+    // clear exactly that press.
+    NSMutableSet<Controller *> *_gpSyntheticStartControllers;
     
     // Review-3 A1: StreamView retains the OSC.
     __weak OnScreenControls *_osc;
@@ -1324,6 +1403,53 @@ static BOOL gpIsTypedSource(NSString *source) {
     controller.emulatingButtonFlags = 0;
 }
 
+// Review-31: disarm key for one source pair + variant.
+-(NSString*) gpQuitDisarmKey:(Controller*)controller variant:(int)variant
+{
+    Controller *merged = controller.mergedWithController;
+    NSUInteger a = (NSUInteger)(__bridge void *)controller;
+    NSUInteger b = (NSUInteger)(__bridge void *)merged;
+    if (b != 0 && b < a) { NSUInteger t = a; a = b; b = t; }
+    return [NSString stringWithFormat:@"%lu:%lu:%d",
+        (unsigned long)a, (unsigned long)b, variant];
+}
+-(BOOL) gpQuitIsDisarmed:(Controller*)controller variant:(int)variant
+{
+    return [_gpQuitDisarmed containsObject:
+        [self gpQuitDisarmKey:controller variant:variant]];
+}
+-(void) gpQuitRecordDisarm:(Controller*)controller variant:(int)variant
+{
+    if (variant == 0) return;
+    if (_gpQuitDisarmed == nil) _gpQuitDisarmed = [NSMutableSet set];
+    [_gpQuitDisarmed addObject:
+        [self gpQuitDisarmKey:controller variant:variant]];
+}
+// The combo broke for this source pair: clear only its
+// entries (either variant), never another pair's.
+-(void) gpQuitClearDisarmForController:(Controller*)controller
+{
+    if (_gpQuitDisarmed.count == 0) return;
+    NSString *prefix1 = [self gpQuitDisarmKey:controller variant:0];
+    // Keys end in :variant; strip it for prefix matching.
+    prefix1 = [prefix1 substringToIndex:prefix1.length - 2];
+    for (NSString *key in [_gpQuitDisarmed copy]) {
+        if ([key hasPrefix:[prefix1 stringByAppendingString:@":"]]) {
+            [_gpQuitDisarmed removeObject:key];
+        }
+    }
+    Controller *merged = controller.mergedWithController;
+    if (merged != nil) {
+        NSString *prefix2 = [self gpQuitDisarmKey:merged variant:0];
+        prefix2 = [prefix2 substringToIndex:prefix2.length - 2];
+        for (NSString *key in [_gpQuitDisarmed copy]) {
+            if ([key hasPrefix:[prefix2 stringByAppendingString:@":"]]) {
+                [_gpQuitDisarmed removeObject:key];
+            }
+        }
+    }
+}
+
 // Review-30: delayed exit for the hold variant. Re-checks
 // everything at fire time; a break, a modal, a swap or a
 // cleanup in the gap cancels it (generation bump).
@@ -1344,8 +1470,11 @@ static BOOL gpIsTypedSource(NSString *source) {
             || generation != strongSelf->_gpQuitHoldGeneration
             || ![GPInputGate gpIsOwner:strongSelf]
             || [GPInputGate gpIsInputSuspended]
-            || strongSelf->_gpQuitDisarmedUntilBreak
-            || [strongSelf gpQuitCandidateVariantForController:controller] == 0) {
+            || [GPInputGate gpIsTeardownSuppressed] // Review-31
+            || [strongSelf gpQuitCandidateVariantForController:controller] == 0
+            || [strongSelf gpQuitIsDisarmed:controller
+                variant:[strongSelf
+                    gpQuitCandidateVariantForController:controller]]) {
             if (strongSelf != nil
                 && generation == strongSelf->_gpQuitHoldGeneration) {
                 strongSelf->_gpQuitHoldController = nil;
@@ -1366,6 +1495,47 @@ static BOOL gpIsTypedSource(NSString *source) {
 // Review-30: modal suspension for pads/OSC (gate handles
 // mouse/keys). Suspend zeroes what the host sees without
 // forgetting physical state; resume resends live state.
+// Review-31: sample every registered mouse's buttons
+// (resume): a button pressed while modal-suspended was
+// ignored by the gate and no pressedChanged fires for a
+// button that simply stays held.
+-(void) gpSampleMouseButtons
+{
+    if (@available(iOS 14.0, tvOS 14.0, *)) {
+        for (GCMouse *mouse in [_registeredMice copy]) {
+            if (objc_getAssociatedObject(mouse,
+                    GPControllerSupportOwnerKey) != self) {
+                continue;
+            }
+            [self gpSendMouseButton:BUTTON_LEFT
+                pressed:mouse.mouseInput.leftButton.pressed forMouse:mouse];
+            [self gpSendMouseButton:BUTTON_MIDDLE
+                pressed:mouse.mouseInput.middleButton.pressed forMouse:mouse];
+            [self gpSendMouseButton:BUTTON_RIGHT
+                pressed:mouse.mouseInput.rightButton.pressed forMouse:mouse];
+            if (mouse.mouseInput.auxiliaryButtons.count >= 1) {
+                [self gpSendMouseButton:BUTTON_X1
+                    pressed:mouse.mouseInput.auxiliaryButtons[0].pressed
+                    forMouse:mouse];
+            }
+            if (mouse.mouseInput.auxiliaryButtons.count >= 2) {
+                [self gpSendMouseButton:BUTTON_X2
+                    pressed:mouse.mouseInput.auxiliaryButtons[1].pressed
+                    forMouse:mouse];
+            }
+        }
+    }
+}
+
+-(void) gpSetTeardownImminent:(BOOL)imminent
+{
+    [GPInputGate gpSetTeardownSuppressed:imminent owner:self];
+    if (imminent) {
+        _gpQuitHoldGeneration += 1;
+        _gpQuitHoldController = nil;
+    }
+}
+
 -(void) gpSetInputSuspended:(BOOL)suspended
 {
     if (![GPInputGate gpIsOwner:self]) {
@@ -1378,18 +1548,25 @@ static BOOL gpIsTypedSource(NSString *source) {
     if (suspended) {
         _gpQuitHoldGeneration += 1; // cancel any counting hold
         _gpQuitHoldController = nil;
+        // Review-31: a synthetic legacy Start must not land
+        // (or re-land) after the panel closes: retire
+        // queued presses and clear one already pressed.
+        [self gpRetireAllPausedPresses];
+        for (Controller *controller in [_gpSyntheticStartControllers copy]) {
+            [self clearButtonFlag:controller flags:PLAY_FLAG];
+        }
+        [_gpSyntheticStartControllers removeAllObjects];
         // A combo held into/through the panel must break
         // before it can exit — closing the panel is not
         // the exit gesture.
         for (Controller *controller in [_controllers allValues]) {
-            if ([self gpQuitCandidateVariantForController:controller] != 0) {
-                _gpQuitDisarmedUntilBreak = YES;
-            }
+            [self gpQuitRecordDisarm:controller
+                variant:[self gpQuitCandidateVariantForController:controller]];
             [self gpReleaseTouchpads:controller];
         }
-        if (_oscController != nil
-            && [self gpQuitCandidateVariantForController:_oscController] != 0) {
-            _gpQuitDisarmedUntilBreak = YES;
+        if (_oscController != nil) {
+            [self gpQuitRecordDisarm:_oscController
+                variant:[self gpQuitCandidateVariantForController:_oscController]];
         }
         [GPInputGate gpSetInputSuspended:YES owner:self];
         if ([GPInputGate gpIsEstablished]) {
@@ -1413,12 +1590,28 @@ static BOOL gpIsTypedSource(NSString *source) {
         }
     } else {
         [GPInputGate gpSetInputSuspended:NO owner:self];
+        // Review-31: resume flush/replay must not fire
+        // into a dying stream (StreamFrame releases the
+        // suspension before teardown; it now suppresses
+        // first — see gpSetTeardownImminent:).
+        if ([GPInputGate gpIsTeardownSuppressed]) {
+            return;
+        }
+        // Review-31: a keyboard that joined (or keys held)
+        // during suspension had no press events recorded;
+        // sample it now. A mouse that joined likewise.
+        [KeyboardSupport gpReconcileHeldKeys];
+        [self gpSampleMouseButtons];
         BOOL sentPlayer0 = NO;
         for (Controller *controller in [_controllers allValues]) {
             if (!_multiController || controller.playerIndex == 0) {
                 sentPlayer0 = YES;
             }
             [self updateFinished:controller];
+            // Review-31: touchpad finger still down across
+            // the panel resyncs (suspend released it and
+            // zeroed its context; stationary = no event).
+            [self gpSyncTouchpads:controller];
         }
         if (_oscEnabled && !sentPlayer0) {
             [self updateFinished:_oscController];
@@ -1446,21 +1639,21 @@ static BOOL gpIsTypedSource(NSString *source) {
     // the quit combo cannot fire. Suspend already zeroed
     // the host; resume resends the live state.
     if ([GPInputGate gpIsInputSuspended]) {
-        if ([self gpQuitCandidateVariantForController:controller] != 0) {
-            _gpQuitDisarmedUntilBreak = YES;
-        }
+        [self gpQuitRecordDisarm:controller
+            variant:[self gpQuitCandidateVariantForController:controller]];
         return;
     }
     BOOL exitRequested = NO;
     int quitVariant = [self gpQuitCandidateVariantForController:controller];
     if (quitVariant == 0) {
-        _gpQuitDisarmedUntilBreak = NO;
+        // Review-31: only this pair's latch clears.
+        [self gpQuitClearDisarmForController:controller];
         if (_gpQuitHoldController == controller
             || _gpQuitHoldController == controller.mergedWithController) {
             _gpQuitHoldGeneration += 1; // hold broken
             _gpQuitHoldController = nil;
         }
-    } else if (_gpQuitDisarmedUntilBreak) {
+    } else if ([self gpQuitIsDisarmed:controller variant:quitVariant]) {
         quitVariant = 0; // held through modal/establish: must break first
     } else if (quitVariant == 2) {
         // Emulated/split: Start+LB+RB is also Select+RB /
@@ -2193,6 +2386,15 @@ static BOOL gpIsTypedSource(NSString *source) {
                     });
                     return;
                 }
+                // Review-31: modal-lag refresh; a synthetic
+                // Start begun behind a panel (or while
+                // teardown is imminent) is dropped, never
+                // landed after the panel closes.
+                [GPInputGate gpRefreshModalSuspension];
+                if ([GPInputGate gpIsInputSuspended]
+                    || [GPInputGate gpIsTeardownSuppressed]) {
+                    return;
+                }
                 Controller* limeController = [self->_controllers objectForKey:[NSNumber numberWithInteger:controller.playerIndex]];
                 if (limeController == nil) {
                     return; // Review-9 A-M1: unassigned pad
@@ -2208,14 +2410,33 @@ static BOOL gpIsTypedSource(NSString *source) {
                 id owner = self;
                 dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
                     if (![self gpPausedGeneration:generation isCurrentForPad:pad]
-                        || ![GPInputGate gpIsOwner:owner]) {
-                        return;
+                        || ![GPInputGate gpIsOwner:owner]
+                        || [GPInputGate gpIsInputSuspended] // Review-31
+                        || [GPInputGate gpIsTeardownSuppressed]) {
+                        return; // never lands after the panel
                     }
+                    @synchronized (self) {
+                        if (self->_gpSyntheticStartControllers == nil) {
+                            self->_gpSyntheticStartControllers =
+                                [NSMutableSet set];
+                        }
+                        [self->_gpSyntheticStartControllers
+                            addObject:limeController];
+                    }
+                    [GPInputGate gpNoteLiveInput]; // Review-31: cancels paste
                     [self setButtonFlag:limeController flags:PLAY_FLAG];
                     [self updateFinished:limeController];
                     usleep(100 * 1000);
-                    if (![self gpPausedGeneration:generation isCurrentForPad:pad]
-                        || ![GPInputGate gpIsOwner:owner]) {
+                    BOOL gpCurrent =
+                        [self gpPausedGeneration:generation isCurrentForPad:pad]
+                        && [GPInputGate gpIsOwner:owner];
+                    @synchronized (self) {
+                        [self->_gpSyntheticStartControllers
+                            removeObject:limeController];
+                    }
+                    if (!gpCurrent) {
+                        // Suspension/cleanup already cleared
+                        // the synthetic press (Review-31).
                         return;
                     }
                     [self clearButtonFlag:limeController flags:PLAY_FLAG];
@@ -2240,7 +2461,13 @@ static BOOL gpIsTypedSource(NSString *source) {
                 if (![GPInputGate gpIsOwner:self]) {
                     return;
                 }
+                // Review-31: modal-lag refresh in both
+                // directions before any state is sent; state
+                // still tracks while suspended so resume
+                // resends the live hold.
+                [GPInputGate gpRefreshModalSuspension];
                 Controller* limeController = [self->_controllers objectForKey:[NSNumber numberWithInteger:gamepad.controller.playerIndex]];
+                int gpOldPhysicalFlags = limeController.physicalButtonFlags;
                 short leftStickX, leftStickY;
                 short rightStickX, rightStickY;
                 unsigned char leftTrigger, rightTrigger;
@@ -2340,6 +2567,13 @@ static BOOL gpIsTypedSource(NSString *source) {
                 [self updateLeftStick:limeController x:leftStickX y:leftStickY];
                 [self updateRightStick:limeController x:rightStickX y:rightStickY];
                 [self updateTriggers:limeController left:leftTrigger right:rightTrigger];
+                // Review-31: a pad button press edge is live
+                // input — it cancels an in-flight paste.
+                if ((limeController.physicalButtonFlags
+                        & ~gpOldPhysicalFlags) != 0
+                    && ![GPInputGate gpIsInputSuspended]) {
+                    [GPInputGate gpNoteLiveInput];
+                }
                 [self updateFinished:limeController];
             };
         }
@@ -2363,6 +2597,14 @@ static BOOL gpIsTypedSource(NSString *source) {
     if (pressed && ![GPInputGate gpIsOwner:self]) {
         return;
     }
+    // Review-31: modal-lag refresh (press behind a just-
+    // presented panel must not send; press after a just-
+    // dismissed panel must not be swallowed). Releases
+    // refresh too: resume-replay then release is the
+    // correct order, suspend-zero then clear likewise.
+    // The resume mouse sample re-enters here with the
+    // modal already applied — refresh is then a no-op.
+    [GPInputGate gpRefreshModalSuspension];
     // Review-14 A-F1/F7: gate + refcount across every mouse
     // source; the associated mask stays as this mouse's record
     // for unregister, the gate source is device-stable.
@@ -2434,9 +2676,13 @@ static BOOL gpIsTypedSource(NSString *source) {
     mouse.mouseInput.mouseMovedHandler = ^(GCMouseInput * _Nonnull mouse, float deltaX, float deltaY) {
         // Review-28: owner too, like the tvOS scroll handlers
         // below — established alone is the new session's gate.
-        if (![GPInputGate gpIsOwner:self]
-            || [GPInputGate gpIsInputSuspended] // Review-30
-            || ![GPInputGate gpIsEstablished]) return; // Review-14 A-F1
+        if (![GPInputGate gpIsOwner:self]) return;
+        [GPInputGate gpRefreshModalSuspension]; // Review-31
+        if ([GPInputGate gpIsInputSuspended] // Review-30
+            || ![GPInputGate gpIsEstablished]) {
+            gpAccumulator[0] = @0; gpAccumulator[1] = @0;
+            return; // Review-14 A-F1
+        }
         // Review-30: clamp the send to short range and cap
         // the retained excess — the old (short) cast wrapped
         // a huge accumulated delta to the opposite direction.
@@ -2448,8 +2694,13 @@ static BOOL gpIsTypedSource(NSString *source) {
             MIN(32767.0f, truncf(accX)));
         short truncatedDeltaY = (short)MAX(-32767.0f,
             MIN(32767.0f, truncf(accY)));
-        gpAccumulator[0] = @(accX - truncatedDeltaX);
-        gpAccumulator[1] = @(accY - truncatedDeltaY);
+        // Review-31: drop clamped excess beyond the send,
+        // keep only the sub-unit fraction — retained excess
+        // refired as a jump on the next tiny move.
+        gpAccumulator[0] = @((accX - truncatedDeltaX)
+            - truncf(accX - truncatedDeltaX));
+        gpAccumulator[1] = @((accY - truncatedDeltaY)
+            - truncf(accY - truncatedDeltaY));
         if (truncatedDeltaX != 0 || truncatedDeltaY != 0) {
             LiSendMouseMoveEvent(truncatedDeltaX, truncatedDeltaY);
             [GPInputGate gpNoteRelativeCursorMove]; // Review-23 L1
@@ -2507,9 +2758,13 @@ static BOOL gpIsTypedSource(NSString *source) {
     // GCMouse for mice, so we will have to just use it and hope for the best.
 #if TARGET_OS_TV
     mouse.mouseInput.scroll.xAxis.valueChangedHandler = ^(GCControllerAxisInput * _Nonnull axis, float value) {
-        if (![GPInputGate gpIsOwner:self]
-            || [GPInputGate gpIsInputSuspended] // Review-30
-            || ![GPInputGate gpIsEstablished]) return; // Review-26/14
+        if (![GPInputGate gpIsOwner:self]) return;
+        [GPInputGate gpRefreshModalSuspension]; // Review-31
+        if ([GPInputGate gpIsInputSuspended] // Review-30
+            || ![GPInputGate gpIsEstablished]) {
+            gpAccumulator[2] = @0;
+            return; // Review-26/14
+        }
         // Review-29/30: clamp the send (x20 must fit a
         // short), retain the excess in this mouse's own
         // accumulator, capped so a stranded excess cannot
@@ -2518,21 +2773,27 @@ static BOOL gpIsTypedSource(NSString *source) {
             gpAccumulator[2].floatValue + value));
         int truncatedScrollX = (int)MAX(-1638.0f,
             MIN(1638.0f, truncf(accX)));
-        gpAccumulator[2] = @(accX - truncatedScrollX);
+        gpAccumulator[2] = @((accX - truncatedScrollX)
+            - truncf(accX - truncatedScrollX)); // Review-31: drop excess
         if (truncatedScrollX != 0) {
             // Direction is reversed from vertical scrolling
             LiSendHighResHScrollEvent(-truncatedScrollX * 20);
         }
     };
     mouse.mouseInput.scroll.yAxis.valueChangedHandler = ^(GCControllerAxisInput * _Nonnull axis, float value) {
-        if (![GPInputGate gpIsOwner:self]
-            || [GPInputGate gpIsInputSuspended] // Review-30
-            || ![GPInputGate gpIsEstablished]) return; // Review-26/14
+        if (![GPInputGate gpIsOwner:self]) return;
+        [GPInputGate gpRefreshModalSuspension]; // Review-31
+        if ([GPInputGate gpIsInputSuspended] // Review-30
+            || ![GPInputGate gpIsEstablished]) {
+            gpAccumulator[3] = @0;
+            return; // Review-26/14
+        }
         float accY = MAX(-3276.0f, MIN(3276.0f,
             gpAccumulator[3].floatValue + value));
         int truncatedScrollY = (int)MAX(-1638.0f,
             MIN(1638.0f, truncf(accY)));
-        gpAccumulator[3] = @(accY - truncatedScrollY);
+        gpAccumulator[3] = @((accY - truncatedScrollY)
+            - truncf(accY - truncatedScrollY)); // Review-31: drop excess
         if (truncatedScrollY != 0) {
             LiSendHighResScrollEvent(truncatedScrollY * 20);
         }
@@ -2904,6 +3165,8 @@ static BOOL gpIsTypedSource(NSString *source) {
         }
         if (limeController) {
             [self gpBumpPausedGenerationForPad:controller]; // Review-15 A4: this pad only
+            [self gpQuitClearDisarmForController:limeController]; // Review-31
+            [_gpSyntheticStartControllers removeObject:limeController];
             // Stop haptics on this controller
             [self cleanupControllerHaptics:limeController];
             
@@ -3138,7 +3401,8 @@ static BOOL gpIsTypedSource(NSString *source) {
     // re-reports and held-state sends below were not, so
     // the old instance re-announced its pads (and OSC)
     // into the new host session.
-    if (![GPInputGate gpIsOwner:self]) {
+    if (![GPInputGate gpIsOwner:self]
+        || [GPInputGate gpIsTeardownSuppressed]) { // Review-31
         return;
     }
     _gpConnectionEstablished = YES;
@@ -3147,13 +3411,12 @@ static BOOL gpIsTypedSource(NSString *source) {
     // the coalesced keyboard so keys held through the
     // connect (no press event) are not lost.
     for (Controller* controller in [_controllers allValues]) {
-        if ([self gpQuitCandidateVariantForController:controller] != 0) {
-            _gpQuitDisarmedUntilBreak = YES;
-        }
+        [self gpQuitRecordDisarm:controller
+            variant:[self gpQuitCandidateVariantForController:controller]];
     }
-    if (_oscController != nil
-        && [self gpQuitCandidateVariantForController:_oscController] != 0) {
-        _gpQuitDisarmedUntilBreak = YES;
+    if (_oscController != nil) {
+        [self gpQuitRecordDisarm:_oscController
+            variant:[self gpQuitCandidateVariantForController:_oscController]];
     }
     [GPInputGate gpSetEstablished:YES owner:self]; // Review-14 A-F1: replays held mouse/keys
     [KeyboardSupport gpReconcileHeldKeys]; // Review-30
@@ -3245,8 +3508,17 @@ static BOOL gpIsTypedSource(NSString *source) {
 
 -(void) cleanup
 {
+    // Review-31: suppress replay/flush from here on
+    // (backstop — StreamFrame suppresses before the
+    // pre-teardown resume; releases below still send).
+    [GPInputGate gpSetTeardownSuppressed:YES owner:self];
     _gpQuitHoldGeneration += 1; // Review-30: no exit after teardown
     _gpQuitHoldController = nil;
+    [_gpQuitDisarmed removeAllObjects];
+    for (Controller *controller in [_gpSyntheticStartControllers copy]) {
+        [self clearButtonFlag:controller flags:PLAY_FLAG];
+    }
+    [_gpSyntheticStartControllers removeAllObjects];
     [self gpRetireAllPausedPresses]; // Review-15 A4: retire every pad
     // Review-22 A4: held keys release AFTER the mouse
     // unregister below — reverse of the establishment replay

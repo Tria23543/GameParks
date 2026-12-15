@@ -34,9 +34,10 @@ import Foundation
     ///   serverinfo: NORMAL_TIMEOUT_SEC 5 s request, HttpManager
     ///     overall deadline max(10, timeout + 5) = 10 s;
     ///   401 fallback: a second executeRequestSynchronously, +10 s;
-    ///   STUN external-address lookup: 3 s receive window;
-    ///   slack for STUN DNS + scheduling: 5 s.
-    /// 10 + 10 + 3 + 5 = 28 s. A silent host still returns at the
+    ///   STUN external-address lookup: 2 s bounded DNS +
+    ///     3 s receive window = 5 s (Review-31);
+    ///   slack for scheduling: 3 s.
+    /// 10 + 10 + 5 + 3 = 28 s. A silent host still returns at the
     /// 10 s HttpManager deadline; this bound only abandons work
     /// that has exceeded every legitimate wait inside discoverHost.
     private static let validationTimeout: TimeInterval = 28
@@ -322,7 +323,14 @@ import Foundation
                 // manual re-add select/publish). A sweep must
                 // not adopt it — it is already in the list,
                 // and adopting would persist/select nothing
-                // new while claiming a find.
+                // new while claiming a find. Review-31: not
+                // adopting no longer discards the find —
+                // discoverHost itself relocates a known
+                // paired host's activeAddress in memory to
+                // the answering address and kicks its
+                // pinned-HTTPS poll, which authenticates
+                // before persisting, so a paired PC at a
+                // new IP is reachable again after a sweep.
                 box.store(error == nil ? host : nil)
                 semaphore.signal()
             }, shouldAddToDiscovery: { !box.isAbandoned && isCurrent() },

@@ -211,6 +211,20 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
     [_displayLink invalidate];
 }
 
+// Review-31: there was no dealloc, so the format
+// description created for the last IDR frame (and never
+// replaced, because the stream ended) leaked on every
+// stream. reinitializeDisplayLayer and the next IDR
+// release theirs; this releases the final one.
+- (void)dealloc
+{
+    [_displayLink invalidate];
+    if (formatDesc != NULL) {
+        CFRelease(formatDesc);
+        formatDesc = NULL;
+    }
+}
+
 #define NALU_START_PREFIX_SIZE 3
 #define NAL_LENGTH_PREFIX_SIZE 4
 
@@ -640,6 +654,13 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
         status = CMBlockBufferAppendBufferReference(frameBlockBuffer, dataBlockBuffer, 0, length, 0);
         if (status != noErr) {
             Log(LOG_E, @"CMBlockBufferAppendBufferReference failed: %d", (int)status);
+            // Review-31: release both buffers on this path
+            // too (the sample-buffer failure below already
+            // did). dataBlockBuffer owns the malloc'd frame
+            // data, so leaking it leaked the frame as well —
+            // on every failed AV1 append.
+            CFRelease(dataBlockBuffer);
+            CFRelease(frameBlockBuffer);
             return DR_NEED_IDR;
         }
     }

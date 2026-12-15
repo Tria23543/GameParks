@@ -18,16 +18,26 @@
 
 - (void)setHost:(TemporaryHost *)host {
     _host = host;
-    if (host.uuid.length > 0) {
-        _hostUUIDSnapshot = [host.uuid copy];
-    }
+    // Review-31: always update the snapshot, clearing it
+    // when the new host has no UUID. The old code only
+    // ever set it, so re-attaching to a different (or
+    // UUID-less) host kept the previous host's identity
+    // in hash/isEqual — the app compared as belonging to
+    // a host it no longer belonged to.
+    _hostUUIDSnapshot = host.uuid.length > 0 ? [host.uuid copy] : nil;
 }
 
 - (NSString *)gpHostUUID {
-    if (_hostUUIDSnapshot.length == 0 && self.host.uuid.length > 0) {
-        // The host gained its UUID after being attached.
-        _hostUUIDSnapshot = [self.host.uuid copy];
-    }
+    // Review-31: no lazy backfill. Mutating the snapshot
+    // on read changed hash/isEqual under an app already
+    // sitting in a set (the exact corruption the snapshot
+    // exists to prevent) the first time anything hashed it
+    // after its host gained a UUID. The snapshot is
+    // written only by setHost:; a host that gains its UUID
+    // after being attached is picked up when the app is
+    // re-attached, and until then the app is
+    // identity-less (equal only to itself), never
+    // silently re-keyed mid-set.
     return _hostUUIDSnapshot;
 }
 

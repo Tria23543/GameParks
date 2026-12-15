@@ -57,6 +57,7 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
 - (void)updateAllHosts:(NSArray *)hosts
      removalGeneration:(NSUInteger)removalGeneration;
 - (void)gpPersistSelectedHost;
+- (void)gpPersistFallbackSelection;
 - (TemporaryHost *)hostWithUUID:(NSString *)uuid;
 @end
 
@@ -93,6 +94,13 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
     NSArray<TemporaryHost *> *_hosts;
     NSMutableDictionary<NSString *, NSString *> *_appListErrors;
     NSMutableDictionary<NSString *, NSMutableArray<NSNumber *> *> *_pingSamplesMs;
+    // Round-31: sample timestamps parallel to _pingSamplesMs
+    // (ping expiry), and the last moment each host was
+    // proved online by a successful server-info/app-list
+    // round trip (failure currency — a stale failure must
+    // not mark a proved-online PC offline).
+    NSMutableDictionary<NSString *, NSMutableArray<NSDate *> *> *_pingSampleDates;
+    NSMutableDictionary<NSString *, NSDate *> *_lastOnlineProofAt;
 
     TemporaryHost *_pairingHost;
     BOOL _pairingInProgress;
@@ -178,6 +186,8 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
         _hosts = @[];
         _appListErrors = [NSMutableDictionary dictionary];
         _pingSamplesMs = [NSMutableDictionary dictionary];
+        _pingSampleDates = [NSMutableDictionary dictionary];
+        _lastOnlineProofAt = [NSMutableDictionary dictionary];
         _activationInFlight = [NSMutableDictionary dictionary];
         _fetchInFlight = [NSMutableDictionary dictionary];
         _hostGenerations = [NSMutableDictionary dictionary];
@@ -273,7 +283,12 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
         ? [self hostWithUUID:storedUUID] : nil;
     _selectedHost = restored ?: _hosts.firstObject;
     if (_selectedHost != nil) {
-        [self gpPersistSelectedHost];
+        // Round-31: a fallback selection (stored PC absent
+        // at launch) must not persist over the stored
+        // choice — the stored PC may simply be off/asleep
+        // and reappear; only an explicit selection replaces
+        // it.
+        [self gpPersistFallbackSelection];
         [self activateHost:_selectedHost userInitiated:NO skipFastPath:NO];
     }
 }
@@ -358,15 +373,54 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
 }
 
 /// Round-30: persist the selection by UUID so a relaunch
-/// returns to the same PC. A UUID-less host cannot be
-/// restored, so nothing is stored for it; clearing the
-/// selection clears the stored choice.
+/// returns to the same PC. Clearing the selection clears
+/// the stored choice.
+/// Round-31: selecting a UUID-less host clears it too —
+/// it cannot be restored, and leaving the previous PC's
+/// UUID stored resurrected that PC as the selection on
+/// the next launch instead of the one actually chosen.
 - (void)gpPersistSelectedHost {
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     if (_selectedHost.uuid.length > 0) {
         [defaults setObject:_selectedHost.uuid forKey:@"GPSelectedHostUUIDV1"];
-    } else if (_selectedHost == nil) {
+    } else {
         [defaults removeObjectForKey:@"GPSelectedHostUUIDV1"];
+    }
+}
+
+/// Round-31: persist a FALLBACK selection (launch restore
+/// miss, first scanned host, rescan with no selection)
+/// only when it does not overwrite a stored choice whose
+/// PC is currently absent. An explicit selection always
+/// persists via gpPersistSelectedHost.
+- (void)gpPersistFallbackSelection {
+    NSString *storedUUID = [[NSUserDefaults standardUserDefaults]
+        stringForKey:@"GPSelectedHostUUIDV1"];
+    if (storedUUID.length > 0
+        && ![storedUUID isEqualToString:_selectedHost.uuid]
+        && [self hostWithUUID:storedUUID] == nil) {
+        return; // keep the absent PC's stored choice
+    }
+    [self gpPersistSelectedHost];
+}
+
+/// Round-31: online-proof bookkeeping for failure
+/// currency (see _lastOnlineProofAt).
+- (void)gpMarkOnlineProofForHost:(TemporaryHost *)host {
+    if (host == nil) {
+        return;
+    }
+    @synchronized (_lastOnlineProofAt) {
+        _lastOnlineProofAt[[self hostKeyForHost:host]] = [NSDate date];
+    }
+}
+
+- (NSDate *)gpLastOnlineProofForHost:(TemporaryHost *)host {
+    if (host == nil) {
+        return nil;
+    }
+    @synchronized (_lastOnlineProofAt) {
+        return _lastOnlineProofAt[[self hostKeyForHost:host]];
     }
 }
 
@@ -676,6 +730,18 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
                     != [generationsAtStart[hostKey] unsignedIntegerValue]) {
                 continue; // removed while this update waited
             }
+            // Paired-host relocation (network worker):
+            // the snapshot instance may carry a newer
+            // activeAddress for a known host (the PC moved
+            // / was re-added at a new address). Adopt it
+            // in memory only — never persist an address
+            // from an unauthenticated snapshot; the next
+            // authenticated server-info round trip is what
+            // may persist it.
+            if (current != nil && current != host
+                && host.activeAddress.length > 0) {
+                current.activeAddress = host.activeAddress;
+            }
             TemporaryHost *winner = current ?: host;
             if (winner.uuid.length > 0) {
                 if ([seenUUIDs containsObject:winner.uuid]) {
@@ -750,7 +816,7 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
             self->_hosts = [self sortedHosts:merged];
             if (self->_selectedHost == nil) {
                 self->_selectedHost = host;
-                [self gpPersistSelectedHost]; // Round-30
+                [self gpPersistFallbackSelection]; // Round-31
             }
             [self postHostsChanged];
         }
@@ -772,15 +838,21 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
     [self scanLocalNetworkForce:YES];
     if (_selectedHost == nil && _hosts.count > 0) {
         _selectedHost = _hosts.firstObject;
-        [self gpPersistSelectedHost];
+        [self gpPersistFallbackSelection]; // Round-31
     }
     TemporaryHost *selected = _selectedHost;
     if (selected != nil && [self knownHostForHost:selected] != nil) {
+        // Round-31 ordering: forced refresh used to start
+        // the app-list fetch immediately, in parallel with
+        // the forced server-info activation — the fetch
+        // could fail (host still waking / discovery
+        // paused) and mark the PC offline even as the
+        // activation proved it online. Activation's own
+        // success path fetches the app list, so refresh
+        // starts exactly one chain: server-info first,
+        // app list after it succeeds.
         [self activateHost:selected userInitiated:NO
               skipFastPath:YES mayPair:NO];
-        if (selected.pairState == PairStatePaired) {
-            [self fetchAppListForHost:selected];
-        }
     }
 }
 
@@ -1085,6 +1157,16 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
                 if (![self resultIsCurrentForHost:host generation:generation key:hostKey]) {
                     return;
                 }
+                // Round-31 currency: a successful round trip
+                // that landed after this activation started
+                // proved the PC online — this older failure
+                // must not mark it offline (or error) now.
+                NSDate *proof = [self gpLastOnlineProofForHost:host];
+                if (proof != nil
+                    && [proof compare:requestStart] == NSOrderedDescending) {
+                    [self postHostsChanged];
+                    return;
+                }
                 host.state = StateOffline;
                 if (userInitiated) {
                     [self postHostInfoError:host
@@ -1147,6 +1229,7 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
         // app-list failure path writing StateOffline is what used
         // to strand a reachable host behind the A-12 gate.)
         host.state = StateOnline;
+        [self gpMarkOnlineProofForHost:host]; // Round-31
 
         NSInteger elapsedMs = MAX((NSInteger)(-[requestStart timeIntervalSinceNow] * 1000), 1);
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -1156,14 +1239,36 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
                 return;
             }
             NSMutableArray<NSNumber *> *samples = [NSMutableArray arrayWithArray:(host.uuid.length > 0 ? self->_pingSamplesMs[host.uuid] : nil) ?: @[]];
+            NSMutableArray<NSDate *> *sampleDates = [NSMutableArray arrayWithArray:(host.uuid.length > 0 ? self->_pingSampleDates[host.uuid] : nil) ?: @[]];
+            // Round-31: samples expire — drop anything older
+            // than the ping window so the average never
+            // mixes a previous network/session into today's.
+            NSDate *pingCutoff = [NSDate dateWithTimeIntervalSinceNow:-120];
+            while (sampleDates.count > 0
+                   && [sampleDates.firstObject compare:pingCutoff] == NSOrderedAscending) {
+                [sampleDates removeObjectAtIndex:0];
+                if (samples.count > 0) {
+                    [samples removeObjectAtIndex:0];
+                }
+            }
+            if (sampleDates.count != samples.count) {
+                // Dates and samples must stay parallel; a
+                // mismatch (pre-Round-31 samples in memory)
+                // restarts the series rather than guessing.
+                [samples removeAllObjects];
+                [sampleDates removeAllObjects];
+            }
             [samples addObject:@(elapsedMs)];
+            [sampleDates addObject:[NSDate date]];
             while (samples.count > 10) {
                 [samples removeObjectAtIndex:0];
+                [sampleDates removeObjectAtIndex:0];
             }
             // GP v2.8 (D-11): a nil key raises on subscript
             // assignment — skip the write for a UUID-less host.
             if (host.uuid.length > 0) {
                 self->_pingSamplesMs[host.uuid] = samples;
+                self->_pingSampleDates[host.uuid] = sampleDates;
             }
             [self postHostsChanged];
         });
@@ -1693,6 +1798,7 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
     // and store it with the key, so this fetch's completions can
     // remove only their own registration.
     NSUInteger generation = [self generationForHostKey:fetchKey];
+    NSDate *fetchStart = [NSDate date]; // Round-31 currency
     @synchronized (_fetchInFlight) {
         if (_fetchInFlight[fetchKey] != nil) {
             return;
@@ -1746,7 +1852,23 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
                     self->_appListErrors[host.uuid] =
                         appListResp.statusMessage ?: @"Could not load the game list.";
                 }
-                host.state = StateOffline; // upstream does this too
+                // Round-31: an app-list failure is not proof
+                // the PC is offline — the forced-refresh
+                // race had it marking a PC offline that
+                // server-info had just proved online.
+                // Discovery/activation own the online state;
+                // only a host with no recent online proof
+                // (and not currently online) is marked
+                // offline here. The error above is recorded
+                // either way, so screens still show it.
+                NSDate *proof = [self gpLastOnlineProofForHost:host];
+                BOOL provedOnline = host.state == StateOnline
+                    || (proof != nil
+                        && ([proof compare:fetchStart] == NSOrderedDescending
+                            || [proof timeIntervalSinceNow] > -60));
+                if (!provedOnline) {
+                    host.state = StateOffline;
+                }
                 [self postAppListChanged:host];
                 [self postHostsChanged];
             });
@@ -1766,6 +1888,10 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
                 return;
             }
             [self updateAppList:[appListResp getAppList] forHost:host];
+            // Round-31: a successful app list is itself
+            // proof the PC is online.
+            host.state = StateOnline;
+            [self gpMarkOnlineProofForHost:host];
             if (host.uuid.length > 0) {
                 [self->_appListErrors removeObjectForKey:host.uuid];
             }
@@ -1948,8 +2074,9 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
     // Review-4 B-L1: identity, or a non-empty UUID match — a
     // nil/empty UUID must not leave a removed host selected
     // (nor clear a different nil-UUID host's selection).
-    if (_selectedHost == host
-        || (host.uuid.length > 0 && [_selectedHost.uuid isEqualToString:host.uuid])) {
+    BOOL removedWasSelected = _selectedHost == host
+        || (host.uuid.length > 0 && [_selectedHost.uuid isEqualToString:host.uuid]);
+    if (removedWasSelected) {
         _selectedHost = nil;
         [self gpPersistSelectedHost]; // Round-30: forget it too
     } else if (host.uuid.length > 0
@@ -1961,6 +2088,10 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
     if (host.uuid.length > 0) {
         [_appListErrors removeObjectForKey:host.uuid];
         [_pingSamplesMs removeObjectForKey:host.uuid];
+        [_pingSampleDates removeObjectForKey:host.uuid]; // Round-31
+    }
+    @synchronized (_lastOnlineProofAt) {
+        [_lastOnlineProofAt removeObjectForKey:[self hostKeyForHost:host]];
     }
     if (_pairingHost != nil
         && (_pairingHost == host
@@ -2007,7 +2138,23 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
         }
     }
     [_assetManager pruneBoxArtSignaturesKeepingUUIDs:remainingUUIDs];
+    // Round-31: removing the selected PC left the selection
+    // nil while the screens rendered the first remaining PC
+    // — a host that was never selected or activated, so its
+    // state/app list never refreshed. Reselect the first
+    // remaining PC (the one the screens render) and
+    // activate it, so selection, rendering and activation
+    // agree again.
+    TemporaryHost *replacement = removedWasSelected
+        ? _hosts.firstObject : nil;
+    if (replacement != nil) {
+        [self setSelectedHostInternal:replacement];
+    }
     [self postHostsChanged];
+    if (replacement != nil && !_streamActive && !_pairingInProgress) {
+        [self activateHost:replacement userInitiated:NO
+              skipFastPath:NO mayPair:NO];
+    }
 }
 
 - (void)addHostAtAddress:(NSString *)address
@@ -2068,10 +2215,32 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
                         completion(NO, @"That PC was removed while it was being added.");
                         return;
                     }
-                    // GP: persist now; upstream relies on the
-                    // discovery worker's next poll to save it.
-                    DataManager *dataMan = [[DataManager alloc] init];
-                    [dataMan updateHost:present ?: host];
+                    // Paired-host relocation (network
+                    // worker): re-adding a known paired/
+                    // pinned PC by a new address arrives as
+                    // @"Host information updated" from an
+                    // unauthenticated probe. Adopt the new
+                    // activeAddress in memory only and do
+                    // NOT persist it yet — authenticate
+                    // before persist. The repoll below runs
+                    // the discovery worker's authenticated
+                    // round trip, which is what may persist
+                    // the relocated address.
+                    BOOL knownProtectedUpdate =
+                        [error isEqualToString:@"Host information updated"]
+                        && (host.serverCert.length > 0
+                            || host.pairState == PairStatePaired);
+                    if (present != nil && present != host
+                        && host.activeAddress.length > 0) {
+                        present.activeAddress = host.activeAddress;
+                    }
+                    if (!knownProtectedUpdate) {
+                        // GP: persist now; upstream relies on
+                        // the discovery worker's next poll to
+                        // save it.
+                        DataManager *dataMan = [[DataManager alloc] init];
+                        [dataMan updateHost:present ?: host];
+                    }
                     if (present == nil) {
                         NSMutableArray<TemporaryHost *> *merged = [self->_hosts mutableCopy];
                         [merged addObject:host];
@@ -2083,6 +2252,11 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
                     [self setSelectedHostInternal:present ?: host];
                     [self postHostsChanged];
                     completion(YES, nil);
+                    if (knownProtectedUpdate
+                        && [self->_discMan respondsToSelector:
+                                @selector(repollHostIfNotPaused:)]) {
+                        [self->_discMan repollHostIfNotPaused:present ?: host];
+                    }
                 });
             }
             else if ([error isEqualToString:@"Discovery superseded"]) {
@@ -2526,7 +2700,30 @@ launchGeneration:(NSNumber *)launchGeneration
 #pragma mark - Ping
 
 - (NSInteger)lastPingMsForHost:(TemporaryHost *)host {
-    NSArray<NSNumber *> *samples = host.uuid.length > 0 ? _pingSamplesMs[host.uuid] : nil;
+    // Round-31: a ping never expired and was shown for an
+    // offline/unknown PC (and labelled Home for a remote
+    // one — the labels are fixed at the call sites). Only
+    // an online host with a sample inside the window has
+    // a ping to show.
+    if (host == nil || host.state != StateOnline
+        || host.uuid.length == 0) {
+        return -1;
+    }
+    NSMutableArray<NSNumber *> *samples =
+        [NSMutableArray arrayWithArray:_pingSamplesMs[host.uuid] ?: @[]];
+    NSMutableArray<NSDate *> *sampleDates =
+        [NSMutableArray arrayWithArray:_pingSampleDates[host.uuid] ?: @[]];
+    if (samples.count == 0 || sampleDates.count != samples.count) {
+        return -1;
+    }
+    NSDate *pingCutoff = [NSDate dateWithTimeIntervalSinceNow:-120];
+    while (sampleDates.count > 0
+           && [sampleDates.firstObject compare:pingCutoff] == NSOrderedAscending) {
+        [sampleDates removeObjectAtIndex:0];
+        [samples removeObjectAtIndex:0];
+    }
+    _pingSamplesMs[host.uuid] = samples;
+    _pingSampleDates[host.uuid] = sampleDates;
     if (samples.count == 0) {
         return -1;
     }

@@ -180,20 +180,50 @@ static BOOL GPFieldEqual(id a, id b) {
 // moved; after saving, recheck again and save the fresh
 // state if it moved during the save. Bounded — the next
 // poll (2 s) is the backstop, not an unbounded loop.
+// Review-31: the paused/aborted exits used to abandon a
+// save that had ALREADY landed stale: fields moved during
+// the out-of-lock save, then a pause (or discovery stop)
+// landed before the post-check, the method returned, and
+// the stale snapshot stayed as the stored record — the
+// newer data's owner had saved first and this save
+// overwrote it, with no poll coming to repair it while
+// paused. Once a save has landed, a moved-fields recheck
+// now corrective-re-saves the current host even when
+// paused/aborted (still bounded by the attempt cap, and
+// still rolled back if the host was removed). Before any
+// save has landed, paused/aborted still returns at once:
+// nothing stale was written, and the pausing operation /
+// resume repoll owns persistence.
 - (void) gpSaveSnapshotConditionally:(TemporaryHost*)snapshot
                  removalGeneration:(NSUInteger)removalGeneration
                        dataVersion:(NSUInteger)dataVersion {
     id lock = self.gpRemovalLock ?: self;
-    for (int attempt = 0; attempt < 4; attempt++) {
+    BOOL didSave = NO;
+    for (int attempt = 0; attempt < 8; attempt++) {
         @synchronized (lock) {
-            if ([self gpAborted]
-                || [self gpHostPausedForSave:snapshot.uuid]) {
-                return;
-            }
             NSUInteger currentVersion = self.gpDataVersionForUUID != nil
                 ? self.gpDataVersionForUUID(snapshot.uuid) : dataVersion;
-            if (currentVersion != dataVersion
-                || ![self gpSnapshotMatchesCurrentHost:snapshot]) {
+            BOOL moved = currentVersion != dataVersion
+                || ![self gpSnapshotMatchesCurrentHost:snapshot];
+            if ([self gpAborted]
+                || [self gpHostPausedForSave:snapshot.uuid]) {
+                if (!didSave || !moved) {
+                    return;
+                }
+                // Corrective re-save of the current host,
+                // despite the pause/abort (see above) —
+                // unless the host was removed since the
+                // landed save: then the rollback after that
+                // save owns the record, and re-saving this
+                // (possibly superseded) instance would
+                // resurrect or overwrite the re-add.
+                if (self.gpRemovalGenerationForUUID != nil
+                    && self.gpRemovalGenerationForUUID(snapshot.uuid)
+                        != removalGeneration) {
+                    return;
+                }
+            }
+            if (moved) {
                 snapshot = [self gpSnapshotHost];
                 dataVersion = currentVersion;
                 if (self.gpRemovalGenerationForUUID != nil) {
@@ -204,13 +234,10 @@ static BOOL GPFieldEqual(id a, id b) {
         }
         DataManager *dataManager = [[DataManager alloc] init];
         [dataManager updateHost:snapshot];
+        didSave = YES;
         [self gpRollbackSaveIfRemoved:snapshot
                   removalGeneration:removalGeneration];
         @synchronized (lock) {
-            if ([self gpAborted]
-                || [self gpHostPausedForSave:snapshot.uuid]) {
-                return;
-            }
             NSUInteger currentVersion = self.gpDataVersionForUUID != nil
                 ? self.gpDataVersionForUUID(snapshot.uuid) : dataVersion;
             if (currentVersion == dataVersion
@@ -219,7 +246,10 @@ static BOOL GPFieldEqual(id a, id b) {
             }
             // Moved during the save: loop and persist the
             // current host instead of leaving the stale
-            // snapshot as the stored record.
+            // snapshot as the stored record. The loop's
+            // pre-check performs that save as a corrective
+            // even if a pause/abort landed meanwhile
+            // (didSave is YES and fields moved).
             snapshot = [self gpSnapshotHost];
             dataVersion = currentVersion;
             if (self.gpRemovalGenerationForUUID != nil) {
@@ -240,10 +270,21 @@ static BOOL GPFieldEqual(id a, id b) {
 }
 
 - (NSArray*) getHostAddressList {
-    NSMutableArray *array = [[NSMutableArray alloc] initWithCapacity:3];
+    NSMutableArray *array = [[NSMutableArray alloc] initWithCapacity:6];
 
-    // GameParks: try the address the user actually added the PC by
-    // first. For a cloud/remote PC that is its public IP or hostname,
+    // Review-31: the active address first — it is the last
+    // address that actually answered, and after a paired
+    // host's in-memory relocation (scan/manual/mDNS sighting
+    // at a new IP) it is the ONLY field naming the new
+    // address: this list never included it, so the pinned
+    // poll that was supposed to authenticate the relocation
+    // kept polling the dead stored addresses and the move
+    // never persisted. Dedupe below collapses repeats.
+    if (_host.activeAddress.length > 0) {
+        [array addObject:[Utils gpAddressPortStringByStrippingNonLinkLocalZone:_host.activeAddress]];
+    }
+    // GameParks: then the address the user actually added the PC by.
+    // For a cloud/remote PC that is its public IP or hostname,
     // while localAddress is the machine's private LAN address, which
     // is unreachable from the phone and would burn a connection
     // timeout on every poll before falling through. At home the two
@@ -324,10 +365,29 @@ static BOOL GPFieldEqual(id a, id b) {
 
     Log(LOG_D, @"%@ has %d unique addresses", _host.name, [addresses count]);
 
+    // Review-31: an unauthenticated answer for a protected
+    // host is REMEMBERED, not applied on the spot. It used
+    // to break the loop at the first such address, flipping
+    // pairState to unpaired and activeAddress to that
+    // address even when a later address in the same round
+    // would have answered over pinned HTTPS (the PC moved,
+    // an impersonator or the stale interface answered HTTP
+    // first). Polling now continues over the remaining
+    // addresses (and the second try, skipping addresses
+    // that already definitively refused pinned HTTPS), and
+    // the re-pair signal is applied after the loops only
+    // if nothing authenticated.
+    NSString *unauthenticatedAddress = nil;
+    NSMutableSet<NSString*> *unauthenticatedAddresses =
+        [NSMutableSet set];
+
     // Give the PC 2 tries to respond before declaring it offline if we've seen it before.
     // If this is an unknown PC, update the status after 1 attempt to get the UI refreshed quickly.
     for (int i = 0; i < (initialState == StateUnknown ? 1 : 2); i++) {
         for (NSString *address in addresses) {
+            if ([unauthenticatedAddresses containsObject:address]) {
+                continue; // already refused pinned HTTPS this round
+            }
             if ([self gpAborted]) {
                 // Get out without updating the status because
                 // it might not have finished checking the various
@@ -348,37 +408,59 @@ static BOOL GPFieldEqual(id a, id b) {
             if ([self gpAborted]) {
                 return;
             }
-            receivedResponse = [self checkResponse:serverInfoResp
-                                      forHostUUID:knownUUID];
-            if (receivedResponse) {
+            BOOL answerMatches = [self checkResponse:serverInfoResp
+                                         forHostUUID:knownUUID];
+            if (answerMatches) {
                 if (!authenticated && protectedHost) {
                     // Unauthenticated HTTP fallback answering
                     // with the known UUID (pinned HTTPS
                     // refused us, or no cert is pinned): it
                     // may ONLY signal re-pair. An impersonator
                     // at this address reporting the known UUID
-                    // used to set name/MAC/addresses/HTTPS
+                    // must not set name/MAC/addresses/HTTPS
                     // port/pair state/codec/current game via
-                    // populateHost: and have them persisted by
-                    // the save below. Now nothing is populated
-                    // and nothing is saved; the in-memory
-                    // pair state flips to unpaired (so the UI
-                    // offers pairing) and the answering
-                    // address is kept in memory only, as the
-                    // pairing target. A later pinned-HTTPS
-                    // answer repopulates and re-saves the real
-                    // values.
-                    @synchronized (lock) {
-                        if ([self gpAborted]) {
-                            return;
-                        }
-                        _host.activeAddress = address;
-                        _host.pairState = PairStateUnpaired;
-                        _host.state = StateOnline;
+                    // populateHost: or have them persisted.
+                    // Remember the first such address and keep
+                    // polling for an authenticated answer
+                    // (Review-31, above); the signal is
+                    // applied after the loops if none comes.
+                    if (unauthenticatedAddress == nil) {
+                        unauthenticatedAddress = address;
                     }
-                    Log(LOG_W, @"Unauthenticated serverinfo for known paired host %@; signalling re-pair only", knownUUID);
-                    break;
+                    [unauthenticatedAddresses addObject:address];
+                    continue;
                 }
+                if (!authenticated && !protectedHost
+                    && self.gpHandleUnauthenticatedKnownPairedHost != nil) {
+                    // Review-31: this worker's own host object
+                    // is an unidentified sighting (off-queue
+                    // mDNS poll), so protectedHost above was
+                    // derived from the SIGHTING — no UUID, no
+                    // cert, no pair state — and read NO even
+                    // when the PC answering is a known paired
+                    // host. Its unauthenticated HTTP answer
+                    // was then populated onto the sighting
+                    // and saved over the known record
+                    // (name/MAC/addresses/HTTPS port/pair
+                    // state/codec/current game, all
+                    // attacker-chosen if an impersonator
+                    // claimed the UUID). Check the known-host
+                    // registry by the LEARNED UUID before
+                    // populate/save: if a protected host is
+                    // registered, the manager relocates its
+                    // activeAddress in memory only and
+                    // repolls it over pinned HTTPS, and this
+                    // sighting populates and saves nothing.
+                    NSString *learnedUUID = GPCleanServerString(
+                        [serverInfoResp getStringTag:TAG_UNIQUE_ID], 128);
+                    if (learnedUUID.length > 0
+                        && self.gpHandleUnauthenticatedKnownPairedHost(
+                               learnedUUID, address)) {
+                        Log(LOG_W, @"mDNS sighting answered as known paired host %@; not populating or saving the sighting", learnedUUID);
+                        return;
+                    }
+                }
+                receivedResponse = YES;
                 // Review-16 H1: abort check + populate +
                 // snapshot under the removal lock, but the
                 // Core Data save OUTSIDE it. DataManager
@@ -430,6 +512,28 @@ static BOOL GPFieldEqual(id a, id b) {
             Log(LOG_D, @"Received serverinfo response on try %d", i);
             break;
         }
+    }
+
+    if (!receivedResponse && unauthenticatedAddress != nil) {
+        // Review-31: nothing authenticated on any address,
+        // so the remembered unauthenticated answer is the
+        // round's result: signal re-pair only. Nothing was
+        // populated and nothing is saved; the in-memory
+        // pair state flips to unpaired (so the UI offers
+        // pairing) and the answering address is kept in
+        // memory only, as the pairing target. A later
+        // pinned-HTTPS answer repopulates and re-saves the
+        // real values.
+        @synchronized (lock) {
+            if ([self gpAborted]) {
+                return;
+            }
+            _host.activeAddress = unauthenticatedAddress;
+            _host.pairState = PairStateUnpaired;
+            _host.state = StateOnline;
+        }
+        Log(LOG_W, @"Unauthenticated serverinfo for known paired host %@; signalling re-pair only", knownUUID);
+        receivedResponse = YES;
     }
 
     // State write under the lock with the abort check: an

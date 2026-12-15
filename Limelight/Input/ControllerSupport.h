@@ -120,6 +120,30 @@
 // snapshots it so a modifier released in the queue gap
 // still modifies the click it was held for.
 + (char)gpHeldModifierMask;
+// Review-31: live input that is not a gate mouse/key press
+// (pad button edge, OSC touch-down) also cancels an
+// in-flight paste — focus/intent may have moved.
++ (void)gpNoteLiveInput;
+// Review-31: teardown-imminent suppression. StreamFrame
+// sets this BEFORE releasing a modal suspension on a
+// teardown path (willMoveToParent:/returnToMainFrame),
+// so the resume that follows cannot replay held input,
+// flush momentary input, resync touchpads/pen, or
+// re-seed indirect buttons into a dying stream.
+// Releases and suspend-zeroing still send. A new claim
+// (next stream) clears it.
++ (void)gpSetTeardownSuppressed:(BOOL)suppressed owner:(id)owner;
++ (BOOL)gpIsTeardownSuppressed;
+// Review-31: modal-lag refresh. StreamView registers a
+// probe that re-checks modal presentation and applies
+// suspension/resume immediately; pad/mouse entry points
+// in ControllerSupport call gpRefreshModalSuspension
+// before sending, so input in the timer-lag window in
+// either direction (panel just presented / just
+// dismissed) is classified against the real modal state.
++ (void)gpSetModalRefreshHandler:(void (^ _Nullable)(void))handler
+                           owner:(id)owner;
++ (void)gpRefreshModalSuspension;
 @end
 
 @interface ControllerSupport : NSObject
@@ -132,6 +156,8 @@
 // detection; StreamFrame may also call it directly around
 // presenting/dismissing the stream panel.
 -(void) gpSetInputSuspended:(BOOL)suspended;
+// Review-31: see GPInputGate teardown suppression.
+-(void) gpSetTeardownImminent:(BOOL)imminent;
 
 -(void) initAutoOnScreenControlMode:(OnScreenControls*)osc;
 // Review-3 A10: update OSC-enabled state when a level is applied.

@@ -74,6 +74,25 @@
 // Review-30: cancel an in-flight paste (new paste, live
 // input, keyboard close and modal suspension also cancel).
 - (void) gpCancelPaste;
+// Review-31: teardown-imminent suppression (see
+// GPInputGate). StreamFrame must call this with YES
+// BEFORE gpReleaseMenuInputSuspension on teardown paths
+// (willMoveToParent: parent==nil, returnToMainFrame),
+// otherwise that resume replays/flushes held and
+// momentary input into the dying stream. gpTeardown and
+// ControllerSupport cleanup also set it as a backstop,
+// but they run after the resume, so they cannot replace
+// the early call.
+- (void) gpSetTeardownImminent:(BOOL)imminent;
+// Review-31: consume the touch driving an edge-exit
+// swipe so it cannot also move/click the mouse or press
+// an OSC control — whether the exit guard passes (the
+// swipe is leaving, not gameplay) or fails on
+// translation/velocity after the recognizer began.
+// StreamFrame should call this from the edge recognizer
+// action on Began/Changed/Ended/Failed/Cancelled,
+// before/alongside its guard decision.
+- (void) gpConsumeEdgeExitSwipeTouch:(id)recognizer;
 // Review-30: left-edge exit-swipe guard for StreamFrame's
 // recognizer (delegate shouldBegin / action state check):
 // NO when the swipe touch began on an on-screen control,

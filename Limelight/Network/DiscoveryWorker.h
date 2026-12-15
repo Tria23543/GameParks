@@ -49,6 +49,19 @@
 // save lands while paused must not persist its snapshot
 // under that operation — the resume repolls and saves.
 @property (nonatomic, copy) BOOL (^gpHostIsPaused)(NSString *uuid);
+// Review-31: known-host registry check by LEARNED UUID for
+// a worker whose own host object is an unidentified sighting
+// (the off-queue mDNS poll: no UUID, no cert, no pair state
+// of its own, so its protectedHost derivation cannot see
+// that the PC answering is a known paired host). Called
+// with the UUID an unauthenticated answer claimed and the
+// address it answered on, BEFORE anything is populated or
+// saved. Returns YES when the registry holds a protected
+// (pinned-cert or recorded-paired) host with that UUID —
+// the manager then relocates that host's activeAddress
+// in memory only and repolls it, and this worker must not
+// populate or persist the sighting over the known record.
+@property (nonatomic, copy) BOOL (^gpHandleUnauthenticatedKnownPairedHost)(NSString *uuid, NSString *address);
 
 - (id) initWithHost:(TemporaryHost*)host uniqueId:(NSString*)uniqueId;
 - (void) discoverHost;

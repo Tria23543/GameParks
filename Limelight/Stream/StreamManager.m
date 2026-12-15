@@ -72,18 +72,42 @@
     }
     [CryptoManager generateKeyPairUsingSSL];
     
+    // Review-31: launch trusts PairStatus/appversion/state
+    // from this serverinfo answer, so the answer must be
+    // authenticated. The request used to carry an HTTP
+    // fallback (401 / cert-trust): an impersonator at the
+    // host address — or the real host after it unpaired
+    // this client — answered over plain HTTP with
+    // PairStatus=1 and a chosen appversion/state, and the
+    // launch proceeded on unauthenticated data with no
+    // UUID check (StreamConfiguration carries no host UUID
+    // to check against; the pinned cert is the identity).
+    // The fallback's only legitimate use was re-pair
+    // signalling, which launch never does — activation and
+    // the discovery worker own that, with tagging. So:
+    // no pinned cert, no launch; no HTTP fallback. A 401 /
+    // cert-trust failure is simply "not paired".
+    if (_config.serverCert.length == 0) {
+        [self gpLaunchFailed:@"Device not paired to PC"];
+        return;
+    }
     HttpManager* hMan = [[HttpManager alloc] initWithAddress:_config.host httpsPort:_config.httpsPort
                                                      serverCert:_config.serverCert];
-    
+
     ServerInfoResponse* serverInfoResp = [[ServerInfoResponse alloc] init];
-    [hMan executeRequestSynchronously:[HttpRequest requestForResponse:serverInfoResp withUrlRequest:[hMan newServerInfoRequest:false]
-                                       fallbackError:401 fallbackRequest:[hMan newHttpServerInfoRequest]]];
+    [hMan executeRequestSynchronously:[HttpRequest requestForResponse:serverInfoResp withUrlRequest:[hMan newServerInfoRequest:false]]];
     NSString* pairStatus = [serverInfoResp getStringTag:@"PairStatus"];
     NSString* appversion = [serverInfoResp getStringTag:@"appversion"];
     NSString* gfeVersion = [serverInfoResp getStringTag:@"GfeVersion"];
     NSString* serverState = [serverInfoResp getStringTag:@"state"];
     if (![serverInfoResp isStatusOk]) {
-        [self gpLaunchFailed:serverInfoResp.statusMessage];
+        if (serverInfoResp.statusCode == 401
+            || serverInfoResp.statusCode
+                == NSURLErrorServerCertificateUntrusted) {
+            [self gpLaunchFailed:@"Device not paired to PC"];
+        } else {
+            [self gpLaunchFailed:serverInfoResp.statusMessage];
+        }
         return;
     }
     // Review-13 B-L14: empty strings are as unusable as NULL.

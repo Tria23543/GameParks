@@ -105,6 +105,21 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
     // idle timer, so a later viewDidAppear (menu/alert
     // dismissal) does not re-disable it over a dead stream.
     BOOL _gpIdleTimerReleased;
+    // Review-31: one-at-a-time pending-alert queue (the
+    // GPComponents pattern, ObjC side). Clipboard/restart
+    // alerts presented directly were silently dropped by
+    // UIKit whenever anything was already up or
+    // dismissing, and the failure presenter dismissed
+    // whatever alert was showing to make room. Entries
+    // are @{alert, failure}; they present in order once
+    // this screen is free.
+    NSMutableArray<NSDictionary *> *_gpPendingStreamAlerts;
+    BOOL _gpAlertDrainScheduled;
+    // Review-31: a failure alert has been queued — the
+    // session is dead and only its OK (exit) remains, so
+    // the menu suspension must never be released again
+    // (releasing replays held input into the dead stream).
+    BOOL _gpStreamFailed;
     
 #if !TARGET_OS_TV
     UIScreenEdgePanGestureRecognizer *_exitSwipeRecognizer;
@@ -178,13 +193,129 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
 // (see menuButtonPressed) and re-ask for pointer lock.
 // Idempotent — StreamView ignores an unchanged suspension
 // — so every dismissal path can call it unconditionally.
+// Review-31: except teardown/failure. Releasing is a
+// resume: it flushes pending momentary input and replays
+// held mouse/keys/pads. On the teardown/return path that
+// replay landed in the dying session (cleanup had not run
+// yet), and after a failure it lands in a dead one. Once
+// torn down or failed this is a no-op — cleanup closes
+// the gate (clearing its suspension without replaying)
+// and a successor's claim resets it, so nothing is left
+// suspended for the next stream; the per-view flags die
+// with this screen.
 - (void)gpReleaseMenuInputSuspension {
 #if !TARGET_OS_TV
+    if (_gpTornDown || _gpStreamFailed) {
+        return;
+    }
     [_streamView gpSetInputSuspended:NO];
     if (@available(iOS 14.0, *)) {
         [self setNeedsUpdateOfPrefersPointerLocked];
     }
 #endif
+}
+
+// Review-31: pending-alert queue (see the ivars). A
+// failure alert may dismiss the stream panel to present
+// (its OK is the exit from a dead stream), but it never
+// dismisses another alert — it waits its turn like the
+// rest. Draining is driven by enqueue, by the dismissal
+// override and viewDidAppear, with a bounded retry for
+// transition/dismissal windows; exhausting the retry
+// never drops the queue.
+- (void)gpEnqueueStreamAlert:(UIAlertController *)alert
+                     failure:(BOOL)failure {
+    if (_gpTornDown) {
+        return;
+    }
+    if (failure) {
+        _gpStreamFailed = YES;
+    }
+    if (_gpPendingStreamAlerts == nil) {
+        _gpPendingStreamAlerts = [NSMutableArray array];
+    }
+    [_gpPendingStreamAlerts addObject:@{@"alert": alert,
+                                         @"failure": @(failure)}];
+    // Bound the queue, dropping the oldest non-failure
+    // first — a failure alert is never dropped, its OK
+    // is the way out.
+    while (_gpPendingStreamAlerts.count > 4) {
+        NSUInteger dropIndex = NSNotFound;
+        for (NSUInteger i = 0; i < _gpPendingStreamAlerts.count; i++) {
+            if (![_gpPendingStreamAlerts[i][@"failure"] boolValue]) {
+                dropIndex = i;
+                break;
+            }
+        }
+        if (dropIndex == NSNotFound) {
+            break;
+        }
+        [_gpPendingStreamAlerts removeObjectAtIndex:dropIndex];
+    }
+    [self gpDrainPendingStreamAlerts];
+}
+
+- (void)gpDrainPendingStreamAlerts {
+    [self gpAttemptPendingStreamAlertWithAttempts:90];
+}
+
+- (void)gpScheduleAlertDrainRetryWithAttempts:(NSInteger)attempts {
+    if (attempts <= 0 || _gpAlertDrainScheduled) {
+        return;
+    }
+    _gpAlertDrainScheduled = YES;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(0.35 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        self->_gpAlertDrainScheduled = NO;
+        [self gpAttemptPendingStreamAlertWithAttempts:attempts - 1];
+    });
+}
+
+- (void)gpAttemptPendingStreamAlertWithAttempts:(NSInteger)attempts {
+    if (_gpTornDown) {
+        [_gpPendingStreamAlerts removeAllObjects];
+        return;
+    }
+    if (_gpPendingStreamAlerts.count == 0) {
+        return;
+    }
+    NSDictionary *next = _gpPendingStreamAlerts.firstObject;
+    UIAlertController *alert = next[@"alert"];
+    BOOL failure = [next[@"failure"] boolValue];
+    UIViewController *presented = self.presentedViewController;
+    if (presented != nil) {
+#if !TARGET_OS_TV
+        if (failure
+            && [presented isKindOfClass:[GPStreamPanelViewController class]]) {
+            // The panel leaves for the failure alert (the
+            // dismissal override's suspension release is
+            // suppressed by _gpStreamFailed); the alert
+            // itself presents from the completion, once
+            // the panel is actually gone.
+            [self dismissViewControllerAnimated:NO completion:^{
+                [[NSNotificationCenter defaultCenter]
+                    postNotificationName:GPStreamMenuDidDismissNotification
+                                  object:self];
+                [self gpDrainPendingStreamAlerts];
+            }];
+            return;
+        }
+#endif
+        // Another alert (or a modal we must not dismiss)
+        // is up: wait for its dismissal to drain us.
+        [self gpScheduleAlertDrainRetryWithAttempts:attempts];
+        return;
+    }
+    BOOL presenterFree = self.view.window != nil
+        && !self.isBeingDismissed && !self.isBeingPresented
+        && self.transitionCoordinator == nil;
+    if (!presenterFree) {
+        [self gpScheduleAlertDrainRetryWithAttempts:attempts];
+        return;
+    }
+    [_gpPendingStreamAlerts removeObjectAtIndex:0];
+    [self presentViewController:alert animated:YES completion:nil];
 }
 
 - (void)viewDidAppear:(BOOL)animated
@@ -207,6 +338,10 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
     }
     [[self revealViewController] setPrimaryViewController:self];
 #endif
+    // Review-31: back on top — present any alert that was
+    // queued behind a modal (no-op when the queue is empty
+    // or this screen is torn down).
+    [self gpDrainPendingStreamAlerts];
 }
 
 // GameParks: the stream is landscape-only. Every other screen in the
@@ -561,6 +696,12 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
         if (completion != nil) {
             completion();
         }
+        // Review-31: whatever was up is gone — a queued
+        // alert (clipboard/restart behind the panel, a
+        // failure behind another alert) presents now.
+        // After completion, so a paste/restart delegate
+        // call that enqueues its own alert is included.
+        [self gpDrainPendingStreamAlerts];
     }];
 }
 
@@ -636,7 +777,10 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
                                                                        message:@"Copy something first, then tap Paste clipboard again."
                                                                 preferredStyle:UIAlertControllerStyleAlert];
         [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
-        [self presentViewController:alert animated:YES completion:nil];
+        // Review-31: queued, not presented directly — a
+        // direct present was dropped whenever anything
+        // was already up or still dismissing.
+        [self gpEnqueueStreamAlert:alert failure:NO];
         return;
     }
     [_streamView pasteText:text];
@@ -661,7 +805,8 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
                                                                        message:@"Your new settings are saved and will apply next time you launch. To use them now, end the stream and launch the game again."
                                                                 preferredStyle:UIAlertControllerStyleAlert];
         [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
-        [self presentViewController:alert animated:YES completion:nil];
+        // Review-31: queued (see streamPanelRequestsPaste).
+        [self gpEnqueueStreamAlert:alert failure:NO];
         return NO;
     }
     UINavigationController *nav = self.navigationController;
@@ -815,13 +960,26 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
     // Only cleanup when we're being destroyed
     if (parent == nil) {
         _gpTornDown = YES; // Review-4 A-M7
-        // Review-30: never carry an explicit suspension
-        // out of teardown — on a restart swap the
-        // successor must not inherit a suspended gate.
-        // (A superseded view's release is owner-gated in
-        // StreamView, so it cannot unsuspend the new
-        // stream either.)
-        [self gpReleaseMenuInputSuspension];
+        // Review-31: teardown-imminent FIRST — before any
+        // gpReleaseMenuInputSuspension a late dismissal
+        // completion could still attempt (itself suppressed
+        // by _gpTornDown) and before gpTeardown/cleanup, so
+        // no resume can replay/flush held or momentary input
+        // into the dying stream.
+        [_streamView gpSetTeardownImminent:YES];
+        [_gpPendingStreamAlerts removeAllObjects]; // Review-31
+        // Review-31: cleanup FIRST, and no suspension
+        // release at all on this path. The old order
+        // released the menu suspension before teardown —
+        // a resume, flushing pending momentary input and
+        // replaying held mouse/keys/pads into the session
+        // that was being torn down. The successor cannot
+        // inherit a suspended gate either way: cleanup
+        // closes the gate (clearing its suspension without
+        // replaying) and a successor's claim resets it.
+        // gpReleaseMenuInputSuspension is also suppressed
+        // once _gpTornDown is set, so a late dismissal
+        // completion cannot replay either.
         [_streamView gpTeardown]; // Review-13 A6
         [_controllerSupport cleanup];
         // Review-30: resign the keyboard field with the
@@ -962,10 +1120,21 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
 
 - (void) returnToMainFrame {
     _gpTornDown = YES; // Review-4 A-M7
-    // Review-30: leaving for good — release any menu
-    // suspension even if the panel already dismissed
-    // itself without a hook firing.
-    [self gpReleaseMenuInputSuspension];
+    // Review-31: teardown-imminent FIRST — before the modal
+    // dismissal below, whose completion calls
+    // gpReleaseMenuInputSuspension (itself suppressed by
+    // _gpTornDown), so no resume can replay/flush held or
+    // momentary input into the session being left.
+    [_streamView gpSetTeardownImminent:YES];
+    [_gpPendingStreamAlerts removeAllObjects]; // Review-31
+    // Review-31: no menu-suspension release here. It used
+    // to run first, before the modal dismissal and pop —
+    // a resume replaying held/pending input into the
+    // session being left, whose cleanup only runs when
+    // the pop removes this screen. _gpTornDown now
+    // suppresses the release in the dismissal completion
+    // below as well; cleanup/claim clears the gate's
+    // suspension without replaying (see willMove).
 #if !TARGET_OS_TV
     // GameParks v2.11: if the in-stream menu is open, it leaves
     // with the stream — popping while a modal is still presented
@@ -1048,6 +1217,19 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
 #endif
 
 - (void)edgeSwiped:(UIScreenEdgePanGestureRecognizer *)recognizer {
+    // Review-31: consume the swipe's touch on every active
+    // recognizer state, BEFORE the guard/exit decision
+    // below — whether the guard passes (leaving, not
+    // gameplay) or fails on translation/velocity, the
+    // touch must not also move/click the mouse or press
+    // an OSC control.
+    if (recognizer.state == UIGestureRecognizerStateBegan
+        || recognizer.state == UIGestureRecognizerStateChanged
+        || recognizer.state == UIGestureRecognizerStateEnded
+        || recognizer.state == UIGestureRecognizerStateFailed
+        || recognizer.state == UIGestureRecognizerStateCancelled) {
+        [_streamView gpConsumeEdgeExitSwipeTouch:recognizer];
+    }
     // Review-30: exit only mid-swipe, once the full guard
     // passes (deliberate rightward translation included);
     // a swipe that fails it keeps streaming, and the
@@ -1070,31 +1252,16 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
 
 // Review-3 B5: failure alerts must not present on a controller
 // that already presents the stream panel (UIKit drops the alert).
-// Dismiss whatever is up first, then present.
+// Review-31: they go through the pending-alert queue instead
+// of dismissing whatever is up — dismissing an existing
+// alert threw away its message (and a clipboard/restart
+// alert queued behind it). The queue still dismisses the
+// stream panel for a failure alert, and waits behind any
+// other alert; enqueueing also sets _gpStreamFailed, so the
+// panel dismissal no longer releases the input suspension
+// into the dead stream.
 - (void)gpPresentFailureAlert:(UIAlertController *)alert {
-    if (self.presentedViewController != nil) {
-#if !TARGET_OS_TV
-        BOOL wasStreamMenu = [self.presentedViewController
-            isKindOfClass:[GPStreamPanelViewController class]];
-#else
-        BOOL wasStreamMenu = NO;
-#endif
-        [self dismissViewControllerAnimated:NO completion:^{
-            if (wasStreamMenu) {
-                // Review-30: the panel is gone; the alert
-                // re-suspends via StreamView's modal
-                // detection and blocks pointer lock via
-                // presentedViewController.
-                [self gpReleaseMenuInputSuspension];
-                [[NSNotificationCenter defaultCenter]
-                    postNotificationName:GPStreamMenuDidDismissNotification
-                                  object:self];
-            }
-            [self presentViewController:alert animated:YES completion:nil];
-        }];
-    } else {
-        [self presentViewController:alert animated:YES completion:nil];
-    }
+    [self gpEnqueueStreamAlert:alert failure:YES];
 }
 
 - (void) connectionStarted {
@@ -1188,12 +1355,18 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
             return;
         }
         // Round-30: if the stream died before connecting, the
-        // pending stats session records nothing. Safe after a
-        // confirmed session too — GPStats only clears the
-        // pending slot. After the torn-down guard, so a late
-        // termination from a swapped-out screen cannot discard
-        // its successor's pending session.
-        [[GPStats shared] discardPendingSession];
+        // pending stats session records nothing.
+        // Review-31: endSession, not discardPendingSession —
+        // a confirmed session kept counting while the
+        // failure alert sat on screen, ending only when the
+        // pop to root reached the tab controller, so alert
+        // dwell counted as playtime. endSession records the
+        // confirmed session up to now and discards a merely
+        // pending one; the tab controller's later endSession
+        // is then a no-op. After the torn-down guard, so a
+        // late termination from a swapped-out screen cannot
+        // end its successor's session.
+        [[GPStats shared] endSession];
         // Allow the display to go to sleep now (Review-30:
         // only if this screen still owns the chrome).
         [self gpReleaseIdleTimer];
@@ -1300,6 +1473,11 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
         if (self->_gpTornDown) {
             return; // Review-5: see connectionTerminated:
         }
+        // Review-31: end the stats session at the failure,
+        // not after the alert dwell (see
+        // connectionTerminated:). A merely pending session
+        // records nothing.
+        [[GPStats shared] endSession];
         // Allow the display to go to sleep now (Review-30:
         // only if this screen still owns the chrome).
         [self gpReleaseIdleTimer];
@@ -1334,10 +1512,13 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
         if (self->_gpTornDown) {
             return; // Review-5: see connectionTerminated:
         }
+        // Review-31: end the stats session at the failure
+        // (see connectionTerminated:).
+        [[GPStats shared] endSession];
         // Allow the display to go to sleep now (Review-30:
         // only if this screen still owns the chrome).
         [self gpReleaseIdleTimer];
-        
+
         UIAlertController* alert = [UIAlertController alertControllerWithTitle:@"Connection Error"
                                                                        message:message
                                                                 preferredStyle:UIAlertControllerStyleAlert];

@@ -23,6 +23,11 @@
 @interface DiscoveryManager ()
 - (void) gpNotifyHosts:(NSArray*)hosts
      removalGeneration:(NSUInteger)removalGeneration;
+- (BOOL) isHostPaused:(TemporaryHost *)host;
+- (void) gpBumpDataVersionForUUIDLocked:(NSString*)uuid;
+- (void) gpStartWorkerForHostLocked:(TemporaryHost *)host;
+- (BOOL) gpRelocateKnownPairedHostUUID:(NSString*)uuid
+                             toAddress:(NSString*)address;
 @end
 
 @implementation DiscoveryManager {
@@ -265,6 +270,71 @@
     return serverInfoResponse;
 }
 
+// Review-31: address relocation for a known paired host
+// found at a new address by an unauthenticated sighting
+// (subnet scan, manual add, off-queue mDNS poll). The
+// sighting proves only that something at this address
+// claims the known UUID, so the relocation is IN MEMORY
+// ONLY: activeAddress moves, nothing is populated from
+// the sighting and nothing is saved here. The queued
+// host's pinned-HTTPS worker poll (kicked below when
+// discovery is running and the host is not paused; the
+// worker polls activeAddress first) is what authenticates
+// the new address, and only its populate+save persists
+// the move. An impersonator claiming the UUID therefore
+// gets at most a pinned-TLS failure at its address, never
+// a persisted record. Returns YES when the registry holds
+// a protected host with this UUID (whether or not the
+// address actually changed), NO when there is no such
+// host — callers use that to decide whether the sighting
+// may populate/save as an ordinary unpaired discovery.
+- (BOOL) gpRelocateKnownPairedHostUUID:(NSString*)uuid
+                             toAddress:(NSString*)address {
+    if (uuid.length == 0) {
+        return NO;
+    }
+    NSArray *hostsSnapshot = nil;
+    NSUInteger removalGeneration = 0;
+    @synchronized (_hostQueue) {
+        TemporaryHost *queued = [self getHostInDiscovery:uuid];
+        if (queued == nil
+            || (queued.serverCert.length == 0
+                && queued.pairState != PairStatePaired)) {
+            return NO;
+        }
+        NSString *relocated = [TemporaryHost
+            gpValidatedAddress:
+                [Utils gpAddressPortStringByStrippingNonLinkLocalZone:address]
+                      forField:@"address"];
+        if (relocated != nil
+            && ![relocated isEqualToString:queued.activeAddress]) {
+            queued.activeAddress = relocated;
+            [self gpBumpDataVersionForUUIDLocked:uuid];
+            Log(LOG_I, @"Known paired host %@ sighted at %@; "
+                @"relocating activeAddress in memory pending "
+                @"pinned-HTTPS poll", uuid, relocated);
+            // Publish the move: the consumer's instance of
+            // this host may be a divergent object whose
+            // activeAddress (and hosts signature) would
+            // otherwise never see the relocation. Snapshot
+            // under the lock, notify outside it; publishing
+            // a list persists nothing.
+            hostsSnapshot = [_hostQueue copy];
+            removalGeneration = _removalGeneration;
+        }
+        if (![self isHostPaused:queued]) {
+            // No-op unless discovery is running and no
+            // worker is already polling this host.
+            [self gpStartWorkerForHostLocked:queued];
+        }
+    }
+    if (hostsSnapshot != nil) {
+        [self gpNotifyHosts:hostsSnapshot
+          removalGeneration:removalGeneration];
+    }
+    return YES;
+}
+
 - (void) discoverHost:(NSString *)hostAddress withCallback:(void (^)(TemporaryHost *, NSString*))callback {
     [self discoverHost:hostAddress withCallback:callback shouldAddToDiscovery:nil];
 }
@@ -320,13 +390,23 @@
         // UUID must not merge its name/MAC/addresses/HTTPS
         // port/pair state/codec/current game into (and
         // through the worker's save, persist over) the
-        // known record. Hand back the known host untouched
-        // with the updated marker — a manual re-add still
-        // selects it, a sweep still must not adopt it, and
-        // its pinned-HTTPS worker poll remains the only
-        // writer of its identity fields. (Address
-        // relocation for a paired host still happens via
-        // the validated mDNS merge and the worker poll.)
+        // known record. Hand back the known host with the
+        // updated marker — a manual re-add still selects
+        // it, a sweep still must not adopt it, and its
+        // pinned-HTTPS worker poll remains the only writer
+        // of its identity fields.
+        // Review-31: but the answering address itself must
+        // not be discarded. It used to be: a paired PC
+        // whose IP changed was found by the sweep (and by
+        // manual add at the new IP), this early return
+        // left activeAddress at the dead old address, the
+        // sweep dropped the find as already-known, and
+        // manual add selected/activated the old address —
+        // the PC stayed unreachable until mDNS happened to
+        // merge it. Relocate activeAddress in memory only
+        // (see gpRelocateKnownPairedHostUUID:toAddress:);
+        // the pinned-HTTPS poll authenticates the new
+        // address before anything persists it.
         TemporaryHost *knownHost = nil;
         @synchronized (_hostQueue) {
             TemporaryHost *queued = [self getHostInDiscovery:host.uuid];
@@ -338,6 +418,15 @@
         }
         if (knownHost != nil) {
             if (shouldAddToDiscovery != nil && !shouldAddToDiscovery()) {
+                callback(nil, @"Discovery superseded");
+                return;
+            }
+            if (![self gpRelocateKnownPairedHostUUID:host.uuid
+                                           toAddress:hostAddress]
+                && [self getHostInDiscovery:host.uuid] == nil) {
+                // Removed between the check above and the
+                // relocation: do not hand back (and let a
+                // manual add select/persist) a removed host.
                 callback(nil, @"Discovery superseded");
                 return;
             }
@@ -1423,6 +1512,18 @@
                 && [strongSelf isHostPaused:queued];
         }
     };
+    // Review-31: registry check by learned UUID (see
+    // DiscoveryWorker.h). The relocation helper is the
+    // check: it returns YES only for a queued protected
+    // host, and moves that host's activeAddress in memory
+    // to the sighting address pending its pinned poll.
+    worker.gpHandleUnauthenticatedKnownPairedHost =
+        ^BOOL(NSString *uuid, NSString *address) {
+            DiscoveryManager *strongSelf = weakSelf;
+            return strongSelf != nil
+                && [strongSelf gpRelocateKnownPairedHostUUID:uuid
+                                                   toAddress:address];
+        };
     return worker;
 }
 
