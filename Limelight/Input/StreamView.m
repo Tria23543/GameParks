@@ -493,6 +493,18 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
 - (BOOL)sendStylusEvent:(UITouch*)event force:(BOOL)force {
     uint8_t type;
     
+    // Review-26: owner only, like hover — a superseded view's
+    // pen phases (incl. the UP of a DOWN the old host took)
+    // must not land in the new session, nor park a pending
+    // DOWN/hover for a sync it no longer owns. Consumed as
+    // stylus so it cannot fall through to this view's
+    // OSC/mouse handlers either.
+    if (![GPInputGate gpIsOwner:_gpControllerSupport]) {
+        _gpPendingHoverValid = NO;
+        [_gpStylusDownPending removeObject:event];
+        return YES;
+    }
+
     // Don't touch stylus events if the host doesn't support them. We want to pass
     // them as normal touches for legacy hosts that don't understand pen events.
     if (!force && !(LiGetHostFeatureFlags() & LI_FF_PEN_TOUCH_EVENTS)) {
@@ -1416,6 +1428,12 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
 }
 
 - (void)mouseWheelMovedContinuous:(UIPanGestureRecognizer *)gesture {
+    // Review-26: owner only — established is the new
+    // session's gate after a swap, not this view's.
+    if (![GPInputGate gpIsOwner:_gpControllerSupport]) {
+        lastScrollTranslation = CGPointMake(0, 0);
+        return;
+    }
     switch (gesture.state) {
         case UIGestureRecognizerStateBegan:
         case UIGestureRecognizerStateChanged:
@@ -1455,6 +1473,10 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
 }
 
 - (void)mouseWheelMovedDiscrete:(UIPanGestureRecognizer *)gesture {
+    if (![GPInputGate gpIsOwner:_gpControllerSupport]) {
+        lastScrollTranslation = CGPointMake(0, 0);
+        return; // Review-26: see mouseWheelMovedContinuous:
+    }
     switch (gesture.state) {
         case UIGestureRecognizerStateBegan:
         case UIGestureRecognizerStateChanged:
@@ -1784,7 +1806,9 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
     // § ´ ç ¡ º ñ, which translated to keycode 0 and were
     // dropped in sendLowLevelEvent: — dead key commands
     // intercepting those keys for nothing.
-    NSString *charset = @"qwertyuiopasdfghjklzxcvbnm1234567890\t[]\\'\"/.,`<>-+`';= ";
+    // Review-26: each character once — ` and ' were listed
+    // twice, registering duplicate key commands for both.
+    NSString *charset = @"qwertyuiopasdfghjklzxcvbnm1234567890\t[]\\'\"/.,`<>-+;= ";
     
     NSMutableArray<UIKeyCommand *> * commands = [NSMutableArray<UIKeyCommand *> array];
     dictCodes = [[NSDictionary alloc] initWithObjectsAndKeys: [NSNumber numberWithInt: 0x0d], @"\r", [NSNumber numberWithInt: 0x08], @"\b", [NSNumber numberWithInt: 0x1b], UIKeyInputEscape, [NSNumber numberWithInt: 0x28], UIKeyInputDownArrow, [NSNumber numberWithInt: 0x26], UIKeyInputUpArrow, [NSNumber numberWithInt: 0x25], UIKeyInputLeftArrow, [NSNumber numberWithInt: 0x27], UIKeyInputRightArrow, nil];

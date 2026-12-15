@@ -26,6 +26,15 @@
 
 - (void) populateWithData:(NSData *)data;
 - (void) populateHost:(TemporaryHost*)host;
+// Review-26: identity guard for a response that will be
+// applied to a known host (activation, post-quit refresh,
+// HTTPS-port lookup). The address may now answer as a
+// different PC (DHCP reuse, cloud IP reassignment): a
+// missing UUID never proves this host, and a different
+// UUID must not populate/pair/quit-verify the known one.
+// A UUID-less known host is proved by any identified
+// response (populateHost: then assigns the UUID).
+- (BOOL) gpIsForHostUUID:(nullable NSString*)hostUUID;
 
 @end
 

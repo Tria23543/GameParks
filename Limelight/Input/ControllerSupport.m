@@ -727,6 +727,12 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
         });
         return;
     }
+    // Review-26: a superseded stream's host callback must not
+    // start motion timers/sensors that send into the new
+    // session (established alone is the new session's gate).
+    if (![GPInputGate gpIsOwner:self]) {
+        return;
+    }
     if (@available(iOS 14.0, tvOS 14.0, *)) {
         Controller* controller = [_controllers objectForKey:[NSNumber numberWithInteger:controllerNumber]];
         if (controller == nil) {
@@ -739,6 +745,9 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
             return;
         }
         
+        // Review-26: timers check ownership weakly — a strong
+        // capture would cycle self -> _controllers -> timer.
+        __weak ControllerSupport *weakSelf = self;
         switch (motionType) {
             case LI_MOTION_TYPE_ACCEL:
                 [controller.accelTimer invalidate];
@@ -753,6 +762,11 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
                     // dispatch_sync to main from main deadlocks.
                     {
                         controller.accelTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 / reportRateHz repeats:YES block:^(NSTimer *timer) {
+                            // Review-26: superseded — stop, send nothing.
+                            if (![GPInputGate gpIsOwner:weakSelf]) {
+                                [timer invalidate];
+                                return;
+                            }
                             // Don't send duplicate samples
                             GCAcceleration lastAccelSample = controller.lastAccelSample;
                             GCAcceleration accelSample = controller.gamepad.motion.acceleration;
@@ -784,6 +798,11 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
                     
                     {
                         controller.gyroTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 / reportRateHz repeats:YES block:^(NSTimer *timer) {
+                            // Review-26: superseded — stop, send nothing.
+                            if (![GPInputGate gpIsOwner:weakSelf]) {
+                                [timer invalidate];
+                                return;
+                            }
                             // Don't send duplicate samples
                             GCRotationRate lastGyroSample = controller.lastGyroSample;
                             GCRotationRate gyroSample = controller.gamepad.motion.rotationRate;
@@ -954,6 +973,14 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
     if (controller == nil) {
         return;
     }
+    // Review-26: a superseded stream (old OSC touches, a late
+    // disconnect/promotion path) must not send its state — or
+    // its quit combo — into the new session. Its arrival check
+    // below reads this instance's own established flag, which
+    // stays latched across the swap.
+    if (![GPInputGate gpIsOwner:self]) {
+        return;
+    }
     BOOL exitRequested = NO;
     
     [_controllerStreamLock lock];
@@ -1067,8 +1094,12 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
         [controller.accelTimer invalidate];
         controller.accelTimer = nil;
         
-        // Disable motion sensors if they require manual activation
-        if (controller.gamepad && controller.gamepad.motion && controller.gamepad.motion.sensorsRequireManualActivation) {
+        // Disable motion sensors if they require manual activation.
+        // Review-26: owner only — the timers above are this
+        // instance's to stop either way, but the physical
+        // pad's sensors may be the new stream's now.
+        if ([GPInputGate gpIsOwner:self]
+            && controller.gamepad && controller.gamepad.motion && controller.gamepad.motion.sensorsRequireManualActivation) {
             controller.gamepad.motion.sensorsActive = NO;
         }
     }
@@ -1076,6 +1107,12 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
 
 -(void) initializeControllerBattery:(Controller*) controller
 {
+    // Review-26: owner only (cleanupControllerBattery: stays
+    // unguarded — a superseded stream must still stop its own
+    // timer).
+    if (![GPInputGate gpIsOwner:self]) {
+        return;
+    }
     if (@available(iOS 14.0, tvOS 14.0, *)) {
         if (controller.gamepad.battery) {
             // Review-9 A-M2: arrival can be re-reported to a new
@@ -1089,7 +1126,15 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
             // is -1 and must not compare equal to "no sample".
             controller.lastBatteryLevel = -2;
             // Poll for updated battery status every 30 seconds
+            // Review-26: weak owner check in the timer (see
+            // motion) — this poller outlives a restart swap
+            // otherwise and reports into the new session.
+            __weak ControllerSupport *weakSelf = self;
             controller.batteryTimer = [NSTimer scheduledTimerWithTimeInterval:30 repeats:YES block:^(NSTimer *timer) {
+                if (![GPInputGate gpIsOwner:weakSelf]) {
+                    [timer invalidate];
+                    return;
+                }
                 if (controller.lastBatteryState != controller.gamepad.battery.batteryState ||
                     controller.lastBatteryLevel != controller.gamepad.battery.batteryLevel) {
                     uint8_t batteryState;
@@ -1146,6 +1191,12 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
 {
     // Review-9 A-M1: no slot, no arrival.
     if (limeController == nil) {
+        return NO;
+    }
+    // Review-26: owner only — a superseded stream announcing
+    // here lands in the new host session (and starts its
+    // battery poller there).
+    if (![GPInputGate gpIsOwner:self]) {
         return NO;
     }
     // Review-9 A-M2: never announce against a connection that
@@ -1384,7 +1435,11 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
     // playerIndex 0) corrupts player 0. Returning before the
     // context update means a touch still held when arrival
     // lands generates its DOWN then.
-    if (controller == nil || touch == nil || !controller.reportedArrival || ![GPInputGate gpIsEstablished]) { // Review-14 A-F1
+    // Review-26: owner too — established is the new
+    // session's gate after a swap, not this stream's.
+    if (controller == nil || touch == nil || !controller.reportedArrival
+        || ![GPInputGate gpIsOwner:self]
+        || ![GPInputGate gpIsEstablished]) { // Review-14 A-F1
         return;
     }
     controller_touch_context_t context = index == 0 ? controller.primaryTouch : controller.secondaryTouch;
@@ -1612,6 +1667,12 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
             }
             
             controller.extendedGamepad.valueChangedHandler = ^(GCExtendedGamepad *gamepad, GCControllerElement *element) {
+                // Review-26: a handler the new stream did not
+                // replace (pad unassigned there) must not drive
+                // this instance's slots/mask into its session.
+                if (![GPInputGate gpIsOwner:self]) {
+                    return;
+                }
                 Controller* limeController = [self->_controllers objectForKey:[NSNumber numberWithInteger:gamepad.controller.playerIndex]];
                 short leftStickX, leftStickY;
                 short rightStickX, rightStickY;
@@ -1848,7 +1909,8 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
     // GCMouse for mice, so we will have to just use it and hope for the best.
 #if TARGET_OS_TV
     mouse.mouseInput.scroll.xAxis.valueChangedHandler = ^(GCControllerAxisInput * _Nonnull axis, float value) {
-        if (![GPInputGate gpIsEstablished]) return; // Review-14 A-F1
+        if (![GPInputGate gpIsOwner:self]
+            || ![GPInputGate gpIsEstablished]) return; // Review-26/14
         self->accumulatedScrollX += value;
         
         short truncatedScrollX = (short)self->accumulatedScrollX;
@@ -1861,7 +1923,8 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
         }
     };
     mouse.mouseInput.scroll.yAxis.valueChangedHandler = ^(GCControllerAxisInput * _Nonnull axis, float value) {
-        if (![GPInputGate gpIsEstablished]) return; // Review-14 A-F1
+        if (![GPInputGate gpIsOwner:self]
+            || ![GPInputGate gpIsEstablished]) return; // Review-26/14
         self->accumulatedScrollY += value;
         
         short truncatedScrollY = (short)self->accumulatedScrollY;
@@ -1877,6 +1940,12 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
 
 -(void) updateAutoOnScreenControlMode
 {
+    // Review-26: owner only — a superseded stream re-evaluating
+    // Auto set its OSC level and re-announced/zeroed player 0
+    // in the new session.
+    if (![GPInputGate gpIsOwner:self]) {
+        return;
+    }
     // Auto on-screen control support may not be enabled.
     // Review-4 A-M1: nor may it resurrect the OSC after the
     // panel toggle left Auto for a manual level.
@@ -2484,6 +2553,10 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *>
 // multi-controller mode; single-controller mask is always 1).
 -(void) gpSetOscEnabled:(BOOL)enabled
 {
+    // Review-26: owner only (see updateAutoOnScreenControlMode).
+    if (![GPInputGate gpIsOwner:self]) {
+        return;
+    }
     if (enabled) {
         _oscEnabled = YES;
         // Review-4 A-M2: with a physical pad on player 0 the OSC

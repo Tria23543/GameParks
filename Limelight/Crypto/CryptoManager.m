@@ -33,6 +33,26 @@ static NSData* key = nil;
 static NSData* cert = nil;
 static NSData* p12 = nil;
 
+// The three caches above are one identity set and are only
+// ever touched under @synchronized ([CryptoManager class])
+// — the same lock generateKeyPairUsingSSL already held.
+// Readers used to check-then-set them unsynchronised, so a
+// reader racing a regeneration could cache/return a torn
+// set (new cert with the old key/p12), and two racing
+// readers could interleave loads. @synchronized is
+// recursive, so the generate path (which holds the lock
+// and assigns the set directly) composes with the locked
+// readers/writer below.
+// Keep a cache entry in step with a part that just landed
+// in the store, so no reader serves the previous
+// generation until the next generate call. Caller holds
+// the class lock.
+static void GPUpdateCryptoCache(NSString *item, NSData *data) {
+    if ([item isEqualToString:@"client.crt"]) cert = data;
+    else if ([item isEqualToString:@"client.p12"]) p12 = data;
+    else if ([item isEqualToString:@"client.key"]) key = data;
+}
+
 - (NSData*) createAESKeyFromSaltSHA1:(NSData*)saltedPIN {
     return [[self SHA1HashData:saltedPIN] subdataWithRange:NSMakeRange(0, 16)];
 }
@@ -295,8 +315,13 @@ static NSData* p12 = nil;
     if (data.length == 0) {
         return NO; // Review-9 B-L5: never persist an empty identity part
     }
+    @synchronized ([CryptoManager class]) {
 #if TARGET_OS_TV
     [[NSUserDefaults standardUserDefaults] setObject:data forKey:item];
+    // The defaults store now holds this part in memory even
+    // if the synchronize/read-back below reports failure;
+    // the cache must not keep serving the old generation.
+    GPUpdateCryptoCache(item, data);
     // Review-10 B-L1: report failure instead of ignoring it.
     return [[NSUserDefaults standardUserDefaults] synchronize]
         && [[[NSUserDefaults standardUserDefaults] dataForKey:item] isEqualToData:data];
@@ -334,29 +359,44 @@ static NSData* p12 = nil;
     // identity stays usable from the in-memory/disk set
     // and gpProtectExistingIdentityFiles retries on every
     // later generate call (the latch stays unset).
+    // A landed write syncs the cache even when protection
+    // then fails (the store holds the new part; serving
+    // the cached old one would tear the set). A failed
+    // atomic write leaves the old file — and cache — as
+    // the current generation.
+    if (wrote) {
+        GPUpdateCryptoCache(item, data);
+    }
     return wrote && [CryptoManager gpProtectIdentityFile:file];
 #endif
+    }
 }
 
 + (NSData*) readCertFromFile {
-    if (cert == nil) {
-        cert = [CryptoManager readCryptoObject:@"client.crt"];
+    @synchronized ([CryptoManager class]) {
+        if (cert == nil) {
+            cert = [CryptoManager readCryptoObject:@"client.crt"];
+        }
+        return cert;
     }
-    return cert;
 }
 
 + (NSData*) readP12FromFile {
-    if (p12 == nil) {
-        p12 = [CryptoManager readCryptoObject:@"client.p12"];
+    @synchronized ([CryptoManager class]) {
+        if (p12 == nil) {
+            p12 = [CryptoManager readCryptoObject:@"client.p12"];
+        }
+        return p12;
     }
-    return p12;
 }
 
 + (NSData*) readKeyFromFile {
-    if (key == nil) {
-        key = [CryptoManager readCryptoObject:@"client.key"];
+    @synchronized ([CryptoManager class]) {
+        if (key == nil) {
+            key = [CryptoManager readCryptoObject:@"client.key"];
+        }
+        return key;
     }
-    return key;
 }
 
 + (bool) keyPairExists {

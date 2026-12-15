@@ -287,6 +287,21 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
     }
 }
 
+/// Review-26: the session's own instance for a host, or nil
+/// when it is not a known host at all (removed, or never
+/// added). Identity first, then UUID — a divergent instance
+/// of a known UUID resolves to the session instance, the
+/// one discovery and the screens actually track.
+- (TemporaryHost *)knownHostForHost:(TemporaryHost *)host {
+    if (host == nil) {
+        return nil;
+    }
+    if ([_hosts indexOfObjectIdenticalTo:host] != NSNotFound) {
+        return host;
+    }
+    return [self hostWithUUID:host.uuid];
+}
+
 /// GP v2.7 (C-13): end-of-operation key removal is generation-
 /// aware in both coalescing paths. The key is removed only when
 /// the generation stored with it still matches the ending
@@ -393,9 +408,35 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
     if (current == nil) {
         return;
     }
+    // Every field the seed overwrites must still hold its
+    // Core Data factory value (Moonlight v1.10 model), not
+    // just bitrate/size: a profile that kept 720p/10 Mb/s
+    // but deliberately changed e.g. frame rate, codec, OSC,
+    // HDR or the stats overlay was silently reset wholesale.
+    // preferredCodec is the one ambiguous field: the model
+    // default is "YES" (the renamed useHevc2 boolean, read
+    // back as 1), while 0 is Auto, the value an untouched
+    // migrated profile can also hold — both are factory
+    // states; a deliberate HEVC/AV1 choice (2/3) blocks.
+    // Fields the seed does not write (uniqueId,
+    // deviceGyroMode) are not part of the decision.
     BOOL factoryDefaults = [current.bitrate intValue] == 10000
+        && [current.framerate intValue] == 60
         && [current.width intValue] == 1280
-        && [current.height intValue] == 720;
+        && [current.height intValue] == 720
+        && [current.audioConfig intValue] == 2
+        && [current.onscreenControls intValue] == 1
+        && current.optimizeGames
+        && current.multiController
+        && !current.swapABXYButtons
+        && !current.playAudioOnPC
+        && (current.preferredCodec == CODEC_PREF_AUTO
+            || current.preferredCodec == CODEC_PREF_H264)
+        && !current.useFramePacing
+        && !current.enableHdr
+        && !current.btMouseSupport
+        && !current.absoluteTouchMode
+        && !current.statsOverlay;
     if (!factoryDefaults) {
         // GP v2.6 (B-27): the record was inspected and is NOT the
         // engine's factory defaults — a deliberate choice. Write
@@ -571,7 +612,16 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
     if (host.uuid.length == 0) {
         return; // Review-13 B-L3: unmatchable, unpersistable
     }
+    // Review-26: capture the host's generation now; a
+    // removal landing before the main-queue block runs
+    // bumps it, and adopting then would persist and
+    // re-list a PC the user just removed.
+    NSString *hostKey = [self hostKeyForHost:host];
+    NSUInteger generation = [self generationForHostKey:hostKey];
     dispatch_async(dispatch_get_main_queue(), ^{
+        if ([self generationForHostKey:hostKey] != generation) {
+            return;
+        }
         DataManager *dataMan = [[DataManager alloc] init];
         [dataMan updateHost:host];
         // Review-12 B-L3: a UUID-less host is identified by
@@ -664,6 +714,21 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
 }
 
 - (void)activateHost:(TemporaryHost *)host userInitiated:(BOOL)userInitiated skipFastPath:(BOOL)skipFastPath mayPair:(BOOL)mayPair pairRetryAttempts:(NSUInteger)pairRetryAttempts {
+    // Review-26: membership first. Activating a removed
+    // (or never-added) host re-selected it, probed it,
+    // and could fetch/pair it back into existence — the
+    // Connecting screen's timed re-activations did exactly
+    // this after a removal. A divergent instance of a
+    // known UUID activates the session's instance instead.
+    TemporaryHost *knownHost = [self knownHostForHost:host];
+    if (knownHost == nil) {
+        Log(LOG_W, @"GameParks: activation for a host that is not known; ignoring");
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self postHostsChanged];
+        });
+        return;
+    }
+    host = knownHost;
     // Review-8: a FRESH pairing request (sheet shown / Try again)
     // clears any cancelled flag left by an earlier cancel, so the
     // coalesced-retry guard below can use that flag to tell
@@ -791,8 +856,18 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
                                                          fallbackRequest:[hMan newHttpServerInfoRequest]]];
         [self->_discMan resumeDiscoveryForHost:host];
 
-        if (![serverInfoResp isStatusOk]) {
-            Log(LOG_W, @"Failed to get server info: %@", serverInfoResp.statusMessage);
+        // Review-26: a status-OK response from a DIFFERENT
+        // PC (the address was reassigned; the HTTPS cert
+        // check fell back to HTTP serverinfo) is a failure
+        // for this host, never a populate: it used to
+        // overwrite the known host's UUID/pair state and
+        // then fetch — or pair — the wrong PC.
+        BOOL identityMismatch = [serverInfoResp isStatusOk]
+            && ![serverInfoResp gpIsForHostUUID:host.uuid];
+        if (![serverInfoResp isStatusOk] || identityMismatch) {
+            Log(LOG_W, @"Failed to get server info: %@",
+                identityMismatch ? @"answered by a different PC"
+                                 : serverInfoResp.statusMessage);
             dispatch_async(dispatch_get_main_queue(), ^{
                 // GP v2.8 (D-07): end the coalescing registration
                 // inside the main-queue block, before the currency
@@ -807,7 +882,9 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
                 host.state = StateOffline;
                 if (userInitiated) {
                     [self postHostInfoError:host
-                                    message:serverInfoResp.statusMessage ?: @"Could not reach this PC."];
+                                    message:identityMismatch
+                        ? @"That address now answers as a different PC. Remove this PC and add it again at its current address."
+                        : (serverInfoResp.statusMessage ?: @"Could not reach this PC.")];
                 }
                 [self postHostsChanged];
             });
@@ -1609,6 +1686,17 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
 
 - (void)addHostAtAddress:(NSString *)address
               completion:(void (^)(BOOL, NSString *))completion {
+    // Review-26: host generations as the add started. A
+    // removal landing while discoverHost probes (or before
+    // the main-queue block below runs) bumps the host's
+    // generation; persisting/selecting then would
+    // resurrect a PC the user just removed. A removal
+    // completed before the add is in the snapshot and
+    // does not block this deliberate re-add.
+    NSDictionary<NSString *, NSNumber *> *generationsAtStart;
+    @synchronized (_hostGenerations) {
+        generationsAtStart = [_hostGenerations copy];
+    }
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
         [self->_discMan discoverHost:address withCallback:^(TemporaryHost *host, NSString *error) {
             if (host != nil && host.uuid.length == 0) {
@@ -1619,7 +1707,21 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
                 });
             }
             else if (host != nil) {
+                // Review-26: the already-known case arrives
+                // as host + @"Host information updated"
+                // (discoverHost merged into the known host).
+                // It takes the same persist/list/select/post
+                // path as a new host — it used to report
+                // success while selecting and publishing
+                // nothing, so re-adding a known PC by
+                // address appeared to do nothing.
                 dispatch_async(dispatch_get_main_queue(), ^{
+                    NSString *hostKey = [self hostKeyForHost:host];
+                    if ([self generationForHostKey:hostKey]
+                        != [generationsAtStart[hostKey] unsignedIntegerValue]) {
+                        completion(NO, @"That PC was removed while it was being added.");
+                        return;
+                    }
                     // GP: persist now; upstream relies on the
                     // discovery worker's next poll to save it.
                     DataManager *dataMan = [[DataManager alloc] init];
@@ -1637,12 +1739,10 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
                     completion(YES, nil);
                 });
             }
-            else if ([error isEqualToString:@"Host information updated"]) {
-                // discoverHost's way of saying "already known" —
-                // upstream surfaces it as an error dialog; GP
-                // treats it as the success it is.
+            else if ([error isEqualToString:@"Discovery superseded"]) {
+                // Review-26: removed during the probe.
                 dispatch_async(dispatch_get_main_queue(), ^{
-                    completion(YES, nil);
+                    completion(NO, @"That PC was removed while it was being added.");
                 });
             }
             else {
@@ -1718,7 +1818,13 @@ launchGeneration:(NSNumber *)launchGeneration
                                                               withUrlRequest:[hMan newServerInfoRequest:false]
                                                                fallbackError:401
                                                              fallbackRequest:[hMan newHttpServerInfoRequest]]];
-            if (![serverInfoResp isStatusOk] || [[serverInfoResp getStringTag:@"state"] hasSuffix:@"_SERVER_BUSY"]) {
+            // Review-26: the verifying serverinfo must be
+            // THIS host's — a different PC answering at the
+            // address neither proves the quit nor gets to
+            // populate the known host.
+            if (![serverInfoResp isStatusOk]
+                || ![serverInfoResp gpIsForHostUUID:host.uuid]
+                || [[serverInfoResp getStringTag:@"state"] hasSuffix:@"_SERVER_BUSY"]) {
                 // On newer host versions, the quit request succeeds even though the app doesn't
                 // really quit if another client tries to kill your app. Patch the response to
                 // look like an error in that case, so the UI behaves (upstream's reasoning).

@@ -311,6 +311,17 @@ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
             if (![serverInfoResponse isStatusOk]) {
                 return NO;
             }
+            // Review-26: when the caller named a known host,
+            // the port must come from THAT host. A different
+            // PC now answering at the address used to write
+            // its HTTPS port onto the known host (and build
+            // every later HTTPS URL on it). Address-only
+            // callers (_host nil) have no identity to check.
+            if (_host != nil
+                && ![serverInfoResponse gpIsForHostUUID:_host.uuid]) {
+                Log(LOG_W, @"HTTPS port lookup answered by a different host; ignoring");
+                return NO;
+            }
             [serverInfoResponse populateHost:dummyHost];
             
             // Pass the port back if the caller provided storage for it

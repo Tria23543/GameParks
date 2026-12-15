@@ -229,7 +229,9 @@ class GPBaseViewController: UIViewController, UIScrollViewDelegate {
         // Review-14 B-F8: mirror Utils exactly — ASCII only,
         // hostname label rules, digits/dots must parse as IPv4,
         // IPv6 must parse via inet_pton (zone strictly checked).
-        if address.isEmpty || address.count > 255 { return false }
+        // Longest valid form: 253-char host + root dot +
+        // ":65535" (Review-26, trailing dot below).
+        if address.isEmpty || address.count > 260 { return false }
         if !address.allSatisfy({ $0.isASCII }) { return false }
         if address.contains(where: { $0.isWhitespace || "/?#@\\".contains($0) }) {
             return false
@@ -241,14 +243,21 @@ class GPBaseViewController: UIViewController, UIScrollViewDelegate {
             return (1...65535).contains(port)
         }
         func validHost(_ s: Substring) -> Bool {
-            guard !s.isEmpty, s.count <= 253 else { return false }
+            // Review-26: mirror Utils — one trailing root dot
+            // is a valid FQDN spelling ("mypc.example.com.",
+            // "mypc.", "1.2.3.4."); validate the core, so
+            // "..", a leading dot and an empty core stay
+            // rejected and the 253 limit applies to the core.
+            guard !s.isEmpty else { return false }
+            let core = s.hasSuffix(".") ? s.dropLast() : s
+            guard !core.isEmpty, core.count <= 253 else { return false }
             let allowed = Set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._")
-            guard s.allSatisfy({ allowed.contains($0) }) else { return false }
-            if s.allSatisfy({ $0.isNumber || $0 == "." }) {
+            guard core.allSatisfy({ allowed.contains($0) }) else { return false }
+            if core.allSatisfy({ $0.isNumber || $0 == "." }) {
                 var addr = in_addr()
-                return inet_pton(AF_INET, String(s), &addr) == 1
+                return inet_pton(AF_INET, String(core), &addr) == 1
             }
-            for label in s.split(separator: ".", omittingEmptySubsequences: false) {
+            for label in core.split(separator: ".", omittingEmptySubsequences: false) {
                 if label.isEmpty || label.count > 63
                     || label.hasPrefix("-") || label.hasSuffix("-")
                     || label.hasPrefix("_") || label.hasSuffix("_") {

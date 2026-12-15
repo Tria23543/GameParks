@@ -89,6 +89,16 @@ static NSMutableArray<NSString*> *GPPrunedLocalCandidates(
     [super parseData];
 }
 
+- (BOOL) gpIsForHostUUID:(NSString*)hostUUID {
+    // Cleaned-to-cleaned, like DiscoveryWorker's check.
+    NSString *responseUUID =
+        GPCleanServerString([self getStringTag:TAG_UNIQUE_ID], 128);
+    NSString *knownUUID = GPCleanServerString(hostUUID, 128);
+    return responseUUID.length > 0
+        && (knownUUID.length == 0
+            || [responseUUID isEqualToString:knownUUID]);
+}
+
 - (void) populateHost:(TemporaryHost*)host {
     // Review-7: a response missing these tags used to overwrite
     // known identity fields with nil (a nil UUID breaks host
@@ -348,7 +358,19 @@ static NSMutableArray<NSString*> *GPPrunedLocalCandidates(
         || externalHttpPort < 1 || externalHttpPort > 65535) {
         // Review-12 B-L11: preserve a known external port on a
         // missing/junk tag before falling back.
-        if (host.externalAddress) {
+        // Review-26: only an EXPLICIT port on the stored
+        // external address is known. A bare STUN address
+        // (older builds stored no port) read back as the
+        // 47989 default and overwrote a custom-port host's
+        // external address with WAN:47989; fall through to
+        // the active address's port instead.
+        NSRange externalPortRange = NSMakeRange(NSNotFound, 0);
+        BOOL externalHasExplicitPort = host.externalAddress != nil
+            && [Utils parseAddressPortString:host.externalAddress
+                                     address:NULL
+                                        port:&externalPortRange]
+            && externalPortRange.location != NSNotFound;
+        if (externalHasExplicitPort) {
             externalHttpPort = [Utils addressPortStringToPort:host.externalAddress];
         }
         else if (host.activeAddress) {

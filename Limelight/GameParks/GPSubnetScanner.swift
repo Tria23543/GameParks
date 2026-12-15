@@ -204,8 +204,14 @@ import Foundation
             // add the host to the discovery queue, so a validation that
             // finishes after this sweep was cancelled/superseded has
             // no discovery side effect.
-            discoveryManager.discoverHost(address, withCallback: { host, _ in
-                box.store(host)
+            discoveryManager.discoverHost(address, withCallback: { host, error in
+                // Review-26: an already-known host comes back
+                // as host + "Host information updated" (for
+                // manual re-add select/publish). A sweep must
+                // not adopt it — it is already in the list,
+                // and adopting would persist/select nothing
+                // new while claiming a find.
+                box.store(error == nil ? host : nil)
                 semaphore.signal()
             }, shouldAddToDiscovery: { !box.isAbandoned && isCurrent() })
         }

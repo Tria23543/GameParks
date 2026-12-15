@@ -425,7 +425,17 @@ static NSString* NV_SERVICE_TYPE = @"_nvstream._tcp";
             if (wanUsable) { // Review-14 B-F13 STUN scope
                 char addrStr[INET_ADDRSTRLEN];
                 inet_ntop(AF_INET, &wanAddr, addrStr, sizeof(addrStr));
-                host.externalAddress = [NSString stringWithFormat: @"%s", addrStr];
+                // Review-26: store the HTTP port with the
+                // STUN address (the mDNS record's port, via
+                // the chosen local address). Bare, it read
+                // back as 47989 and a custom-port host's
+                // external address pointed at a dead port
+                // until a serverinfo ExternalPort tag
+                // happened to repair it.
+                host.externalAddress = [Utils
+                    addressAndPortToAddressPortString:
+                        [NSString stringWithUTF8String:addrStr]
+                                                 port:[Utils addressPortStringToPort:host.localAddress]];
                 Log(LOG_I, @"External IPv4 address (STUN): %@ -> %@", [service hostName], host.externalAddress);
             }
             else {

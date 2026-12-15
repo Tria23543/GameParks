@@ -250,11 +250,35 @@ static const float POLL_RATE = 2.0f; // Poll every 2 seconds
 }
 
 - (ServerInfoResponse*) requestInfoAtAddress:(NSString*)address cert:(NSData*)cert {
-    HttpManager* hMan = [[HttpManager alloc] initWithAddress:address httpsPort:0 serverCert:cert];
+    // Review-26: poll on the known HTTPS port. Passing 0
+    // made every poll of a paired host first do an HTTP
+    // serverinfo lookup just to learn the port it already
+    // knew, and the 401 fallback then waited the normal
+    // (non-fastFail) timeout. Both requests are fastFail
+    // here: this is a 2 s-cadence poll, not a user action.
+    unsigned short knownHttpsPort = _host.httpsPort;
+    HttpManager* hMan = [[HttpManager alloc] initWithAddress:address httpsPort:knownHttpsPort serverCert:cert];
     ServerInfoResponse* response = [[ServerInfoResponse alloc] init];
     [hMan executeRequestSynchronously:[HttpRequest requestForResponse:response
                                                        withUrlRequest:[hMan newServerInfoRequest:true]
-                                       fallbackError:401 fallbackRequest:[hMan newHttpServerInfoRequest]]];
+                                       fallbackError:401 fallbackRequest:[hMan newHttpServerInfoRequest:true]]];
+    // A known port that now refuses / fails TLS may simply
+    // have moved (Sunshine reconfigured): one retry with
+    // the port lookup (httpsPort 0) relearns it instead of
+    // polling the dead port forever. Timeouts do not
+    // retry — an offline host must not double every poll.
+    if (![response isStatusOk] && knownHttpsPort != 0
+        && (response.statusCode == NSURLErrorCannotConnectToHost
+            || response.statusCode == NSURLErrorSecureConnectionFailed)) {
+        HttpManager* lookupMan = [[HttpManager alloc] initWithAddress:address httpsPort:0 serverCert:cert];
+        ServerInfoResponse* lookupResponse = [[ServerInfoResponse alloc] init];
+        [lookupMan executeRequestSynchronously:[HttpRequest requestForResponse:lookupResponse
+                                                               withUrlRequest:[lookupMan newServerInfoRequest:true]
+                                               fallbackError:401 fallbackRequest:[lookupMan newHttpServerInfoRequest:true]]];
+        if ([lookupResponse isStatusOk]) {
+            return lookupResponse;
+        }
+    }
     return response;
 }
 
@@ -264,10 +288,7 @@ static const float POLL_RATE = 2.0f; // Poll every 2 seconds
         // Review-14 B-F3: compare cleaned-to-cleaned; empty host
         // UUID is unknown, and a UUID-less response never proves
         // this host (it used to succeed and mark the wrong PC).
-        NSString *responseUuid = GPCleanServerString([response getStringTag:TAG_UNIQUE_ID], 128);
-        NSString *hostUuid = GPCleanServerString(_host.uuid, 128);
-        if (responseUuid.length > 0
-            && (hostUuid.length == 0 || [responseUuid isEqualToString:hostUuid])) {
+        if ([response gpIsForHostUUID:_host.uuid]) { // Review-26 shared guard
             return YES;
         } else {
             Log(LOG_I, @"Received response from incorrect host: %@ expected: %@", [response getStringTag:TAG_UNIQUE_ID], _host.uuid);

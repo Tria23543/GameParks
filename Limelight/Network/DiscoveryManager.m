@@ -251,6 +251,17 @@
                                    "iOS"
     #endif
                              ];
+    // Review-26: removal generations as this discover
+    // started. A host removed WHILE the (blocking) probe
+    // ran must not be re-added by it — that resurrected
+    // scanned/manually-added PCs the user had just
+    // removed. A removal completed before the discover
+    // started is in the snapshot and does not block a
+    // deliberate re-add.
+    NSDictionary *removalGenerationsAtStart;
+    @synchronized (_hostQueue) {
+        removalGenerationsAtStart = [_removalGenerationsByUUID copy];
+    }
     ServerInfoResponse* serverInfoResponse = [self getServerInfoResponseForAddress:hostAddress];
     
     TemporaryHost* host = nil;
@@ -331,7 +342,21 @@
                     if (wanUsable) {
                         char addrStr[INET_ADDRSTRLEN];
                         inet_ntop(AF_INET, &wanAddr, addrStr, sizeof(addrStr));
-                        host.externalAddress = [NSString stringWithFormat: @"%s", addrStr];
+                        // Review-26: keep the port. STUN used
+                        // to overwrite the external address
+                        // bare, discarding the ExternalPort
+                        // populateHost: had just stored (WAN
+                        // remap) — and for a custom-port host
+                        // with no such tag, the entered port.
+                        // A bare address read back as 47989.
+                        unsigned short externalPort =
+                            host.externalAddress.length > 0
+                            ? [Utils addressPortStringToPort:host.externalAddress]
+                            : [Utils addressPortStringToPort:hostAddress];
+                        host.externalAddress = [Utils
+                            addressAndPortToAddressPortString:
+                                [NSString stringWithUTF8String:addrStr]
+                                                         port:externalPort];
                     }
                 }
             }
@@ -343,9 +368,36 @@
             callback(nil, @"Discovery superseded");
             return;
         }
+        // Review-26: removed during the probe (see the
+        // snapshot at entry) — do not resurrect it. The
+        // generation check and the add are atomic under
+        // the host-queue lock (recursive; removal bumps
+        // the generation under the same lock), so a
+        // removal cannot slip between them.
+        BOOL removedDuringProbe;
+        BOOL addedToDiscovery = NO;
+        @synchronized (_hostQueue) {
+            removedDuringProbe =
+                [_removalGenerationsByUUID[host.uuid] unsignedIntegerValue]
+                != [removalGenerationsAtStart[host.uuid] unsignedIntegerValue];
+            if (!removedDuringProbe) {
+                addedToDiscovery = [self addHostToDiscovery:host];
+            }
+        }
+        if (removedDuringProbe) {
+            callback(nil, @"Discovery superseded");
+            return;
+        }
 
-        if (![self addHostToDiscovery:host]) {
-            callback(nil, @"Host information updated");
+        if (!addedToDiscovery) {
+            // Review-26: hand back the known (merged) host
+            // with the marker, so a manual re-add can select
+            // and publish it instead of reporting success
+            // for a PC nothing pointed at. Callers that must
+            // not adopt known hosts (the subnet scanner)
+            // key off the non-nil error.
+            callback([self getHostInDiscovery:host.uuid] ?: host,
+                     @"Host information updated");
         } else if (shouldAddToDiscovery != nil && !shouldAddToDiscovery()) {
             // GP v2.8 (D-13): the check above and the add are not
             // atomic — the sweep may have been abandoned/superseded
@@ -703,6 +755,16 @@
         if (host.state != StateUnknown) {
             existingHost.state = host.state;
         }
+        // Review-26: codec support merges only when the
+        // sighting actually reported it. It was never
+        // copied, so an mDNS sighting's fresh codec info
+        // was dropped; copying unconditionally would let
+        // a sighting with no codec tag (0) wipe the known
+        // support the stream config negotiates from.
+        if (host.serverCodecModeSupport != 0) {
+            existingHost.serverCodecModeSupport =
+                host.serverCodecModeSupport;
+        }
         return NO;
     }
     else {
@@ -836,23 +898,110 @@
     // worker running, merge the sighting's addresses and stop
     // — the off-queue poll below otherwise ran concurrently
     // with the queued worker, both populating/saving the same
-    // host. (UUID unknown yet for a fresh mDNS sighting: the
-    // poll is what learns it, so only known hosts merge.)
-    if (host.uuid.length > 0) {
-        @synchronized (_hostQueue) {
-            TemporaryHost *known = [self getHostInDiscovery:host.uuid];
-            if (known != nil) {
-                BOOL workerRunning = NO;
-                for (DiscoveryWorker* worker in [_opQueue operations]) {
-                    if (![worker isCancelled] && [self worker:worker matchesHost:known]) {
-                        workerRunning = YES;
+    // host.
+    // Review-26: a fresh mDNS sighting has NO UUID (the poll
+    // is what learns it), so the UUID-keyed check above
+    // never fired for real sightings — and a PAUSED host
+    // (activation/quit/app-list in flight, worker cancelled
+    // by the pause) was polled off-queue anyway, exactly
+    // what the pause exists to prevent. Match the sighting
+    // to a queued host by its local addresses (canonical
+    // identity; the shared STUN external address is not
+    // identity and is excluded), seed the known codec
+    // support so the poll's save cannot wipe it when the
+    // response carries no codec tag, and merge-only when
+    // that host is paused or already being polled. An
+    // unmatched sighting, or a matched host neither paused
+    // nor polled, still polls below: the poll validates
+    // identity, so a different PC now at a known address
+    // is added as itself, not merged into the known host.
+    @synchronized (_hostQueue) {
+        TemporaryHost *known = host.uuid.length > 0
+            ? [self getHostInDiscovery:host.uuid] : nil;
+        if (known == nil) {
+            NSMutableSet<NSString*> *sightingKeys = [NSMutableSet set];
+            NSMutableArray<NSString*> *sightingAddresses =
+                [NSMutableArray array];
+            if (host.localAddress.length > 0) {
+                [sightingAddresses addObject:host.localAddress];
+            }
+            if (host.activeAddress.length > 0) {
+                [sightingAddresses addObject:host.activeAddress];
+            }
+            if (host.ipv6Address.length > 0) {
+                [sightingAddresses addObject:host.ipv6Address];
+            }
+            [sightingAddresses addObjectsFromArray:
+                host.gpLocalAddressCandidates ?: @[]];
+            for (NSString *address in sightingAddresses) {
+                // Port is part of the identity: two PCs
+                // can share one IP on different ports.
+                NSString *key = [Utils
+                    gpCanonicalAddressKeyForAddressPortString:address];
+                key = key != nil
+                    ? [NSString stringWithFormat:@"%@|%u", key,
+                       [Utils addressPortStringToPort:address]]
+                    : address;
+                if (key.length > 0) {
+                    [sightingKeys addObject:key];
+                }
+            }
+            for (TemporaryHost *queued in _hostQueue) {
+                NSMutableArray<NSString*> *queuedAddresses =
+                    [NSMutableArray array];
+                if (queued.address.length > 0) {
+                    [queuedAddresses addObject:queued.address];
+                }
+                if (queued.localAddress.length > 0) {
+                    [queuedAddresses addObject:queued.localAddress];
+                }
+                if (queued.activeAddress.length > 0) {
+                    [queuedAddresses addObject:queued.activeAddress];
+                }
+                if (queued.ipv6Address.length > 0) {
+                    [queuedAddresses addObject:queued.ipv6Address];
+                }
+                [queuedAddresses addObjectsFromArray:
+                    queued.gpLocalAddressCandidates ?: @[]];
+                for (NSString *address in queuedAddresses) {
+                    NSString *key = [Utils
+                        gpCanonicalAddressKeyForAddressPortString:address];
+                    key = key != nil
+                        ? [NSString stringWithFormat:@"%@|%u", key,
+                           [Utils addressPortStringToPort:address]]
+                        : address;
+                    if (key.length > 0
+                        && [sightingKeys containsObject:key]) {
+                        known = queued;
                         break;
                     }
                 }
-                if (workerRunning) {
-                    [self addHostToDiscovery:host]; // merge only
-                    return;
+                if (known != nil) {
+                    break;
                 }
+            }
+        }
+        if (known != nil) {
+            if (host.serverCodecModeSupport == 0) {
+                host.serverCodecModeSupport =
+                    known.serverCodecModeSupport;
+            }
+            BOOL workerRunning = NO;
+            for (DiscoveryWorker* worker in [_opQueue operations]) {
+                if (![worker isCancelled] && [self worker:worker matchesHost:known]) {
+                    workerRunning = YES;
+                    break;
+                }
+            }
+            if (workerRunning || [self isHostPaused:known]) {
+                if (host.uuid.length == 0) {
+                    // Merge under the known identity; the
+                    // sighting's addresses are the ones
+                    // that matched it.
+                    host.uuid = known.uuid;
+                }
+                [self addHostToDiscovery:host]; // merge only
+                return;
             }
         }
     }

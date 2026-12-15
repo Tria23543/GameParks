@@ -53,6 +53,17 @@ static BOOL GPIsValidZoneName(NSString *zone) {
     return !GPIsASCIIDigits(zone) || GPParseZoneScopeId(zone, NULL);
 }
 
+// One trailing root dot ("mypc.example.com.") is the same
+// host as without it. Strip exactly that one dot for
+// identity/scope purposes; ".." is junk and stays junk.
+static NSString *GPStripTrailingRootDot(NSString *address) {
+    if (address.length > 1 && [address hasSuffix:@"."]
+        && ![address hasSuffix:@".."]) {
+        return [address substringToIndex:address.length - 1];
+    }
+    return address;
+}
+
 + (NSData*) randomBytes:(NSInteger)length {
     char* bytes = malloc(length);
     arc4random_buf(bytes, length);
@@ -62,23 +73,36 @@ static BOOL GPIsValidZoneName(NSString *zone) {
 }
 
 + (NSData*) hexToBytes:(NSString*) hex {
-    unsigned long len = [hex length];
-    NSMutableData* data = [NSMutableData dataWithCapacity:len / 2];
-    char byteChars[3] = {'\0','\0','\0'};
-    unsigned long wholeByte;
-    
-    const char *chars = [hex UTF8String];
-    int i = 0;
-    // Review-7: an odd-length hex string (server-controlled in
-    // pairing) read one byte past the end of the buffer. Ignore
-    // a trailing unpaired nibble.
-    while (i + 1 < (int)len) {
-        byteChars[0] = chars[i++];
-        byteChars[1] = chars[i++];
-        wholeByte = strtoul(byteChars, NULL, 16);
-        [data appendBytes:&wholeByte length:1];
+    // Strict: the whole string must be hex digit pairs.
+    // strtoul per pair silently coerced junk — "zz" became a
+    // zero byte, "1g" became 0x01, whitespace/signs/"0x" were
+    // partly consumed — so a malformed server-controlled
+    // pairing field decoded to plausible bytes instead of
+    // failing. Odd length likewise dropped its trailing
+    // nibble. Any of those is nil now; every caller already
+    // length-/nil-checks the result (pairing stages, cert
+    // parse, AES, the validated-MAC payload). Empty stays
+    // empty data: it is the valid encoding of no bytes.
+    // Parsed by unichar, not UTF8String: the old code mixed
+    // UTF-16 length with UTF-8 bytes for non-ASCII input.
+    if (hex == nil || hex.length % 2 != 0) {
+        return nil;
     }
-    
+    NSMutableData* data = [NSMutableData dataWithCapacity:hex.length / 2];
+    for (NSUInteger i = 0; i < hex.length; i += 2) {
+        unsigned int byte = 0;
+        for (NSUInteger j = 0; j < 2; j++) {
+            unichar c = [hex characterAtIndex:i + j];
+            unsigned int nibble;
+            if (c >= '0' && c <= '9') nibble = c - '0';
+            else if (c >= 'a' && c <= 'f') nibble = c - 'a' + 10;
+            else if (c >= 'A' && c <= 'F') nibble = c - 'A' + 10;
+            else return nil;
+            byte = (byte << 4) | nibble;
+        }
+        unsigned char b = (unsigned char)byte;
+        [data appendBytes:&b length:1];
+    }
     return data;
 }
 
@@ -202,21 +226,33 @@ static BOOL GPIsValidZoneName(NSString *zone) {
     // Review-13 B-L14: real label/IP rules. "..", "-x-",
     // "a..b", 64-char labels and "999.999.999.999" all passed
     // the old charset check and were stored/polled forever.
-    if (host.length == 0 || host.length > 253) {
+    // A single trailing root dot is a valid FQDN spelling
+    // ("mypc.example.com.", "mypc.") and is accepted: it is
+    // stripped for validation (and canonicalised away by
+    // the address builders below), while "..", a leading
+    // dot and an empty core stay rejected. The 253 limit
+    // applies to the core; with the root dot it is 254.
+    NSString *core = [host hasSuffix:@"."]
+        ? [host substringToIndex:host.length - 1] : host;
+    if (core.length == 0 || core.length > 253) {
         return FALSE;
     }
-    if ([host rangeOfCharacterFromSet:
+    if ([core rangeOfCharacterFromSet:
         [[NSCharacterSet characterSetWithCharactersInString:
             @"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._"] invertedSet]].location != NSNotFound) {
         return FALSE;
     }
     // IP-looking (digits and dots only) must really parse.
-    if ([host rangeOfCharacterFromSet:
+    // Checked on the core, so "1.2.3.4." is the IPv4 it
+    // spells (and the rank/canonical helpers below strip
+    // the dot the same way, so it cannot pose as a
+    // hostname to scope checks).
+    if ([core rangeOfCharacterFromSet:
         [[NSCharacterSet characterSetWithCharactersInString:@"0123456789."] invertedSet]].location == NSNotFound) {
         struct in_addr addr;
-        return inet_pton(AF_INET, [host UTF8String], &addr) == 1;
+        return inet_pton(AF_INET, [core UTF8String], &addr) == 1;
     }
-    for (NSString *label in [host componentsSeparatedByString:@"."]) {
+    for (NSString *label in [core componentsSeparatedByString:@"."]) {
         if (label.length == 0 || label.length > 63
             || [label hasPrefix:@"-"] || [label hasSuffix:@"-"]
             || [label hasPrefix:@"_"] || [label hasSuffix:@"_"]) {
@@ -366,6 +402,7 @@ static BOOL GPIsValidZoneName(NSString *zone) {
         address = addressPort; // bare address without a port
     }
     if (address.length == 0) return -1;
+    address = GPStripTrailingRootDot(address);
     struct in_addr v4;
     if (inet_pton(AF_INET, [address UTF8String], &v4) == 1) {
         uint32_t h = ntohl(v4.s_addr);
@@ -407,6 +444,7 @@ static BOOL GPIsValidZoneName(NSString *zone) {
         address = addressPort;
     }
     if (address.length == 0) return nil;
+    address = GPStripTrailingRootDot(address);
     struct in_addr v4;
     if (inet_pton(AF_INET, [address UTF8String], &v4) == 1) {
         char buf[INET_ADDRSTRLEN];
@@ -470,6 +508,17 @@ static BOOL GPIsValidZoneName(NSString *zone) {
         return addressPort; // junk/hostname handling is the caller's
     }
     NSString *address = [addressPort substringWithRange:addressRange];
+    // Canonicalise a trailing root dot away too (parse
+    // above already proved it is a single dot on a valid
+    // host): "mypc.example.com.:47989" and the dotless
+    // spelling are one stored/dialled address, not two.
+    if (![address containsString:@":"]
+        && ![GPStripTrailingRootDot(address) isEqualToString:address]) {
+        NSString *core = GPStripTrailingRootDot(address);
+        return portRange.location == NSNotFound ? core
+            : [NSString stringWithFormat:@"%@:%@", core,
+               [addressPort substringWithRange:portRange]];
+    }
     NSRange zone = [address rangeOfString:@"%"];
     if (zone.location == NSNotFound) return addressPort;
     NSString *literal = [address substringToIndex:zone.location];
@@ -542,6 +591,12 @@ static BOOL GPIsValidZoneName(NSString *zone) {
                 address = literal;
             }
         }
+    }
+    // Store the dotless canonical form of an FQDN (see
+    // GPStripTrailingRootDot); ".." is left for the probe
+    // below to reject.
+    if (![address containsString:@":"]) {
+        address = GPStripTrailingRootDot(address);
     }
     NSString *probe = [address containsString:@":"]
         ? [NSString stringWithFormat:@"[%@]:%u", address, port]

@@ -96,6 +96,12 @@ final class GPConnectingViewController: GPBaseViewController {
     /// hosts and no secondary-field survivor — the launch must
     /// fail rather than stream from the stale host object.
     private var hostAmbiguous = false
+    /// Review-26: set when re-resolution finds no trace of
+    /// the host at all (no UUID match, no same-named host):
+    /// it was removed while connecting. The sequence fails
+    /// at once instead of waiting out the online timeout
+    /// against — or launching from — the stale host object.
+    private var hostRemoved = false
     private var host: TemporaryHost
     private let app: TemporaryApp
 
@@ -254,6 +260,14 @@ final class GPConnectingViewController: GPBaseViewController {
     }
 
     @objc private func hostsChanged() {
+        // Review-26: a removal lands here first — fail now,
+        // whatever step/wait is current, instead of at the
+        // online deadline (or never, past the wait).
+        if !launched, !cancelled {
+            refreshHost()
+            let step = phase == .waking ? 0 : (phase == .starting ? 1 : 2)
+            if failIfHostRemoved(step: step) { return }
+        }
         // A host-list change may be the state we've been waiting
         // for — re-check immediately instead of waiting for a poll.
         guard waitOnOnline != nil else { return }
@@ -422,6 +436,9 @@ final class GPConnectingViewController: GPBaseViewController {
               view.window != nil,
               navigationController?.topViewController === self else { return }
         refreshHost()
+        if failIfHostRemoved(step: phase == .waking ? 0 : 1) {
+            return // Review-26
+        }
         if host.state == .online {
             clearWait()
             onOnline()
@@ -453,6 +470,7 @@ final class GPConnectingViewController: GPBaseViewController {
         guard !cancelled else { return }
         phase = .waking
         refreshHost()
+        if failIfHostRemoved(step: 0) { return } // Review-26
         if host.state == .online {
             setStep(0, state: .done)
             stepStart()
@@ -507,6 +525,7 @@ final class GPConnectingViewController: GPBaseViewController {
         // session holds it *now* — address, cert and codec support
         // all come from app.host at build time.
         refreshHost()
+        if failIfHostRemoved(step: 2) { return } // Review-26
         // D-17: an ambiguous duplicate-name re-resolution never
         // substituted, so `host` is still the stale object —
         // building a config from it could stream the wrong PC.
@@ -574,6 +593,10 @@ final class GPConnectingViewController: GPBaseViewController {
                   self.presentedViewController == nil else {
                 return // stays pending; foreground re-arms (B3)
             }
+            // Review-26: removed inside the launch delay —
+            // never push a stream for a removed PC.
+            self.refreshHost()
+            if self.failIfHostRemoved(step: 2) { return }
             self.launch(streamVC: streamVC)
         }
     }
@@ -624,13 +647,30 @@ final class GPConnectingViewController: GPBaseViewController {
                                        mac: hostMAC, addresses: hostAddresses) {
             host = current
             hostAmbiguous = false
+            hostRemoved = false
         } else {
-            // No substitution. That is the plain no-match case
-            // (the stale host is kept, as before) exactly when
-            // there is at most one same-named host; several
-            // same-named hosts with no survivor is the ambiguous
-            // case stepNegotiate must fail on.
-            hostAmbiguous = hosts.filter { $0.name == hostName }.count > 1
+            // No substitution. Several same-named hosts with
+            // no survivor is the ambiguous case stepNegotiate
+            // must fail on; no same-named host at all means
+            // this PC is gone from the list — removed while
+            // connecting (Review-26).
+            let sameNamed = hosts.filter { $0.name == hostName }.count
+            hostAmbiguous = sameNamed > 1
+            hostRemoved = sameNamed == 0
         }
+    }
+
+    /// Review-26: terminal failure for a host removed
+    /// mid-connect. Returns true when it fired, so callers
+    /// stop their step/wait instead of proceeding on the
+    /// stale host object.
+    @discardableResult
+    private func failIfHostRemoved(step: Int) -> Bool {
+        guard hostRemoved, !launched else { return false }
+        clearWait()
+        pendingLaunchVC = nil
+        setStep(step, state: .failed)
+        showFailure(message: "\(hostName.isEmpty ? "This PC" : hostName) was removed, so the game can't start. Add the PC again, then try again.")
+        return true
     }
 }

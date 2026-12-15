@@ -295,11 +295,32 @@ enum GPCatalog {
 
     // MARK: - Host box art
 
+    /// Aggregate decoded-art budget. NSCache's
+    /// totalCostLimit is advisory — eviction timing and
+    /// victim choice are the system's, and the cache may
+    /// sit over the limit — so the aggregate is also
+    /// enforced explicitly below (boxArtCosts/boxArtOrder):
+    /// inserting past the budget evicts least-recently-used
+    /// entries, with their date bookkeeping, until the
+    /// tracked total is back under it. The NSCache limits
+    /// stay as a backstop for memory pressure.
+    private static let boxArtCacheCostLimit = 48 * 1024 * 1024
+    private static let boxArtCacheCountLimit = 256
     private static let boxArtCache: NSCache<NSString, UIImage> = {
         let cache = NSCache<NSString, UIImage>()
-        cache.totalCostLimit = 48 * 1024 * 1024
+        cache.totalCostLimit = boxArtCacheCostLimit
+        cache.countLimit = boxArtCacheCountLimit
         return cache
     }()
+    /// Per-entry decoded cost and LRU order (oldest first),
+    /// main-thread confined like boxArtRequested. Their sum
+    /// is the aggregate the cap is enforced against; an
+    /// entry NSCache evicted on its own stays tracked until
+    /// pruneBoxArtFileDates or an eviction pass drops it,
+    /// which only makes the tracked total conservative.
+    private static var boxArtCosts: [NSString: Int] = [:]
+    private static var boxArtOrder: [NSString] = []
+    private static var boxArtTotalCost = 0
     /// Bounded decode concurrency: a whole library's
     /// tiles rebuilding at once used to queue one decode
     /// per app on an unbounded concurrent queue, each
@@ -340,9 +361,64 @@ enum GPCatalog {
     /// the bookkeeping, not a leak) and become prunable
     /// when the cache evicts them.
     private static func pruneBoxArtFileDates() {
-        guard boxArtFileDates.count > 128 else { return }
+        guard boxArtFileDates.count > 128
+                || boxArtCosts.count > 128 else { return }
         boxArtFileDates = boxArtFileDates.filter {
             boxArtCache.object(forKey: $0.key) != nil
+        }
+        // Same for the cost/LRU bookkeeping: entries
+        // NSCache evicted under memory pressure must not
+        // inflate the tracked aggregate (or grow the
+        // order list) for the life of the process.
+        boxArtCosts = boxArtCosts.filter {
+            boxArtCache.object(forKey: $0.key) != nil
+        }
+        boxArtOrder = boxArtOrder.filter { boxArtCosts[$0] != nil }
+        boxArtTotalCost = boxArtCosts.values.reduce(0, +)
+    }
+
+    /// Drops one entry from the cache and every piece of
+    /// bookkeeping bound to it (date, cost, LRU order).
+    private static func removeBoxArtEntry(forKey key: NSString) {
+        boxArtCache.removeObject(forKey: key)
+        boxArtFileDates.removeValue(forKey: key)
+        if let cost = boxArtCosts.removeValue(forKey: key) {
+            boxArtTotalCost -= cost
+        }
+        boxArtOrder.removeAll { $0 == key }
+    }
+
+    /// Marks a tracked entry most-recently-used. Untracked
+    /// entries (cost unknown) are left alone.
+    private static func touchBoxArtEntry(forKey key: NSString) {
+        guard boxArtCosts[key] != nil else { return }
+        boxArtOrder.removeAll { $0 == key }
+        boxArtOrder.append(key)
+    }
+
+    /// Inserts a decoded image and enforces the aggregate
+    /// cap: least-recently-used entries are evicted until
+    /// the tracked total cost and count are within budget.
+    /// The just-inserted entry is never the victim (it is
+    /// newest, and its own cost is decode-capped below the
+    /// budget), so a cover cannot evict itself and loop
+    /// re-decoding on every rebuild.
+    private static func insertBoxArt(_ image: UIImage,
+                                     forKey key: NSString,
+                                     cost: Int) {
+        if let oldCost = boxArtCosts.removeValue(forKey: key) {
+            boxArtTotalCost -= oldCost
+            boxArtOrder.removeAll { $0 == key }
+        }
+        boxArtCache.setObject(image, forKey: key, cost: cost)
+        boxArtCosts[key] = cost
+        boxArtOrder.append(key)
+        boxArtTotalCost += cost
+        while (boxArtTotalCost > boxArtCacheCostLimit
+                || boxArtOrder.count > boxArtCacheCountLimit),
+              boxArtOrder.count > 1,
+              let oldest = boxArtOrder.first, oldest != key {
+            removeBoxArtEntry(forKey: oldest)
         }
     }
 
@@ -400,12 +476,12 @@ enum GPCatalog {
         if let cached = boxArtCache.object(forKey: key) {
             if let recorded = boxArtFileDates[key], let current = fileDate {
                 if recorded == current {
+                    touchBoxArtEntry(forKey: key)
                     return cached
                 }
                 // The file changed under the cached image: drop the
                 // stale entry and re-decode below.
-                boxArtCache.removeObject(forKey: key)
-                boxArtFileDates.removeValue(forKey: key)
+                removeBoxArtEntry(forKey: key)
             } else if path.map({ FileManager.default.fileExists(atPath: $0) }) ?? false {
                 // GP v2.6 (B-11): the entry is cached but has no
                 // recorded date, or the file's date cannot be read
@@ -414,6 +490,7 @@ enum GPCatalog {
                 // GPAppListChanged every cycle). Trust it for this
                 // generation; a real mtime change is still caught
                 // above whenever both dates are readable.
+                touchBoxArtEntry(forKey: key)
                 return cached
             } else {
                 // GP v2.7 (C-06): the trust branch above still
@@ -423,8 +500,7 @@ enum GPCatalog {
                 // not serve the cached image for the rest of the
                 // session: drop the entry and its recorded date and
                 // return nil — the existence guard below agrees.
-                boxArtCache.removeObject(forKey: key)
-                boxArtFileDates.removeValue(forKey: key)
+                removeBoxArtEntry(forKey: key)
                 return nil
             }
         }
@@ -561,9 +637,15 @@ enum GPCatalog {
                     // be compared against whatever file
                     // lands next.
                     boxArtFileDates.removeValue(forKey: key)
+                    if boxArtCache.object(forKey: key) == nil {
+                        // No live entry either: its cost/LRU
+                        // bookkeeping must not linger in the
+                        // tracked aggregate.
+                        removeBoxArtEntry(forKey: key)
+                    }
                     return
                 }
-                boxArtCache.setObject(decoded, forKey: key, cost: cost)
+                insertBoxArt(decoded, forKey: key, cost: cost)
                 // GP v2.7 (C-11): record ONLY the date captured
                 // before the decode. The v2.6 re-stat fallback bound
                 // a newer file's date to these older pixels when

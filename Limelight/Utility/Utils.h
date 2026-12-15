@@ -50,7 +50,9 @@ FOUNDATION_EXPORT NSString *const deviceName;
 + (NSString*) gpCanonicalAddressKeyForAddressPortString:(NSString*)addressPort;
 // A zone only names an interface for link-local IPv6. Strip
 // it from any other stored address[:port] (preserving the
-// presence/absence of a port); other strings pass through.
+// presence/absence of a port); a hostname's single trailing
+// root dot is canonicalised away the same way. Other
+// strings pass through.
 + (NSString*) gpAddressPortStringByStrippingNonLinkLocalZone:(NSString*)addressPort;
 
 #if !TARGET_OS_TV
