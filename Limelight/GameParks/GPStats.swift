@@ -229,7 +229,7 @@ struct GPSessionRecord {
         aliases: [String], appName: String, storedKeys: [String])] = [:]
 
     private override init() {
-        let loaded = Self.load()
+        let loaded = Self.loadFromDisk()
         records = loaded.records
         preservedRawRecords = loaded.preserved
         super.init()
@@ -1556,7 +1556,7 @@ struct GPSessionRecord {
     /// parse are returned as `preserved` and written back
     /// verbatim on every save; a wrong top-level container
     /// is quarantined before anything overwrites it.
-    private static func load()
+    private static func loadFromDisk()
         -> (records: [GPSessionRecord], preserved: [Any]) {
         guard let rawObject = UserDefaults.standard
             .object(forKey: "GPSessionsV2") else {

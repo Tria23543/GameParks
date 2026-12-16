@@ -135,10 +135,21 @@ extension TemporaryHost {
     /// when no cert is pinned.
     var gpCertFingerprint: String? {
         guard let cert = serverCert, !cert.isEmpty else { return nil }
-        let hex = SHA256.hash(data: cert).map { String(format: "%02X", $0) }
-        return stride(from: 0, to: hex.count, by: 2).map {
-            hex[$0] + (hex.indices.contains($0 + 1) ? hex[$0 + 1] : "")
-        }.joined(separator: ":")
+        let hex: [String] = SHA256.hash(data: cert).map { (byte: UInt8) -> String in
+            String(format: "%02X", byte)
+        }
+        var groups: [String] = []
+        groups.reserveCapacity((hex.count + 1) / 2)
+        var index: Int = 0
+        while index < hex.count {
+            var group: String = hex[index]
+            if index + 1 < hex.count {
+                group += hex[index + 1]
+            }
+            groups.append(group)
+            index += 2
+        }
+        return groups.joined(separator: ":")
     }
 
     var gpIsLocalConnection: Bool {
