@@ -11,6 +11,7 @@
 NS_ASSUME_NONNULL_BEGIN
 
 @interface RelativeTouchHandler : UIResponder
+- (void)gpSetStreamWidth:(int)width height:(int)height; // Audit IN-10
 
 -(id)initWithView:(StreamView*)view;
 // Review-13 A6: invalidate the drag timer + release a live drag.

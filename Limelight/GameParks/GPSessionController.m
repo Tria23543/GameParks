@@ -256,6 +256,7 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
     _clientCert = [CryptoManager readCertFromFile];
 
     _opQueue = [[NSOperationQueue alloc] init];
+    _opQueue.maxConcurrentOperationCount = 4; // Audit M17
 
     [self seedSettingsIfNeeded];
     [self migrateOscToAutoIfNeeded];
@@ -1322,12 +1323,13 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
         // GP: publish only on a real change. Discovery polls every
         // couple of seconds; notifying unconditionally would rebuild
         // the screens constantly and eat touches mid-tap.
-        if ([[self hostsSignature:sorted] isEqualToString:[self hostsSignature:self->_hosts]]) {
+        NSString *gpSortedSignature = [self hostsSignature:sorted];
+        if ([gpSortedSignature isEqualToString:[self hostsSignature:self->_hosts]]) {
             return;
         }
         self->_hosts = sorted;
         [self reresolveSelection];
-        [self postHostsChanged];
+        [self postHostsChangedWithSignature:gpSortedSignature]; // Audit M11
     });
 }
 
@@ -1853,7 +1855,7 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
                     [self postHostsChanged];
                     return;
                 }
-                host.state = StateOffline;
+                @synchronized (host) { host.state = StateOffline; } // Audit M3
                 if (userInitiated) {
                     [self postHostInfoError:host
                                     message:identityMismatch
@@ -1902,13 +1904,17 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
             // address needs no recording here: activation
             // already probed host.activeAddress.
             Log(LOG_W, @"Unauthenticated serverinfo for known paired host %@; signalling re-pair only", host.uuid);
-            host.pairState = PairStateUnpaired;
+            @synchronized (host) { host.pairState = PairStateUnpaired; }
         } else {
             // Authenticated pinned-HTTPS answer, or a
             // certless/unpaired host's HTTP answer (first
             // pairing): update the host object with this
             // data.
-            [serverInfoResp populateHost:host];
+            // Audit M3: background mutation serialised
+            // against main-thread signature/UI reads.
+            @synchronized (host) {
+                [serverInfoResp populateHost:host];
+            }
         }
         // GP v2.6 (B-07): populateHost: never assigns state — but a
         // successful server-info round trip IS proof the PC is
@@ -1916,7 +1922,7 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
         // only other Online writer is the discovery worker; the
         // app-list failure path writing StateOffline is what used
         // to strand a reachable host behind the A-12 gate.)
-        host.state = StateOnline;
+        @synchronized (host) { host.state = StateOnline; } // Audit M3
         [self gpMarkOnlineProofForHost:host]; // Round-31
 
         NSInteger elapsedMs = MAX((NSInteger)(-[successfulRequestStart timeIntervalSinceNow] * 1000), 1);
@@ -3385,6 +3391,31 @@ launchGeneration:(NSNumber *)launchGeneration
         return;
     }
     NSUInteger gpGeneration = _gpLaunchGeneration;
+    // Audit H2: assert a background task at End Stream time
+    // so locking/backgrounding the phone inside the 1 s
+    // delay (or mid-quit HTTP) cannot suspend the app before
+    // the quit is sent and leave the host session running.
+    // Ended exactly once — on supersede, on no host/app
+    // match, in the quit completion, or by the expiration
+    // handler if iOS runs out of patience first.
+    NSObject *gpBgLock = [[NSObject alloc] init];
+    __block UIBackgroundTaskIdentifier gpBgTask = UIBackgroundTaskInvalid;
+    void (^gpEndBgTask)(void) = ^{
+        UIBackgroundTaskIdentifier task;
+        @synchronized (gpBgLock) {
+            task = gpBgTask;
+            gpBgTask = UIBackgroundTaskInvalid;
+        }
+        if (task != UIBackgroundTaskInvalid) {
+            [[UIApplication sharedApplication] endBackgroundTask:task];
+        }
+    };
+    gpBgTask = [[UIApplication sharedApplication]
+        beginBackgroundTaskWithName:@"End stream quit"
+                  expirationHandler:^{
+                      Log(LOG_W, @"GameParks: end-stream quit background time expired");
+                      gpEndBgTask();
+                  }];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
                    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         // A new stream starting within the beat means the user
@@ -3392,16 +3423,21 @@ launchGeneration:(NSNumber *)launchGeneration
         // generation covers a launch still in Connecting, before
         // noteStreamStarted sets _streamActive (Review-3 B4).
         if (self->_streamActive || self->_gpLaunchGeneration != gpGeneration) {
+            gpEndBgTask();
             return;
         }
-        [self gpEndSessionForConfigNow:config generation:gpGeneration];
+        [self gpEndSessionForConfigNow:config
+                            generation:gpGeneration
+                     endBackgroundTask:gpEndBgTask];
     });
 }
 
 /// Resolve the config's host/app (the restart lookup's rules) and
 /// send the quit. Runs on a background queue; quitApp: does its
 /// own HTTP there and calls back on the main queue.
-- (void)gpEndSessionForConfigNow:(StreamConfiguration *)config generation:(NSUInteger)generation {
+- (void)gpEndSessionForConfigNow:(StreamConfiguration *)config
+                      generation:(NSUInteger)generation
+               endBackgroundTask:(void (^)(void))endBackgroundTask {
     for (TemporaryHost *host in self.hosts) {
         if (host.serverCert == nil || ![host.serverCert isEqual:config.serverCert]) {
             continue;
@@ -3428,12 +3464,28 @@ launchGeneration:(NSNumber *)launchGeneration
                                dispatch_get_main_queue(), ^{
                     [self->_discMan repollHostIfNotPaused:hostToRepoll];
                 });
+                // Audit H2: the quit has completed (or been
+                // superseded inside quitApp:); release the
+                // background task asserted at End Stream.
+                // The repoll above is discovery, not quit
+                // protection, so it does not hold the task.
+                if (endBackgroundTask != nil) {
+                    endBackgroundTask();
+                }
             }];
             return;
         }
         // The cert matched but the app is not in this host's list:
         // no other host can be the right one.
+        if (endBackgroundTask != nil) {
+            endBackgroundTask();
+        }
         return;
+    }
+    // No host matched the config's certificate: no quit
+    // will be sent, so release the background task.
+    if (endBackgroundTask != nil) {
+        endBackgroundTask();
     }
 }
 
@@ -3638,10 +3690,17 @@ launchGeneration:(NSNumber *)launchGeneration
     streamConfig.optimizeGameSettings = streamSettings.optimizeGames;
     streamConfig.playAudioOnPC = streamSettings.playAudioOnPC;
     streamConfig.useFramePacing = streamSettings.useFramePacing;
-    streamConfig.swapABXYButtons = streamSettings.swapABXYButtons;
+    // Audit IN-23/IN-35: per-game swap/multi win over the
+    // globals here, BEFORE the gamepad mask is computed,
+    // so the mask reflects the resolved stream state.
+    NSNumber *perGameSwap = perGame[@"swapABXY"];
+    NSNumber *perGameMulti = perGame[@"multiController"];
+    streamConfig.swapABXYButtons = perGameSwap != nil
+        ? perGameSwap.boolValue : streamSettings.swapABXYButtons;
 
     // multiController must be set before calling getConnectedGamepadMask
-    streamConfig.multiController = streamSettings.multiController;
+    streamConfig.multiController = perGameMulti != nil
+        ? perGameMulti.boolValue : streamSettings.multiController;
     streamConfig.gamepadMask = [ControllerSupport getConnectedGamepadMask:streamConfig];
 
     // Probe for supported channel configurations
@@ -3710,12 +3769,17 @@ launchGeneration:(NSNumber *)launchGeneration
 }
 
 - (void)noteStreamStarted {
+    // Audit L7: session state is main-confined by design;
+    // every caller is a UI/navigation path.
+    NSAssert([NSThread isMainThread], @"GPSessionController is main-confined");
     _gpLaunchGeneration += 1;
     _streamActive = YES;
-    // Upstream's front-end disappears when the stream is pushed,
-    // which stops its discovery. Mirror that here.
     [_discMan stopDiscovery];
     [self cancelScanSynchronously];
+    // Audit M8: box-art retrieval/decode stand down and
+    // the decoded cache sheds for the stream.
+    [_assetManager stopRetrieving];
+    [GPGroupCBridge suspendBoxArtForStream];
 }
 
 - (void)noteStreamEnded {
@@ -3737,9 +3801,11 @@ launchGeneration:(NSNumber *)launchGeneration
                             @"GPActiveStreamOpacity",
                             @"GPActiveStreamSize",
                             @"GPActiveStreamPositions",
+                            @"GPActiveStreamOscLevel",
                             @"GPActiveStreamTouchAbsolute"]) {
         [gpDefaults removeObjectForKey:key];
     }
+    [GPGroupCBridge resumeBoxArtAfterStream]; // Audit M8
     if (_pairingInProgress) {
         return;
     }
@@ -4000,6 +4066,7 @@ launchGeneration:(NSNumber *)launchGeneration
 - (NSString *)hostsSignature:(NSArray<TemporaryHost *> *)hosts {
     NSMutableString *signature = [NSMutableString string];
     for (TemporaryHost *host in hosts) {
+      @synchronized (host) { // Audit M3: vs background populate
         // GP v2.5 (A-09): every rendered/launch-relevant field —
         // codec support, HTTPS port, MAC, addresses, a hash of the
         // server cert, and the app list's CONTENTS (id+name+HDR per
@@ -4033,6 +4100,7 @@ launchGeneration:(NSNumber *)launchGeneration
          host.mac ?: @"", host.address ?: @"", host.localAddress ?: @"", host.externalAddress ?: @"",
          host.ipv6Address ?: @"", host.activeAddress ?: @"",
          (unsigned long)certHash, appsSignature];
+      } // @synchronized (host)
     }
     return signature;
 }
@@ -4050,7 +4118,7 @@ launchGeneration:(NSNumber *)launchGeneration
         _gpLastHostsSignature = [self hostsSignature:_hosts];
     }
     __weak typeof(self) weakSelf = self;
-    _gpHostsSignatureTimer = [NSTimer scheduledTimerWithTimeInterval:2.0
+    _gpHostsSignatureTimer = [NSTimer scheduledTimerWithTimeInterval:4.0 // Audit M11/L1
                                                              repeats:YES
                                                                block:^(NSTimer *timer) {
         GPSessionController *strongSelf = weakSelf;
@@ -4061,9 +4129,11 @@ launchGeneration:(NSNumber *)launchGeneration
         }
         NSString *signature = [strongSelf hostsSignature:strongSelf->_hosts];
         if (![signature isEqualToString:strongSelf->_gpLastHostsSignature]) {
-            [strongSelf postHostsChanged];
+            // Audit M11: reuse the fingerprint just computed.
+            [strongSelf postHostsChangedWithSignature:signature];
         }
     }];
+    _gpHostsSignatureTimer.tolerance = 0.5; // Audit L1
 }
 
 - (void)gpStopHostsSignaturePoll {
@@ -4072,9 +4142,13 @@ launchGeneration:(NSNumber *)launchGeneration
 }
 
 - (void)postHostsChanged {
+    [self postHostsChangedWithSignature:nil];
+}
+
+- (void)postHostsChangedWithSignature:(NSString *)signature {
     // Review-4 B-M1: every post refreshes the poll's baseline,
     // so the poll only fires for mutations nobody posted about.
-    _gpLastHostsSignature = [self hostsSignature:_hosts];
+    _gpLastHostsSignature = signature ?: [self hostsSignature:_hosts];
     [self gpPublishHostShortcuts]; // Review-14 B-F4
     [[NSNotificationCenter defaultCenter] postNotificationName:GPHostsChangedNotification object:self];
 }

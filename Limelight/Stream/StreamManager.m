@@ -17,10 +17,15 @@
 #import "HttpRequest.h"
 #import "IdManager.h"
 
+#import <UIKit/UIKit.h>
+
 #include <Limelight.h>
 
 @interface StreamManager ()
 - (void) gpQuitAppAfterStoppedLaunch:(HttpManager*)hMan; // Review-11 B-L10
+- (void) gpMain;
+- (void) gpBeginQuitBackgroundTaskIfNeeded; // Audit H2
+- (void) gpEndQuitBackgroundTask; // Audit H2
 @end
 
 @implementation StreamManager {
@@ -42,6 +47,16 @@
     // Review-11 B-L10: quit the app if a launch/resume that
     // was in flight at stop time then succeeds.
     BOOL _gpQuitOnLaunchSuccess;
+    // Audit H2: background task asserted at End Stream
+    // (stopStreamAndQuitApp) while a launch is still in
+    // flight, so locking the phone cannot suspend the app
+    // before the stopped-launch quit is sent. Ended when
+    // that quit completes, when main finishes with no quit
+    // still to come, on expiration, or in dealloc.
+    UIBackgroundTaskIdentifier _gpQuitBgTask;
+    BOOL _gpLaunchSucceeded;
+    BOOL _gpMainFinished;
+    BOOL _gpStoppedLaunchQuitDone;
 }
 
 - (BOOL)gpIsStopped {
@@ -63,10 +78,79 @@
     _callbacks = callbacks;
     _config.riKey = [Utils randomBytes:16];
     _config.riKeyId = arc4random();
+    _gpQuitBgTask = UIBackgroundTaskInvalid;
     return self;
 }
 
+// Audit H2: see _gpQuitBgTask. The decision and the begin
+// are atomic against the main-queue connection creation in
+// gpMain (same @synchronized(self)): once a connection
+// exists the stopped-launch quit will never run, so no
+// task is asserted for an ordinary mid-stream End Stream
+// (the end-session quit carries its own task). Likewise
+// no task once the quit has run, or once main finished
+// without a successful launch for it to quit.
+- (void) gpBeginQuitBackgroundTaskIfNeeded
+{
+    @synchronized (self) {
+        if (_gpQuitBgTask != UIBackgroundTaskInvalid
+            || _connection != nil
+            || _gpStoppedLaunchQuitDone
+            || (_gpMainFinished && !_gpLaunchSucceeded)) {
+            return;
+        }
+        __weak StreamManager *weakSelf = self;
+        _gpQuitBgTask = [[UIApplication sharedApplication]
+            beginBackgroundTaskWithName:@"Stopped-launch quit"
+                      expirationHandler:^{
+                          Log(LOG_W, @"GameParks: stopped-launch quit background time expired");
+                          [weakSelf gpEndQuitBackgroundTask];
+                      }];
+    }
+}
+
+- (void) gpEndQuitBackgroundTask
+{
+    UIBackgroundTaskIdentifier task;
+    @synchronized (self) {
+        task = _gpQuitBgTask;
+        _gpQuitBgTask = UIBackgroundTaskInvalid;
+    }
+    if (task != UIBackgroundTaskInvalid) {
+        [[UIApplication sharedApplication] endBackgroundTask:task];
+    }
+}
+
+- (void) dealloc
+{
+    // Audit H2 backstop: never leave an asserted task
+    // un-ended (iOS terminates the app at expiration).
+    [self gpEndQuitBackgroundTask];
+}
+
 - (void)main {
+    [self gpMain];
+    BOOL gpEndTask;
+    @synchronized (self) {
+        _gpMainFinished = YES;
+        // Keep the task only while a stopped-launch quit is
+        // still to come: launch succeeded, no connection was
+        // created, and End Stream already landed — the
+        // main-queue block gpMain dispatched will send the
+        // quit and end the task. If End Stream has not
+        // landed yet, stopStreamAndQuitApp asserts a task
+        // then; every other finish (failure, stopped before
+        // launch, connection created) releases it here.
+        gpEndTask = !(_gpStopped && _gpQuitOnLaunchSuccess
+                      && _gpLaunchSucceeded && _connection == nil
+                      && !_gpStoppedLaunchQuitDone);
+    }
+    if (gpEndTask) {
+        [self gpEndQuitBackgroundTask];
+    }
+}
+
+- (void)gpMain {
     if ([self gpIsStopped]) {
         return;
     }
@@ -163,6 +247,9 @@
     
     // Populate RTSP session URL from launch/resume response
     _config.rtspSessionUrl = sessionUrl;
+    @synchronized (self) {
+        _gpLaunchSucceeded = YES; // Audit H2
+    }
 
     // Review-11 B-L10: End Stream landed while the launch/
     // resume HTTP was in flight and it has now succeeded —
@@ -234,7 +321,18 @@
 {
     @synchronized (self) {
         _gpQuitOnLaunchSuccess = YES;
+        // Audit H2: mark stopped in the same atomic step,
+        // so the main-queue connection creation cannot slip
+        // between the quit flag and the task assertion
+        // below; stopStream then terminates as before.
+        _gpStopped = YES;
     }
+    // Audit H2: assert background-task protection now, at
+    // End Stream time, while the launch may still be in
+    // flight — beginning it only when the quit is reached
+    // leaves a window where locking the phone suspends
+    // the app before the quit is ever sent.
+    [self gpBeginQuitBackgroundTaskIfNeeded];
     [self stopStream];
 }
 
@@ -243,15 +341,27 @@
 // (the manager's operation thread or a global queue).
 - (void) gpQuitAppAfterStoppedLaunch:(HttpManager*)hMan
 {
-    if (_gpQuitGuardBlock != nil && !_gpQuitGuardBlock()) {
-        Log(LOG_I, @"GameParks: stopped-launch quit superseded by a relaunch; not quitting");
-        return;
+    // Audit H2: normally already asserted at End Stream;
+    // begin here too in case that assertion was released
+    // by main finishing first. Released in @finally on
+    // every exit, including the superseded return.
+    [self gpBeginQuitBackgroundTaskIfNeeded];
+    @try {
+        if (_gpQuitGuardBlock != nil && !_gpQuitGuardBlock()) {
+            Log(LOG_I, @"GameParks: stopped-launch quit superseded by a relaunch; not quitting");
+            return;
+        }
+        Log(LOG_I, @"GameParks: launch succeeded after End Stream; quitting the app on the host");
+        HttpResponse* quitResp = [[HttpResponse alloc] init];
+        [hMan executeRequestSynchronously:[HttpRequest requestForResponse:quitResp
+                                                           withUrlRequest:[hMan newQuitAppRequest]]];
+        Log(LOG_I, @"GameParks: stopped-launch quit %@", [quitResp isStatusOk] ? @"succeeded" : @"did not complete");
+    } @finally {
+        @synchronized (self) {
+            _gpStoppedLaunchQuitDone = YES;
+        }
+        [self gpEndQuitBackgroundTask];
     }
-    Log(LOG_I, @"GameParks: launch succeeded after End Stream; quitting the app on the host");
-    HttpResponse* quitResp = [[HttpResponse alloc] init];
-    [hMan executeRequestSynchronously:[HttpRequest requestForResponse:quitResp
-                                                       withUrlRequest:[hMan newQuitAppRequest]]];
-    Log(LOG_I, @"GameParks: stopped-launch quit %@", [quitResp isStatusOk] ? @"succeeded" : @"did not complete");
 }
 
 - (BOOL) launchApp:(HttpManager*)hMan receiveSessionUrl:(NSString**)sessionUrl {
@@ -344,7 +454,8 @@
     
     // FPS — the frames-per-second figure this overlay has always
     // shown; integral values render without a fraction.
-    float fps = stats.totalFrames / interval;
+    // Audit M16: fps is frames received, not received+dropped.
+    float fps = stats.receivedFrames / interval;
     if (fabsf(fps - roundf(fps)) < 0.05f) {
         [items addObject:[NSString stringWithFormat:@"FPS: %.0f", fps]];
     }
@@ -449,7 +560,7 @@
         float interval = stats.endTime - stats.startTime;
         if (interval > 0 && stats.totalFrames > 0) {
             if (fps != NULL) {
-                *fps = stats.totalFrames / interval;
+                *fps = stats.receivedFrames / interval; // Audit M16
             }
             haveSample = YES;
         }

@@ -23,6 +23,9 @@
 - (NSArray<CALayer*>*)gpAllControlLayers;
 - (BOOL)gpFrosted;
 - (void)gpApplyPositionOffsets; // v2.60 position editor
+- (void)gpTouchTrigger:(UITouch*)touch side:(int)side value:(int)value; // Audit IN-14
+- (void)gpClearTouchTrigger:(UITouch*)touch;
+- (int)gpAnalogTriggerValueForTouch:(UITouch*)touch layer:(CALayer*)layer;
 @end
 
 #define UPDATE_BUTTON(x, y) (buttonFlags = \
@@ -159,7 +162,20 @@ static float D_PAD_CENTER_Y;
 
 static const float DEAD_ZONE_PADDING = 15;
 
-static const double STICK_CLICK_RATE = 100;
+// Audit IN-03 (accepted, documented): centres/sizes below are
+// file-static, shared by the live controls and the standalone
+// editor preview. The two are never on screen together (the
+// preview is a modal/settings surface; the in-stream editor
+// drives the live instance), and every show/refresh/layout
+// change recomputes all geometry in updateControls before any
+// hit-test reads it, so a stale preview geometry cannot reach
+// live input. Moving ~30 globals to ivars would touch every
+// draw/hit-test path for no reachable gain; gpApplySizeTransforms
+// additionally re-derives the stick size from artwork when the
+// sticks have not been drawn yet (Simple/Off size change).
+// Audit IN-13: 250 ms double-tap window (was 100 ms, too tight
+// to hit deliberately); arming is tap-only, see handleTouchUp.
+static const double STICK_CLICK_RATE = 250;
 static const float STICK_DEAD_ZONE = .1;
 static float STICK_INNER_SIZE;
 static float STICK_OUTER_SIZE;
@@ -271,6 +287,13 @@ static float L3_Y;
 }
 
 - (void) setLevel:(OnScreenControlsLevel)level {
+    // Audit IN-19: an unknown/corrupt level is Off, never a
+    // stale visible layout. Auto variants 4-6 are internal
+    // and valid here.
+    if (level < OnScreenControlsLevelOff
+        || level > OnScreenControlsLevelAutoGCExtendedGamepadWithStickButtons) {
+        level = OnScreenControlsLevelOff;
+    }
     // Review-9 A-L5: re-applying the current level rebuilt the
     // controls and reset held input for no change.
     if (level == _level) {
@@ -382,7 +405,7 @@ static float L3_Y;
 // arrangement (0, the default) and the Xbox arrangement (1).
 // Redraws in place when the controls are on screen.
 - (void) setControllerLayout:(NSInteger)layout {
-    _controllerLayout = layout;
+    _controllerLayout = MIN(MAX(layout, 0), 1); // Audit IN-19
 
     // Only update controls if we're showing, otherwise
     // show will do it for us.
@@ -470,7 +493,8 @@ static float L3_Y;
         if (r3Set) aggregate |= RS_CLK_FLAG;
         BOOL leftTrigger = NO, rightTrigger = NO;
         for (NSNumber* side in [_gpTouchTriggers allValues]) {
-            if ([side intValue] == 0) leftTrigger = YES; else rightTrigger = YES;
+            // Audit IN-14: value encodes side*256+value.
+            if ([side intValue] / 256 == 0) leftTrigger = YES; else rightTrigger = YES;
         }
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
@@ -593,6 +617,17 @@ static float L3_Y;
 
 - (void) gpApplySizeTransforms {
     float scale = [self gpEffectiveSizeScale];
+    if (_gpStickOuterBase <= 0) {
+        // Audit IN-03: size changed while sticks were hidden
+        // (Simple/Off) before any drawSticks set the base —
+        // derive it from the artwork instead of leaving a
+        // stale radius from another instance/layout.
+        UIImage* gpOuter = [UIImage imageNamed:
+            [self gpFrosted] ? @"GpFrostStickOuter" : @"StickOuter"];
+        if (gpOuter != nil) {
+            _gpStickOuterBase = gpOuter.size.width;
+        }
+    }
     if (_gpStickOuterBase > 0) {
         STICK_OUTER_SIZE = _gpStickOuterBase * scale;
     }
@@ -908,7 +943,15 @@ static float L3_Y;
             }
             break;
         default:
+            // Audit IN-19: unknown level hides everything
+            // rather than leaving the previous layers up.
             Log(LOG_W, @"Unknown on-screen controls level: %d", (int)_level);
+            [self hideButtons];
+            [self hideBumpers];
+            [self hideTriggers];
+            [self hideStartSelect];
+            [self hideSticks];
+            [self hideL3R3];
             break;
     }
     // v2.60: saved/editor position offsets shift centres +
@@ -1456,13 +1499,20 @@ static float L3_Y;
     if (aggregate != 0) {
         [_controllerSupport setButtonFlag:_controller flags:aggregate];
     }
-    BOOL leftTrigger = NO, rightTrigger = NO;
-    for (NSNumber *side in [_gpTouchTriggers allValues]) {
-        if ([side intValue] == 0) leftTrigger = YES; else rightTrigger = YES;
+    // Audit IN-14: per-touch trigger values (side*256+value);
+    // binary mode stores 255 exactly as shipped, analog mode
+    // stores the slide-derived value. Max wins per side.
+    int leftValue = 0, rightValue = 0;
+    for (NSNumber *encoded in [_gpTouchTriggers allValues]) {
+        int side = [encoded intValue] / 256;
+        int value = [encoded intValue] % 256;
+        if (side == 0) leftValue = MAX(leftValue, value);
+        else rightValue = MAX(rightValue, value);
     }
+    BOOL leftTrigger = leftValue > 0, rightTrigger = rightValue > 0;
     [_controllerSupport updateTriggers:_controller
-                                  left:leftTrigger ? 0xFF : 0
-                                 right:rightTrigger ? 0xFF : 0];
+                                  left:(unsigned char)leftValue
+                                 right:(unsigned char)rightValue];
     // Review-20 A4: dimming derives from the same aggregate
     // as the flags. Per-touch gpSetPressed: undimmed a
     // button when one of two holding fingers lifted (the
@@ -1506,9 +1556,32 @@ static float L3_Y;
     [self gpRecomputeButtonFlags];
 }
 - (void)gpTouchTrigger:(UITouch *)touch side:(int)side {
+    [self gpTouchTrigger:touch side:side value:0xFF];
+}
+// Audit IN-14: analog trigger value for one touch.
+- (void)gpTouchTrigger:(UITouch *)touch side:(int)side value:(int)value {
     NSValue *key = [NSValue valueWithPointer:(__bridge const void *)touch];
-    _gpTouchTriggers[key] = @(side);
+    _gpTouchTriggers[key] = @(side * 256 + MIN(MAX(value, 0), 255));
     [self gpRecomputeButtonFlags];
+}
+- (void)gpClearTouchTrigger:(UITouch *)touch {
+    NSValue *key = [NSValue valueWithPointer:(__bridge const void *)touch];
+    [_gpTouchTriggers removeObjectForKey:key];
+    [self gpRecomputeButtonFlags];
+}
+// Audit IN-14: analog value from finger height on the trigger:
+// centre of the pill is mid-travel, sliding up presses harder,
+// down eases off. Only used when GPAnalogTriggers is on;
+// otherwise triggers stay binary 0/255 exactly as shipped.
+- (int)gpAnalogTriggerValueForTouch:(UITouch *)touch layer:(CALayer *)layer {
+    if (![[NSUserDefaults standardUserDefaults] boolForKey:@"GPAnalogTriggers"]) {
+        return 0xFF;
+    }
+    CGPoint loc = [touch locationInView:_view];
+    float centreY = CGRectGetMidY(layer.frame);
+    float travel = MAX(layer.frame.size.height, 40.0f);
+    float fraction = 0.5f + (centreY - loc.y) / travel;
+    return (int)lroundf(MIN(MAX(fraction, 0.15f), 1.0f) * 255.0f);
 }
 
 - (void) gpPulseStickClick:(BOOL)left {
@@ -1702,6 +1775,18 @@ static float L3_Y;
     if (!_visible) {
         return NO;
     }
+    // Audit IN-37: the guide button now sends Special/Home
+    // (it was decorative and swallowed the tap). It claims
+    // no slot: flag rides this touch, lift clears it via
+    // the dead-touch path below.
+    if (_frostGuide.superlayer != nil
+        && [_frostGuide.presentationLayer hitTest:loc] != nil) {
+        [self gpTouchFlag:touch flag:SPECIAL_FLAG];
+        if (![_deadTouches containsObject:touch]) {
+            [_deadTouches addObject:touch];
+        }
+        return YES;
+    }
     if (_frostAbxyBg.superlayer != nil &&
         hypotf(loc.x - BUTTON_CENTER_X, loc.y - BUTTON_CENTER_Y) < 76 * [self gpEffectiveSizeScale]) {
         CALayer* layer = [self gpNearestLayer:@[_aButton, _bButton, _xButton, _yButton] point:loc];
@@ -1760,13 +1845,13 @@ static float L3_Y;
             gpSensitivity = (float)(MIN(MAX(gpSensPercent, 50.0), 150.0) / 100.0);
         }
     }
-    // Audit R-09: once either slider is opted into, the
-    // range past the dead zone rescales to 0..1 so output
-    // is continuous at the edge. Both unset keeps the
-    // shipped response bit for bit.
-    BOOL gpStickTuned =
-        [gpStickDefaults objectForKey:@"GPControllerDeadZone"] != nil
-        || [gpStickDefaults objectForKey:@"GPControllerSensitivity"] != nil;
+    // Audit IN-04: response curve (0 linear shipped, 1 soft
+    // centre, 2 aggressive) + invert-Y, both opt-in.
+    // (R-09's tuned-only rescale is subsumed by IN-12's
+    // radial rescale below.)
+    NSInteger gpCurve = MIN(MAX([gpStickDefaults integerForKey:@"GPStickCurve"], 0), 2);
+    float gpCurveExponent = gpCurve == 1 ? 1.35f : (gpCurve == 2 ? 0.75f : 1.0f);
+    BOOL gpInvertY = [gpStickDefaults boolForKey:@"GPInvertStickY"];
 
     for (UITouch* touch in touches) {
         CGPoint touchLocation = [touch locationInView:_view];
@@ -1786,20 +1871,22 @@ static float L3_Y;
             float xStickVal = (xLoc - LS_CENTER_X) / (lsMaxX - LS_CENTER_X);
             float yStickVal = (yLoc - LS_CENTER_Y) / (lsMaxY - LS_CENTER_Y);
             
-            if (fabsf(xStickVal) < gpDeadZone) xStickVal = 0;
-            else if (gpStickTuned && gpDeadZone < 1.0f) {
-                xStickVal = (xStickVal > 0 ? 1.0f : -1.0f)
-                    * (fabsf(xStickVal) - gpDeadZone)
-                    / (1.0f - gpDeadZone);
+            // Audit R-09/IN-12: radial dead zone with
+            // rescaling — output continuous at the edge,
+            // no 0 -> dead-zone jump, diagonals keep
+            // their angle; curve/invert (IN-04) apply.
+            float lsRawMagnitude = hypotf(xStickVal, yStickVal);
+            if (lsRawMagnitude < gpDeadZone || lsRawMagnitude == 0) {
+                xStickVal = 0; yStickVal = 0;
+            } else {
+                float scaled = (lsRawMagnitude - gpDeadZone)
+                    / MAX(1.0f - gpDeadZone, 0.01f);
+                scaled = powf(MIN(scaled, 1.0f), gpCurveExponent)
+                    * gpSensitivity;
+                xStickVal = xStickVal / lsRawMagnitude * scaled;
+                yStickVal = yStickVal / lsRawMagnitude * scaled;
             }
-            if (fabsf(yStickVal) < gpDeadZone) yStickVal = 0;
-            else if (gpStickTuned && gpDeadZone < 1.0f) {
-                yStickVal = (yStickVal > 0 ? 1.0f : -1.0f)
-                    * (fabsf(yStickVal) - gpDeadZone)
-                    / (1.0f - gpDeadZone);
-            }
-            xStickVal *= gpSensitivity; // Safe-B (1.0 = shipped)
-            yStickVal *= gpSensitivity;
+            if (gpInvertY) yStickVal = -yStickVal;
             // Review-27: unit clamp — the box clamp above
             // lets a corner reach magnitude sqrt(2), past a
             // real stick's gate; scale the vector to 1.
@@ -1826,20 +1913,22 @@ static float L3_Y;
             float xStickVal = (xLoc - RS_CENTER_X) / (rsMaxX - RS_CENTER_X);
             float yStickVal = (yLoc - RS_CENTER_Y) / (rsMaxY - RS_CENTER_Y);
             
-            if (fabsf(xStickVal) < gpDeadZone) xStickVal = 0;
-            else if (gpStickTuned && gpDeadZone < 1.0f) {
-                xStickVal = (xStickVal > 0 ? 1.0f : -1.0f)
-                    * (fabsf(xStickVal) - gpDeadZone)
-                    / (1.0f - gpDeadZone);
+            // Audit R-09/IN-12: radial dead zone with
+            // rescaling — output continuous at the edge,
+            // no 0 -> dead-zone jump, diagonals keep
+            // their angle; curve/invert (IN-04) apply.
+            float rsRawMagnitude = hypotf(xStickVal, yStickVal);
+            if (rsRawMagnitude < gpDeadZone || rsRawMagnitude == 0) {
+                xStickVal = 0; yStickVal = 0;
+            } else {
+                float scaled = (rsRawMagnitude - gpDeadZone)
+                    / MAX(1.0f - gpDeadZone, 0.01f);
+                scaled = powf(MIN(scaled, 1.0f), gpCurveExponent)
+                    * gpSensitivity;
+                xStickVal = xStickVal / rsRawMagnitude * scaled;
+                yStickVal = yStickVal / rsRawMagnitude * scaled;
             }
-            if (fabsf(yStickVal) < gpDeadZone) yStickVal = 0;
-            else if (gpStickTuned && gpDeadZone < 1.0f) {
-                yStickVal = (yStickVal > 0 ? 1.0f : -1.0f)
-                    * (fabsf(yStickVal) - gpDeadZone)
-                    / (1.0f - gpDeadZone);
-            }
-            xStickVal *= gpSensitivity; // Safe-B (1.0 = shipped)
-            yStickVal *= gpSensitivity;
+            if (gpInvertY) yStickVal = -yStickVal;
             float rsMagnitude = hypotf(xStickVal, yStickVal); // Review-27: see left stick
             if (rsMagnitude > 1.0f) {
                 xStickVal /= rsMagnitude;
@@ -1900,17 +1989,37 @@ static float L3_Y;
             [self gpTouchFlag:touch flag:gpFlag];
             updated = true;
             buttonTouch = true;
-        } else if (touch == _startTouch) {
+        } else if (touch == _startTouch || touch == _selectTouch
+                   || touch == _l1Touch || touch == _r1Touch) {
+            // Audit IN-06: sliding off releases, sliding back
+            // re-engages — same rule ABXY/D-pad already had.
+            // A slipped finger no longer leaves sprint/aim held.
+            CALayer* layer = touch == _startTouch ? _startButton
+                : touch == _selectTouch ? _selectButton
+                : touch == _l1Touch ? _l1Button : _r1Button;
+            int flag = touch == _startTouch ? PLAY_FLAG
+                : touch == _selectTouch ? BACK_FLAG
+                : touch == _l1Touch ? LB_FLAG : RB_FLAG;
+            BOOL on = layer.superlayer != nil
+                && [layer.presentationLayer hitTest:touchLocation] != nil;
+            [self gpTouchFlag:touch flag:on ? flag : 0];
+            [self gpSetPressed:layer pressed:on];
+            updated = true;
             buttonTouch = true;
-        } else if (touch == _selectTouch) {
-            buttonTouch = true;
-        } else if (touch == _l1Touch) {
-            buttonTouch = true;
-        } else if (touch == _r1Touch) {
-            buttonTouch = true;
-        } else if (touch == _l2Touch) {
-            buttonTouch = true;
-        } else if (touch == _r2Touch) {
+        } else if (touch == _l2Touch || touch == _r2Touch) {
+            CALayer* layer = touch == _l2Touch ? _l2Button : _r2Button;
+            BOOL on = layer.superlayer != nil
+                && [layer.presentationLayer hitTest:touchLocation] != nil;
+            if (on) {
+                [self gpTouchTrigger:touch
+                                side:touch == _l2Touch ? 0 : 1
+                               value:[self gpAnalogTriggerValueForTouch:touch
+                                                                  layer:layer]];
+            } else {
+                [self gpClearTouchTrigger:touch];
+            }
+            [self gpSetPressed:layer pressed:on];
+            updated = true;
             buttonTouch = true;
         } else if (touch == _l3Touch) {
             buttonTouch = true;
@@ -2022,32 +2131,61 @@ static float L3_Y;
             [self gpClaimSlot:&_r1Touch touch:touch];
             touchUpdated = true;
         } else if (_l2Button.superlayer != nil && [_l2Button.presentationLayer hitTest:touchLocation]) {
-            [self gpTouchTrigger:touch side:0];
+            [self gpTouchTrigger:touch side:0
+                           value:[self gpAnalogTriggerValueForTouch:touch layer:_l2Button]];
             [self gpSetPressed:_l2Button pressed:YES];
             [self gpClaimSlot:&_l2Touch touch:touch];
             touchUpdated = true;
         } else if (_r2Button.superlayer != nil && [_r2Button.presentationLayer hitTest:touchLocation]) {
-            [self gpTouchTrigger:touch side:1];
+            [self gpTouchTrigger:touch side:1
+                           value:[self gpAnalogTriggerValueForTouch:touch layer:_r2Button]];
             [self gpSetPressed:_r2Button pressed:YES];
             [self gpClaimSlot:&_r2Touch touch:touch];
             touchUpdated = true;
         } else if (_l3Button.superlayer != nil && [_l3Button.presentationLayer hitTest:touchLocation]) {
-            l3Set = !l3Set;
-            _l3Button.borderWidth = l3Set ? 2.0f : 0.0f;
-            [self gpRecomputeButtonFlags]; // Review-14 A-F7 latch is a source
+            // Audit IN-07: hold mode (GPStickClickMode=1) makes
+            // L3/R3 momentary press-and-hold; default keeps
+            // the shipped tap-to-latch.
+            if ([[NSUserDefaults standardUserDefaults] integerForKey:@"GPStickClickMode"] == 1) {
+                [self gpTouchFlag:touch flag:LS_CLK_FLAG];
+                _l3Button.borderWidth = 2.0f;
+            } else {
+                l3Set = !l3Set;
+                _l3Button.borderWidth = l3Set ? 2.0f : 0.0f;
+                [self gpRecomputeButtonFlags];
+            }
             [self gpClaimSlot:&_l3Touch touch:touch];
             touchUpdated = true;
         } else if (_r3Button.superlayer != nil && [_r3Button.presentationLayer hitTest:touchLocation]) {
-            r3Set = !r3Set;
-            _r3Button.borderWidth = r3Set ? 2.0f : 0.0f;
-            [self gpRecomputeButtonFlags];
+            if ([[NSUserDefaults standardUserDefaults] integerForKey:@"GPStickClickMode"] == 1) {
+                [self gpTouchFlag:touch flag:RS_CLK_FLAG];
+                _r3Button.borderWidth = 2.0f;
+            } else {
+                r3Set = !r3Set;
+                _r3Button.borderWidth = r3Set ? 2.0f : 0.0f;
+                [self gpRecomputeButtonFlags];
+            }
             [self gpClaimSlot:&_r3Touch touch:touch];
             touchUpdated = true;
         } else if (_leftStick.superlayer != nil && ([_leftStick.presentationLayer hitTest:touchLocation] ||
-                   ([self gpFrosted] && hypotf(touchLocation.x - LS_CENTER_X, touchLocation.y - LS_CENTER_Y) < STICK_OUTER_SIZE / 2))) {
+                   hypotf(touchLocation.x - LS_CENTER_X, touchLocation.y - LS_CENTER_Y) < STICK_OUTER_SIZE / 2)) {
+            // Audit IN-05: outer ring grabbable in every layout
             _lsTapStartPoint = touchLocation;
             _lsTapStartDate = [NSDate date];
             _lsTapDragged = NO;
+            // Audit IN-07 hold mode: centre press holds LS
+            // until lift (dragging off centre releases it in
+            // the moved handler via _lsTapDragged check there
+            // is not needed — the flag rides this touch and
+            // clears on lift; stick movement still works).
+            if ([self gpFrosted]
+                && [[NSUserDefaults standardUserDefaults] integerForKey:@"GPStickClickMode"] == 1
+                && hypotf(touchLocation.x - LS_CENTER_X,
+                          touchLocation.y - LS_CENTER_Y)
+                    < STICK_INNER_SIZE * 0.45f * [self gpEffectiveSizeScale]) {
+                [self gpTouchFlag:touch flag:LS_CLK_FLAG];
+                touchUpdated = true;
+            }
             if (l3TouchStart != nil && ![self gpFrosted]) {
                 // Find elapsed time and convert to milliseconds
                 // Use (-) modifier to conversion since receiver is earlier than now
@@ -2069,10 +2207,18 @@ static float L3_Y;
             // ring registers without waiting for a move.
             [self handleTouchMovedEvent:[NSSet setWithObject:touch]];
         } else if (_rightStick.superlayer != nil && ([_rightStick.presentationLayer hitTest:touchLocation] ||
-                   ([self gpFrosted] && hypotf(touchLocation.x - RS_CENTER_X, touchLocation.y - RS_CENTER_Y) < STICK_OUTER_SIZE / 2))) {
+                   hypotf(touchLocation.x - RS_CENTER_X, touchLocation.y - RS_CENTER_Y) < STICK_OUTER_SIZE / 2)) {
             _rsTapStartPoint = touchLocation;
             _rsTapStartDate = [NSDate date];
             _rsTapDragged = NO;
+            if ([self gpFrosted]
+                && [[NSUserDefaults standardUserDefaults] integerForKey:@"GPStickClickMode"] == 1
+                && hypotf(touchLocation.x - RS_CENTER_X,
+                          touchLocation.y - RS_CENTER_Y)
+                    < STICK_INNER_SIZE * 0.45f * [self gpEffectiveSizeScale]) {
+                [self gpTouchFlag:touch flag:RS_CLK_FLAG];
+                touchUpdated = true;
+            }
             if (r3TouchStart != nil && ![self gpFrosted]) {
                 // Find elapsed time and convert to milliseconds
                 // Use (-) modifier to conversion since receiver is earlier than now
@@ -2195,10 +2341,15 @@ static float L3_Y;
             [self gpClearTouch:touch]; // Review-14 A-F7 (latch survives via recompute)
             // Review-3 A7: a cancelled touch neither arms the
             // double-tap window nor pulses.
-            l3TouchStart = cancelled ? nil : [NSDate date];
-            // v2.28: quick tap near the stick centre (no drag,
-            // under 250 ms) pulses LS; a drag never fires it.
-            BOOL gpPulse = !cancelled && [self gpFrosted] && !_lsTapDragged && _lsTapStartDate != nil &&
+            // Audit IN-13: double-tap window arms only after
+            // a short, small-movement tap — a fast re-grab
+            // after a drag no longer clicks LS.
+            BOOL gpWasTap = !cancelled && !_lsTapDragged
+                && _lsTapStartDate != nil
+                && [_lsTapStartDate timeIntervalSinceNow] * -1000.0 < 250;
+            l3TouchStart = gpWasTap ? [NSDate date] : nil;
+            BOOL gpPulse = !cancelled && [self gpFrosted] && !_lsTapDragged && _lsTapStartDate != nil
+                && [[NSUserDefaults standardUserDefaults] integerForKey:@"GPStickClickMode"] != 1 &&
                 [_lsTapStartDate timeIntervalSinceNow] * -1000.0 < 250 &&
                 hypotf(_lsTapStartPoint.x - LS_CENTER_X, _lsTapStartPoint.y - LS_CENTER_Y) < STICK_INNER_SIZE * 0.45f * [self gpEffectiveSizeScale];
             _lsTapStartDate = nil;
@@ -2224,8 +2375,12 @@ static float L3_Y;
             _rightStick.position = CGPointMake(RS_CENTER_X, RS_CENTER_Y); // v2.62
             [_controllerSupport updateRightStick:_controller x:0 y:0];
             [self gpClearTouch:touch];
-            r3TouchStart = cancelled ? nil : [NSDate date];
-            BOOL gpPulse = !cancelled && [self gpFrosted] && !_rsTapDragged && _rsTapStartDate != nil &&
+            BOOL gpWasTap = !cancelled && !_rsTapDragged
+                && _rsTapStartDate != nil
+                && [_rsTapStartDate timeIntervalSinceNow] * -1000.0 < 250;
+            r3TouchStart = gpWasTap ? [NSDate date] : nil;
+            BOOL gpPulse = !cancelled && [self gpFrosted] && !_rsTapDragged && _rsTapStartDate != nil
+                && [[NSUserDefaults standardUserDefaults] integerForKey:@"GPStickClickMode"] != 1 &&
                 [_rsTapStartDate timeIntervalSinceNow] * -1000.0 < 250 &&
                 hypotf(_rsTapStartPoint.x - RS_CENTER_X, _rsTapStartPoint.y - RS_CENTER_Y) < STICK_INNER_SIZE * 0.45f * [self gpEffectiveSizeScale];
             _rsTapStartDate = nil;
@@ -2246,10 +2401,20 @@ static float L3_Y;
         }
         else if (touch == _l3Touch) {
             _l3Touch = nil;
+            if ([[NSUserDefaults standardUserDefaults] integerForKey:@"GPStickClickMode"] == 1) {
+                [self gpClearTouch:touch];
+                _l3Button.borderWidth = l3Set ? 2.0f : 0.0f;
+                updated = true;
+            }
             touched = true;
         }
         else if (touch == _r3Touch) {
             _r3Touch = nil;
+            if ([[NSUserDefaults standardUserDefaults] integerForKey:@"GPStickClickMode"] == 1) {
+                [self gpClearTouch:touch];
+                _r3Button.borderWidth = r3Set ? 2.0f : 0.0f;
+                updated = true;
+            }
             touched = true;
         }
         if ([_deadTouches containsObject:touch]) {
@@ -2516,7 +2681,7 @@ static float L3_Y;
     if (([group isEqualToString:@"back"] || [group isEqualToString:@"start"])
         && _frostGuide.superlayer != nil) {
         _frostGuide.position = CGPointMake((SELECT_X + START_X) / 2,
-                                           SELECT_Y - 4); // v2.62
+                                           (SELECT_Y + START_Y) / 2 - 4); // Audit IN-22: midpoint Y
     }
     [CATransaction commit];
 }
@@ -2571,9 +2736,26 @@ static float L3_Y;
         if (!isfinite(fx) || !isfinite(fy)) continue;
         fx = MIN(MAX(fx, -0.6f), 0.6f);
         fy = MIN(MAX(fy * gpAspectScale, -0.6f), 0.6f);
-        [self gpShiftPositionGroup:group
-                                dx:fx * _controlArea.size.width
-                                dy:fy * _controlArea.size.height];
+        float dx = fx * _controlArea.size.width;
+        float dy = fy * _controlArea.size.height;
+        // Audit IN-02: the fraction clamp alone can still land
+        // a centre off-screen when the saved bucket is
+        // reapplied at a different size/orientation (or on
+        // iPad, where the control area is the bottom half),
+        // leaving the cluster unreachable. Clamp the applied
+        // centre on-screen with the same 28 pt rule the drag
+        // editor uses (gpMovePositionGroup:byDelta:).
+        CGPoint centre = [self gpPositionGroupCenter:group];
+        CGSize bounds = _view.bounds.size;
+        if (bounds.width > 56) {
+            dx = MIN(MAX(dx, 28.0f - centre.x),
+                     bounds.width - 28.0f - centre.x);
+        }
+        if (bounds.height > 56) {
+            dy = MIN(MAX(dy, 28.0f - centre.y),
+                     bounds.height - 28.0f - centre.y);
+        }
+        [self gpShiftPositionGroup:group dx:dx dy:dy];
     }
 }
 
@@ -2848,30 +3030,20 @@ static float L3_Y;
         }
         return false;
     }
-    // Dynamically evaluate deadzones based on the controls
-    // on screen at the time
-    if (_leftButton.superlayer != nil && [self isDpadDeadZone:touch]) {
-        return true;
+    // Audit IN-05: non-frosted dead zones hug the drawn
+    // controls (frame + padding, like frosted) instead of
+    // rectangles extending to the screen edges/bottom, which
+    // swallowed mouse touches over huge empty areas. The
+    // stick backgrounds are included, and their outer ring
+    // is grabbable now, so no dead-but-ungrabbable ring.
+    CGPoint loc = [touch locationInView:_view];
+    float gpPad = DEAD_ZONE_PADDING * [self gpEffectiveSizeScale];
+    for (CALayer* layer in [self gpAllControlLayers]) {
+        if (layer.superlayer != nil
+            && CGRectContainsPoint(CGRectInset(layer.frame, -gpPad, -gpPad), loc)) {
+            return true;
+        }
     }
-    else if (_aButton.superlayer != nil && [self isAbxyDeadZone:touch]) {
-        return true;
-    }
-    else if (_l2Button.superlayer != nil && [self isTriggerDeadZone:touch]) {
-        return true;
-    }
-    else if (_l1Button.superlayer != nil && [self isBumperDeadZone:touch]) {
-        return true;
-    }
-    else if (_startButton.superlayer != nil && [self isStartSelectDeadZone:touch]) {
-        return true;
-    }
-    else if (_l3Button.superlayer != nil && [self isL3R3DeadZone:touch]) {
-        return true;
-    }
-    else if (_leftStickBackground.superlayer != nil && [self isStickDeadZone:touch]) {
-        return true;
-    }
-    
     return false;
 }
 

@@ -751,7 +751,7 @@ final class GPHostSwitcherViewController: GPBaseViewController {
             let ping = session.lastPingMs(for: host)
             if host.state == .online, ping >= 0 {
                 subtitle += host.gpIsLocalConnection
-                    ? " · Home ping \(ping) ms" : " · Ping \(ping) ms"
+                    ? " · Home PC response \(ping) ms" : " · PC response \(ping) ms"
             }
             if isCurrent {
                 subtitle += "\nPairing, Wake PC and more"

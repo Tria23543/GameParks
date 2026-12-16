@@ -291,7 +291,17 @@
     }
 
     CHHapticDynamicParameter* intensityParameter = [[CHHapticDynamicParameter alloc] initWithParameterID:CHHapticDynamicParameterIDHapticIntensityControl value:amplitude / 65535.0f relativeTime:0];
-    [_hapticPlayer sendParameters:[NSArray arrayWithObject:intensityParameter] atTime:CHHapticTimeImmediate error:&error];
+    // Audit IN-40: sharpness follows the motor — the
+    // high-frequency (right) motor feels sharp, the
+    // low-frequency (left) motor dull, triggers midway.
+    float gpSharpness = 0.5f;
+    if ([_locality isEqualToString:GCHapticsLocalityRightHandle]) {
+        gpSharpness = 0.8f;
+    } else if ([_locality isEqualToString:GCHapticsLocalityLeftHandle]) {
+        gpSharpness = 0.2f;
+    }
+    CHHapticDynamicParameter* sharpnessParameter = [[CHHapticDynamicParameter alloc] initWithParameterID:CHHapticDynamicParameterIDHapticSharpnessControl value:gpSharpness relativeTime:0];
+    [_hapticPlayer sendParameters:@[intensityParameter, sharpnessParameter] atTime:CHHapticTimeImmediate error:&error];
     if (error != nil) {
         Log(LOG_W, @"Controller %d: Haptic player parameter update failed: %@", _playerIndex, error);
         // Review-14 A-F10: _playing may claim playing on a dead
@@ -334,8 +344,19 @@
     }
 
     if (![[gamepad.haptics supportedLocalities] containsObject:locality]) {
-        Log(LOG_W, @"Controller %d does not support haptic locality: %@", gamepad.playerIndex, locality);
-        return nil;
+        // Audit IN-40: fall back to the default locality
+        // instead of no rumble at all for that motor; only
+        // a pad with no usable locality returns nil (a
+        // static capability — contexts are recreated on
+        // every assignment/reconnect, so nothing to retry).
+        if ([[gamepad.haptics supportedLocalities]
+                containsObject:GCHapticsLocalityDefault]) {
+            Log(LOG_W, @"Controller %d: haptic locality %@ unsupported, using default", gamepad.playerIndex, locality);
+            locality = GCHapticsLocalityDefault;
+        } else {
+            Log(LOG_W, @"Controller %d does not support haptic locality: %@", gamepad.playerIndex, locality);
+            return nil;
+        }
     }
 
     _playerIndex = gamepad.playerIndex;

@@ -2660,9 +2660,13 @@ struct GPPerGameOverride: Equatable {
     /// the global opacity/size exactly as before.
     var opacityPercent: Int?
     var sizePercent: Int?
-    /// Audit D-25: per-game touch mode (0 relative,
-    /// 1 absolute); nil follows the global touch mode.
+    /// Audit D-25/IN-23: per-game controls level (0-3),
+    /// touch mode (0 relative / 1 absolute), swap ABXY,
+    /// multi-controller — nil follows the global, as above.
+    var oscLevel: Int?
     var touchAbsolute: Int?
+    var swapABXY: Int?
+    var multiController: Int?
     /// Moved-control positions for this game, bucket
     /// ("full.xbox" etc.) -> group -> [dx, dy] fractions,
     /// the position editor's own shape. Stored apart from
@@ -2678,7 +2682,9 @@ struct GPPerGameOverride: Equatable {
         width == nil && height == nil && fps == nil
             && bitrateKbps == nil && layout == nil
             && opacityPercent == nil && sizePercent == nil
-            && touchAbsolute == nil && !hasPositions
+            && oscLevel == nil && touchAbsolute == nil
+            && swapABXY == nil && multiController == nil
+            && !hasPositions
     }
 
     /// Short badge text, e.g. "1080p60 · 10 Mb/s · Xbox".
@@ -2719,10 +2725,15 @@ struct GPPerGameOverride: Equatable {
         if let sizePercent = sizePercent {
             parts.append("Size \(sizePercent)%")
         }
-        if let touchAbsolute = touchAbsolute {
-            parts.append(touchAbsolute == 1
-                ? "Absolute touch" : "Relative touch")
+        if let oscLevel = oscLevel {
+            parts.append("Controls "
+                + ["Off", "Auto", "Simple", "Full"][min(max(oscLevel, 0), 3)])
         }
+        if let touchAbsolute = touchAbsolute {
+            parts.append(touchAbsolute == 1 ? "Absolute touch" : "Relative touch")
+        }
+        if swapABXY == 1 { parts.append("Swap A/B") }
+        if multiController == 1 { parts.append("Multi-controller") }
         if hasPositions {
             parts.append("Moved controls")
         }
@@ -2757,7 +2768,13 @@ enum GPPerGameSettings {
     static let activeOpacityKey = "GPActiveStreamOpacity"
     static let activeSizeKey = "GPActiveStreamSize"
     static let activePositionsKey = "GPActiveStreamPositions"
+    /// Audit D-25/IN-23 transient keys, same lifecycle.
+    /// activeTouchKey and activeTouchAbsoluteKey are two
+    /// names for the one stored key; both call-site
+    /// spellings are kept.
     static let activeTouchKey = "GPActiveStreamTouchAbsolute"
+    static let activeOscLevelKey = "GPActiveStreamOscLevel"
+    static let activeTouchAbsoluteKey = "GPActiveStreamTouchAbsolute"
 
     /// The position editor's buckets and groups — the only
     /// names a stored/imported position may use.
@@ -2868,7 +2885,10 @@ enum GPPerGameSettings {
         // Safe-B: same ranges the global sliders offer.
         result.opacityPercent = field("opacityPercent", 20...100)
         result.sizePercent = field("sizePercent", 70...130)
+        result.oscLevel = field("oscLevel", 0...3)
         result.touchAbsolute = field("touchAbsolute", 0...1)
+        result.swapABXY = field("swapABXY", 0...1)
+        result.multiController = field("multiController", 0...1)
         return result
     }
 
@@ -2960,6 +2980,15 @@ enum GPPerGameSettings {
             if let size = override.sizePercent {
                 raw["sizePercent"] = min(max(size, 70), 130)
             }
+            if let oscLevel = override.oscLevel {
+                raw["oscLevel"] = min(max(oscLevel, 0), 3)
+            }
+            if let swapABXY = override.swapABXY {
+                raw["swapABXY"] = swapABXY == 1 ? 1 : 0
+            }
+            if let multiController = override.multiController {
+                raw["multiController"] = multiController == 1 ? 1 : 0
+            }
             if !raw.isEmpty {
                 // Audit D-10: recency stamp for cap eviction.
                 raw["updatedAt"] = Int(Date().timeIntervalSince1970)
@@ -3042,7 +3071,8 @@ enum GPPerGameSettings {
             let knownFields: Set<String> = [
                 "width", "height", "fps", "bitrateKbps",
                 "layout", "opacityPercent", "sizePercent",
-                "touchAbsolute", "updatedAt"]
+                "oscLevel", "touchAbsolute", "swapABXY",
+                "multiController", "updatedAt"]
             for (field, fieldValue)
             in (rawStore()[key] as? [String: Any]) ?? [:]
             where !knownFields.contains(field) {
@@ -3071,6 +3101,7 @@ enum GPPerGameSettings {
         bitrateKbps: Int? = nil, layout: Int? = nil,
         opacityPercent: Int? = nil,
         sizePercent: Int? = nil,
+        oscLevel: Int? = nil,
         touchAbsolute: Int? = nil) -> Bool {
         lock.lock(); defer { lock.unlock() }
         guard let key = UserDefaults.standard
@@ -3112,6 +3143,12 @@ enum GPPerGameSettings {
         if let sizePercent = sizePercent {
             value.sizePercent = min(max(sizePercent, 70), 130)
         }
+        if let oscLevel = oscLevel {
+            value.oscLevel = min(max(oscLevel, 0), 3)
+        }
+        if let touchAbsolute = touchAbsolute {
+            value.touchAbsolute = touchAbsolute == 1 ? 1 : 0
+        }
         var updated: [String: Int] = [:]
         if let w = value.width, let h = value.height {
             updated["width"] = w
@@ -3127,6 +3164,15 @@ enum GPPerGameSettings {
         }
         if let size = value.sizePercent {
             updated["sizePercent"] = size
+        }
+        if let oscLevel = value.oscLevel {
+            updated["oscLevel"] = oscLevel
+        }
+        if let swapABXY = value.swapABXY {
+            updated["swapABXY"] = swapABXY
+        }
+        if let multiController = value.multiController {
+            updated["multiController"] = multiController
         }
         if let touch = value.touchAbsolute {
             updated["touchAbsolute"] = touch

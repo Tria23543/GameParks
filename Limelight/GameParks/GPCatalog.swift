@@ -796,10 +796,36 @@ enum GPCatalog {
             },
             center.addObserver(forName: UIApplication.didBecomeActiveNotification,
                                object: nil, queue: .main) { _ in
-                boxArtDecodeQueue.isSuspended = false
+                // Audit M8: not while a stream holds it down.
+                if !boxArtStreamSuspended {
+                    boxArtDecodeQueue.isSuspended = false
+                }
             },
         ]
     }()
+
+    /// Audit M8: stream-start stand-down. Decode suspends
+    /// and the decoded cache sheds so box art never
+    /// competes with the stream for CPU/memory.
+    private static var boxArtStreamSuspended = false
+    static func suspendBoxArtForStream() {
+        DispatchQueue.main.async {
+            boxArtStreamSuspended = true
+            boxArtDecodeQueue.isSuspended = true
+            clearBoxArtCache()
+        }
+    }
+    static func resumeBoxArtAfterStream() {
+        DispatchQueue.main.async {
+            boxArtStreamSuspended = false
+            if UIApplication.shared.applicationState == .active {
+                boxArtDecodeQueue.isSuspended = false
+            }
+        }
+    }
+    static func shedBoxArtCache() {
+        DispatchQueue.main.async { clearBoxArtCache() }
+    }
 
     private static func clearBoxArtCache() {
         boxArtGeneration += 1

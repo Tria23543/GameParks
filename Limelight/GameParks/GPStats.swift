@@ -284,6 +284,14 @@ struct GPSessionRecord {
     /// calls it from connectionStarted (first video is on
     /// its way), so negotiation/failure time never counts.
     @objc func beginPendingSession(appKey: String, appName: String, hostName: String?, bitrateKbps: Int) {
+        // Audit L7: main-confined; off-main calls hop.
+        if !Thread.isMainThread {
+            DispatchQueue.main.async {
+                self.beginPendingSession(appKey: appKey, appName: appName,
+                                         hostName: hostName, bitrateKbps: bitrateKbps)
+            }
+            return
+        }
         lock.lock(); defer { lock.unlock() }
         if hasActiveSession {
             endSession()
@@ -303,6 +311,10 @@ struct GPSessionRecord {
     /// real one, starting now. Idempotent — a restart swap
     /// reconnecting must not reset a running session.
     @objc func confirmPendingSession() {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { self.confirmPendingSession() }
+            return
+        }
         lock.lock(); defer { lock.unlock() }
         guard !hasActiveSession,
               let key = pendingKey, let name = pendingName else { return }
@@ -319,6 +331,10 @@ struct GPSessionRecord {
     /// Safe to call when a confirmed session is running —
     /// it only ever clears the pending slot.
     @objc func discardPendingSession() {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { self.discardPendingSession() }
+            return
+        }
         lock.lock(); defer { lock.unlock() }
         pendingKey = nil
         pendingName = nil
@@ -332,6 +348,12 @@ struct GPSessionRecord {
     /// Samples with no confirmed session running are dropped,
     /// so a late timer tick after End Stream records nothing.
     @objc(recordStreamSampleRttMs:fps:) func recordStreamSample(rttMs: Double, fps: Double) {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async {
+                self.recordStreamSample(rttMs: rttMs, fps: fps)
+            }
+            return
+        }
         lock.lock(); defer { lock.unlock() }
         guard hasActiveSession else { return }
         if rttMs.isFinite, rttMs >= 0, rttMs <= 10_000 {
@@ -407,6 +429,10 @@ struct GPSessionRecord {
     }
 
     @objc func endSession() {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { self.endSession() }
+            return
+        }
         lock.lock(); defer { lock.unlock() }
         // Round-30: ending with only a pending session means
         // it never connected — discard, record nothing.
@@ -608,7 +634,12 @@ struct GPSessionRecord {
     /// spent backgrounded/locked is never counted. The wall-clock
     /// heartbeat is kept only as a legacy fallback for records
     /// written before `accumulated` existed.
-    private func persistActiveSession() {
+    // Audit M10: heartbeat persists without synchronize()
+    // (the 10 s main-thread flush mid-stream); explicit
+    // persists (begin/resign/end) still flush. A crash
+    // loses at most the last heartbeat interval of the
+    // accumulated figure, which reconciliation clamps.
+    private func persistActiveSession(flush: Bool = true) {
         guard let key = activeKey, let name = activeName, let start = activeStart else { return }
         var dict: [String: Any] = ["key": key, "name": name,
                                    "start": start.timeIntervalSince1970,
@@ -627,14 +658,18 @@ struct GPSessionRecord {
             dict["host"] = activeHostName
         }
         UserDefaults.standard.set(dict, forKey: activeSessionKey)
+        if flush {
+            UserDefaults.standard.synchronize()
+        }
     }
 
     private func startHeartbeat() {
         stopHeartbeat()
         heartbeatTimer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
             guard let self = self, self.hasActiveSession else { return }
-            self.persistActiveSession()
+            self.persistActiveSession(flush: false) // Audit M10
         }
+        heartbeatTimer?.tolerance = 2 // Audit L1
     }
 
     private func stopHeartbeat() {

@@ -167,6 +167,8 @@ static NSMutableDictionary<NSNumber*, NSNumber*>* gpLastPhysicalDownTime;
             @0xE2: @0x64, @0x6C: @0x85, @0x03: @0x9B,
             @0x0C: @0x9C, @0xF7: @0xA3, @0xF8: @0xA4,
             @0x401B: @669, // Globe (not Escape's HID)
+            // Audit IN-39: keyboard-page volume keys.
+            @0xAD: @0x7F, @0xAF: @0x80, @0xAE: @0x81,
             @0xA0: @0xE1, @0xA1: @0xE5, @0xA2: @0xE0, @0xA3: @0xE4,
             @0xA4: @0xE2, @0xA5: @0xE6, @0x5B: @0xE3, @0x5C: @0xE7,
         };
@@ -506,6 +508,19 @@ static NSMutableDictionary<NSNumber*, NSNumber*>* gpLastPhysicalDownTime;
                 break;
             case UIKeyboardHIDUsageKeyboardRightAlt:
                 keyCode = 0xA5;
+                break;
+            // Audit IN-39: mute / volume (VK_VOLUME_*).
+            // Media-transport and vendor keys are consumer-
+            // page usages with no certain GCKeyCode route;
+            // they stay dropped+logged below (documented).
+            case UIKeyboardHIDUsageKeyboardMute:
+                keyCode = 0xAD;
+                break;
+            case UIKeyboardHIDUsageKeyboardVolumeUp:
+                keyCode = 0xAF;
+                break;
+            case UIKeyboardHIDUsageKeyboardVolumeDown:
+                keyCode = 0xAE;
                 break;
             case 669: // This value corresponds to the "Globe" or "Language" key on most Apple branded iPad keyboards.
                 // Review-31: Escape on the host, but a

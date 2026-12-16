@@ -218,7 +218,9 @@ import GameController
         // Round-31: age-gated in the session; Home only
         // for a local connection.
         if host.state == .online, session.lastPingMs(for: host) >= 0 {
-            let pingLabel = host.gpIsLocalConnection ? "Home ping" : "Ping"
+            // Audit M9: this is a full server-info round
+            // trip, not an ICMP ping — label it honestly.
+            let pingLabel = host.gpIsLocalConnection ? "Home PC response" : "PC response"
             statusCard.stack.addArrangedSubview(gpLabel("\(pingLabel) \(session.lastPingMs(for: host)) ms", font: GPFont.body(12, weight: .semibold), color: GPColor.accent, lines: 1))
         }
         dynamicStack.addArrangedSubview(statusCard)
@@ -338,7 +340,7 @@ import GameController
         let diagnosticsRow = GPRow()
         diagnosticsRow.titleLabel.text = "Connection diagnostics"
         diagnosticsRow.subtitle =
-            "Ping, jitter and loss, with a suggested bitrate"
+            "PC response time, jitter and loss, with a suggested bitrate"
         diagnosticsRow.addTarget(
             self, action: #selector(diagnosticsTapped),
             for: .touchUpInside)

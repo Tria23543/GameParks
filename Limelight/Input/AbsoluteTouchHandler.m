@@ -17,10 +17,10 @@
 #define LONG_PRESS_ACTIVATION_DELTA 0.01f
 
 // How long the double tap deadzone stays in effect between touch up and touch down
-#define DOUBLE_TAP_DEAD_ZONE_DELAY 0.250f
+#define DOUBLE_TAP_DEAD_ZONE_DELAY 0.200f // Audit IN-27
 
 // How far the finger can move before it can override the double tap deadzone
-#define DOUBLE_TAP_DEAD_ZONE_DELTA 0.025f
+#define DOUBLE_TAP_DEAD_ZONE_DELTA 0.012f // Audit IN-27: precise clicks land
 
 @implementation AbsoluteTouchHandler {
     // Review-3 A1: StreamView retains this handler.
@@ -62,6 +62,12 @@
     CGPoint lastTouchDownLocation;
     UITouch* lastTouchUp;
     CGPoint lastTouchUpLocation;
+    // Audit IN-27: two-finger scroll / middle-click state.
+    BOOL _gpTwoFingerActive;
+    BOOL _gpTwoFingerMoved;
+    CGPoint _gpTwoFingerMidpoint;
+    CGPoint _gpTwoFingerStart;
+    NSTimeInterval _gpTwoFingerStartTime;
 }
 
 - (void)gpMouseButton:(int)button pressed:(BOOL)pressed {
@@ -96,6 +102,7 @@
         [self gpMouseButton:BUTTON_RIGHT pressed:NO];
     }
     [_gpActiveTouches removeAllObjects];
+    _gpTwoFingerActive = NO;
 }
 
 // Review-30: see the header.
@@ -109,6 +116,7 @@
     }
     _gpLeftPressed = NO;
     _gpLongPressFired = NO;
+    _gpTwoFingerActive = NO;
     [_gpActiveTouches removeAllObjects];
     [_gpTouchOrigins removeAllObjects];
     [_gpMoveCancelledTouches removeAllObjects];
@@ -188,6 +196,27 @@
         // while both fingers were down.
         [longPressTimer invalidate];
         longPressTimer = nil;
+        // Audit IN-27: exactly two fingers = scroll /
+        // middle-tap gesture. Left releases so scrolling
+        // does not drag; a fired long-press (right down)
+        // is left alone.
+        if ([_gpActiveTouches count] == 2 && !_gpLongPressFired) {
+            if (_gpLeftPressed) {
+                _gpLeftPressed = NO;
+                [self gpMouseButton:BUTTON_LEFT pressed:NO];
+            }
+            NSArray* gpPair = [_gpActiveTouches allObjects];
+            CGPoint gpFirst = [[gpPair objectAtIndex:0] locationInView:view];
+            CGPoint gpSecond = [[gpPair objectAtIndex:1] locationInView:view];
+            _gpTwoFingerMidpoint = CGPointMake(
+                (gpFirst.x + gpSecond.x) / 2,
+                (gpFirst.y + gpSecond.y) / 2);
+            _gpTwoFingerStart = _gpTwoFingerMidpoint;
+            _gpTwoFingerMoved = NO;
+            _gpTwoFingerActive = YES;
+            _gpTwoFingerStartTime =
+                [NSDate timeIntervalSinceReferenceDate];
+        }
         return;
     }
     
@@ -225,6 +254,33 @@
     }
     // Ignore touch move events with more than one finger
     if ([_gpActiveTouches count] > 1) {
+        // Audit IN-27: two-finger scroll (both axes).
+        if (_gpTwoFingerActive && [_gpActiveTouches count] == 2
+            && [GPInputGate gpIsEstablished]) {
+            NSArray* gpPair = [_gpActiveTouches allObjects];
+            CGPoint gpFirst = [[gpPair objectAtIndex:0] locationInView:view];
+            CGPoint gpSecond = [[gpPair objectAtIndex:1] locationInView:view];
+            CGPoint gpMid = CGPointMake((gpFirst.x + gpSecond.x) / 2,
+                                        (gpFirst.y + gpSecond.y) / 2);
+            if (hypot(gpMid.x - _gpTwoFingerStart.x,
+                      gpMid.y - _gpTwoFingerStart.y) > 12.0) {
+                _gpTwoFingerMoved = YES;
+            }
+            double gpRawV = (gpMid.y - _gpTwoFingerMidpoint.y) * 10;
+            double gpUnitsV = MAX(-32767.0, MIN(32767.0, trunc(gpRawV)));
+            if (gpUnitsV != 0) {
+                LiSendHighResScrollEvent((short)gpUnitsV);
+                _gpTwoFingerMidpoint.y = fabs(gpRawV) > 32767.0
+                    ? gpMid.y : _gpTwoFingerMidpoint.y + gpUnitsV / 10;
+            }
+            double gpRawH = (gpMid.x - _gpTwoFingerMidpoint.x) * 10;
+            double gpUnitsH = MAX(-32767.0, MIN(32767.0, trunc(gpRawH)));
+            if (gpUnitsH != 0) {
+                LiSendHighResHScrollEvent((short)-gpUnitsH);
+                _gpTwoFingerMidpoint.x = fabs(gpRawH) > 32767.0
+                    ? gpMid.x : _gpTwoFingerMidpoint.x + gpUnitsH / 10;
+            }
+        }
         return;
     }
 
@@ -275,6 +331,7 @@
     // long-press is the exception: right is down and left
     // was deliberately raised.
     if (ownedTouchEnded && [_gpActiveTouches count] == 1
+        && !_gpTwoFingerActive
         && !_gpLongPressFired && !_gpLeftPressed) {
         [view updateCursorLocation:[gpRemaining locationInView:view]
                            isMouse:NO];
@@ -282,6 +339,7 @@
         [self gpMouseButton:BUTTON_LEFT pressed:YES];
     }
     if (ownedTouchEnded && [_gpActiveTouches count] == 1
+        && !_gpTwoFingerActive
         && !_gpLongPressFired
         && ![_gpMoveCancelledTouches containsObject:
                 [self gpKeyForTouch:gpRemaining]]
@@ -305,6 +363,15 @@
         [self gpArmLongPressTimer];
     }
     if (ownedTouchEnded && [_gpActiveTouches count] == 0) {
+        // Audit IN-27: quick stationary two-finger tap =
+        // middle click.
+        if (_gpTwoFingerActive && !_gpTwoFingerMoved && !cancelled
+            && [NSDate timeIntervalSinceReferenceDate]
+                - _gpTwoFingerStartTime < 0.35) {
+            [self gpMouseButton:BUTTON_MIDDLE pressed:YES];
+            [self gpMouseButton:BUTTON_MIDDLE pressed:NO];
+        }
+        _gpTwoFingerActive = NO;
         // Cancel the long press timer
         [longPressTimer invalidate];
         longPressTimer = nil;
