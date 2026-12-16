@@ -39,7 +39,7 @@ GitHub Actions workflow `.github/workflows/build-ipa.yml`
 The IPA is unsigned on purpose: it runs inside LiveContainer on the
 phone, so no certificate, no App Store and no sideload slot is used.
 
-Bundle ID: `com.gameparks.GameParks` · Version: 1.0
+Bundle ID: `com.gameparks.GameParks` · Version: 2.64 (build 68)
 
 ## Licence
 

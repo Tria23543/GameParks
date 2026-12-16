@@ -270,7 +270,9 @@ static NSString* DB_NAME = @"Limelight_iOS.sqlite";
         if (_managedObjectModel != nil) {
             return _managedObjectModel;
         }
-        _managedObjectModel = [NSManagedObjectModel mergedModelFromBundles:nil];
+        NSURL *modelURL = [[NSBundle mainBundle] URLForResource:@"Limelight" withExtension:@"momd"];
+        _managedObjectModel = modelURL ? [[NSManagedObjectModel alloc] initWithContentsOfURL:modelURL]
+                                       : [NSManagedObjectModel mergedModelFromBundles:nil];
         return _managedObjectModel;
     }
 }
