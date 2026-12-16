@@ -3468,8 +3468,13 @@ launchGeneration:(NSNumber *)launchGeneration
             message = @"The PC didn't answer, so its clipboard couldn't be read. Check the PC and your Wi-Fi, then try again.";
         } else {
             // Keep the host's Apollo view fresh for the
-            // Power menu too.
-            [serverInfo populateHost:host];
+            // Power menu too. Audit R-24: host objects are
+            // main-thread state — populate there, not on
+            // this background queue. Enqueued before the
+            // completion below, so it lands first.
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [serverInfo populateHost:host];
+            });
             NSNumber *permission = [serverInfo gpApolloPermission];
             if (permission == nil) {
                 result = GPClipboardResultNotSupported;

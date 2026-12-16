@@ -1192,6 +1192,36 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
     if (_gpTornDown || _gpPowerActionInFlight) {
         return;
     }
+    // Audit R-21: the index was captured when the sheet
+    // was built; the advertised command list may have
+    // refreshed since, making it point at a different
+    // command. Re-resolve by name against the live list
+    // and refuse if it no longer matches unambiguously.
+    TemporaryHost *liveHost = [[GPSessionController sharedController]
+        hostForConfig:self.streamConfig];
+    NSArray<NSString *> *liveCommands = liveHost.gpServerCommands ?: @[];
+    if (index >= liveCommands.count
+        || ![liveCommands[index] isEqualToString:name]) {
+        NSUInteger found = NSNotFound;
+        NSUInteger matches = 0;
+        for (NSUInteger i = 0; i < liveCommands.count && i <= 255; i++) {
+            if ([liveCommands[i] isEqualToString:name]) {
+                found = i;
+                matches++;
+            }
+        }
+        if (matches != 1) {
+            UIAlertController *alert = [UIAlertController
+                alertControllerWithTitle:@"Command list changed"
+                message:@"The PC's server-command list changed since this menu opened, so nothing was run. Open the Power menu again to see the current commands."
+                preferredStyle:UIAlertControllerStyleAlert];
+            [alert addAction:[UIAlertAction actionWithTitle:@"OK"
+                style:UIAlertActionStyleDefault handler:nil]];
+            [self gpEnqueueStreamAlert:alert failure:NO];
+            return;
+        }
+        index = (uint8_t)found;
+    }
     if (powerLike) {
         _gpPowerActionInFlight = YES;
     }
@@ -1542,19 +1572,27 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
         // centred row, menu on the left. v2.18 adds the keyboard
         // pill between them.
         CGFloat pairGap = 8;
-        CGFloat pairWidth = _menuButton.frame.size.width + pairGap + _keyboardButton.frame.size.width + pairGap + _exitButton.frame.size.width;
-        CGRect menuFrame = _menuButton.frame;
-        menuFrame.origin.x = (bounds.size.width - pairWidth) / 2;
-        menuFrame.origin.y = pairY;
-        _menuButton.frame = menuFrame;
-        CGRect keyboardFrame = _keyboardButton.frame;
-        keyboardFrame.origin.x = menuFrame.origin.x + menuFrame.size.width + pairGap;
-        keyboardFrame.origin.y = pairY;
-        _keyboardButton.frame = keyboardFrame;
-        CGRect buttonFrame = _exitButton.frame;
-        buttonFrame.origin.x = keyboardFrame.origin.x + keyboardFrame.size.width + pairGap;
-        buttonFrame.origin.y = pairY;
-        _exitButton.frame = buttonFrame;
+        // Audit R-16: sizes from bounds, positions via
+        // center — frame reads/writes under the hide
+        // animation's transform corrupted pill geometry
+        // when a layout pass landed mid-animation. While
+        // animating, leave the pills to the animation;
+        // the completion + next layout settle them.
+        CGFloat menuW = _menuButton.bounds.size.width;
+        CGFloat keyboardW = _keyboardButton.bounds.size.width;
+        CGFloat exitW = _exitButton.bounds.size.width;
+        CGFloat pairWidth = menuW + pairGap + keyboardW + pairGap + exitW;
+        if (!_gpTopButtonsAnimating) {
+            CGFloat startX = (bounds.size.width - pairWidth) / 2;
+            CGFloat centerY = pairY + 22;
+            _menuButton.center = CGPointMake(
+                startX + menuW / 2, centerY);
+            _keyboardButton.center = CGPointMake(
+                startX + menuW + pairGap + keyboardW / 2, centerY);
+            _exitButton.center = CGPointMake(
+                startX + menuW + pairGap + keyboardW + pairGap
+                    + exitW / 2, centerY);
+        }
         // v2.59: arrow tab on the pills' row, top-right, clear
         // of the centred pills and the stats text. Only its
         // own small frame takes touches.
@@ -1670,10 +1708,14 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
         [self updateOverlayText:overlayText];
 #else
         // GameParks v2.12: the stats row renders in the top stats
-        // strip, not the connection-warning overlay. A nil text
-        // (no complete stats window yet) leaves the last row up.
+        // strip, not the connection-warning overlay.
+        // Audit R-13: nil after a row was shown means the
+        // window went stale (stall) — say so instead of
+        // leaving healthy figures frozen on screen.
         if (overlayText != nil) {
             self->_statsLabel.text = overlayText;
+        } else if (self->_statsLabel.text.length > 0) {
+            self->_statsLabel.text = @"FPS: 0 · no frames arriving";
         }
 #endif
     });

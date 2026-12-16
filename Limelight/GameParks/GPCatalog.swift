@@ -1443,6 +1443,11 @@ enum GPCatalog {
     /// issued after favouritesLock is released.
     private static let favouritePersistLock = NSLock()
     private static var favouriteKeysLoaded = false
+    /// Audit D-16: the stored array as last loaded/
+    /// written, so an external write (restore, another
+    /// process) is detected and merged instead of the
+    /// cache silently overwriting it on the next toggle.
+    private static var favouriteStoredSnapshot: [String] = []
     /// The cached favourites. Loaded once, then kept
     /// current by setFavourite and the migration flush;
     /// nothing else writes the defaults key.
@@ -1615,7 +1620,31 @@ enum GPCatalog {
     /// keys those paths touch.
     /// Caller must hold favouritesLock.
     private static func loadFavouriteCacheLocked() {
-        guard !favouriteKeysLoaded else { return }
+        if favouriteKeysLoaded {
+            // Audit D-16: reload/merge when defaults
+            // changed underneath the cache. Keys added
+            // externally join the cache; keys removed
+            // externally leave it — unless a migration/
+            // trim is pending, whose flush owns the next
+            // write and must not lose its queued work.
+            let storedNow = (UserDefaults.standard.array(
+                forKey: favouritesKey) ?? [])
+                .compactMap { $0 as? String }
+            guard storedNow != favouriteStoredSnapshot,
+                  pendingFavouriteMigrations.isEmpty,
+                  !pendingFavouriteTrim else { return }
+            let external = Set(storedNow)
+            let known = Set(favouriteStoredSnapshot)
+            for key in external.subtracting(known)
+            where !favouriteKeyCache.contains(key) {
+                insertFavouriteKeyLocked(key)
+            }
+            for key in known.subtracting(external) {
+                removeFavouriteKeyLocked(key)
+            }
+            favouriteStoredSnapshot = storedNow
+            return
+        }
         favouriteKeysLoaded = true
         // D-04: per-element decode — one mistyped element
         // made stringArray(forKey:) return nil for the
@@ -1632,6 +1661,7 @@ enum GPCatalog {
         }
         favouriteKeyOrder = order
         favouriteKeyCache = seen
+        favouriteStoredSnapshot = stored
         if stored.count != order.count || order.count > favouritesCap {
             pendingFavouriteTrim = true
         }
@@ -1761,6 +1791,7 @@ enum GPCatalog {
             forKey: favouritesKey)
         favouritesLock.lock()
         persistedFavouriteKeysVersion = max(persistedFavouriteKeysVersion, version)
+        favouriteStoredSnapshot = order
         favouritesLock.unlock()
     }
 }
@@ -1856,11 +1887,32 @@ enum GPGameCategories {
 
     static func categories(host: TemporaryHost, app: TemporaryApp) -> [String] {
         let key = GPCatalog.appKey(host: host, app: app)
+        // Audit R-11: claim assignments stored under any
+        // alias spelling (host gained a UUID, identity
+        // form changed), like favourites/prefs — keying
+        // only the current form orphaned them.
+        let aliases = GPAppPrefs.keyAliases(host: host, app: app)
         lock.lock(); defer { lock.unlock() }
         let valid = Set(namesLocked().map { $0.lowercased() })
-        return (assignmentsLocked()[key] ?? []).filter {
-            valid.contains($0.lowercased())
+        let map = assignmentsLocked()
+        var seen = Set<String>()
+        var result: [String] = []
+        for alias in [key] + aliases {
+            for value in map[alias] ?? []
+            where valid.contains(value.lowercased())
+                && seen.insert(value.lowercased()).inserted {
+                result.append(value)
+            }
+            let canonical = GPAppPrefs.canonicalAppKey(alias)
+            if canonical != alias {
+                for value in map[canonical] ?? []
+                where valid.contains(value.lowercased())
+                    && seen.insert(value.lowercased()).inserted {
+                    result.append(value)
+                }
+            }
         }
+        return result
     }
 
     static func isIn(_ category: String, host: TemporaryHost, app: TemporaryApp) -> Bool {
@@ -1945,16 +1997,53 @@ enum GPGameCategories {
     static func set(_ category: String, included: Bool,
                     host: TemporaryHost, app: TemporaryApp) {
         let key = GPCatalog.appKey(host: host, app: app)
+        let aliases = GPAppPrefs.keyAliases(host: host, app: app)
         lock.lock(); defer { lock.unlock() }
         guard let clean = createLocked(category) else { return }
         var map = assignmentsLocked()
-        var values = (map[key] ?? []).filter {
+        // Audit R-11: migrate every alias form onto the
+        // current key (union), so toggling one category
+        // cannot leave the rest orphaned under an old
+        // spelling.
+        var values: [String] = []
+        var seen = Set<String>()
+        for alias in [key] + aliases {
+            for form in [alias, GPAppPrefs.canonicalAppKey(alias)] {
+                for value in map[form] ?? []
+                where seen.insert(value.lowercased()).inserted {
+                    values.append(value)
+                }
+                if form != key { map.removeValue(forKey: form) }
+            }
+        }
+        values = values.filter {
             $0.caseInsensitiveCompare(clean) != .orderedSame }
         if included { values.append(clean) }
+        // Audit R-20: assignments stay bounded — only
+        // categories that exist, at most one entry per
+        // category, and the whole map capped (stale
+        // entries for deleted categories pruned first).
+        let valid = Set(namesLocked().map { $0.lowercased() })
+        values = values.filter { valid.contains($0.lowercased()) }
         if values.isEmpty {
             map.removeValue(forKey: key)
         } else {
             map[key] = values
+        }
+        for (otherKey, otherValues) in map where otherKey != key {
+            let kept = otherValues.filter {
+                valid.contains($0.lowercased()) }
+            if kept.isEmpty {
+                map.removeValue(forKey: otherKey)
+            } else if kept.count != otherValues.count {
+                map[otherKey] = kept
+            }
+        }
+        if map.count > 1000 {
+            for otherKey in map.keys.sorted()
+            where map.count > 1000 && otherKey != key {
+                map.removeValue(forKey: otherKey)
+            }
         }
         writeAssignmentsLocked(map)
     }

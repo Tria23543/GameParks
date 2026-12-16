@@ -22,6 +22,10 @@ final class GPLibraryViewController: GPBaseViewController {
     private let searchField = UITextField()
     private var filter: Filter = .all
     private var selectedCategory: String?
+    /// Audit R-11: the host the category selection was
+    /// made on; switching PC clears it instead of
+    /// filtering the new library by the old PC's choice.
+    private var selectedCategoryHostKey: String?
     private var chips: [Filter: GPChipButton] = [:]
     private let dynamicStack = UIStackView()
     /// A-74: the host the visible rows were rendered for.
@@ -524,6 +528,12 @@ final class GPLibraryViewController: GPBaseViewController {
         }
 
         renderingHost = host
+        // Audit R-11: category selection is per-PC.
+        let hostKey = gpHostProfileKey(host)
+        if selectedCategoryHostKey != hostKey {
+            selectedCategoryHostKey = hostKey
+            selectedCategory = nil
+        }
         let allApps = GPAppPrefs.visibleApps(for: host) // Round-30
         let hiddenApps = GPAppPrefs.hiddenApps(for: host)
 
@@ -720,6 +730,13 @@ final class GPLibraryViewController: GPBaseViewController {
             self?.promptCategoryName(title: "New category", initial: "") { name in
                 if let created = GPGameCategories.create(name) {
                     self?.selectedCategory = created
+                } else if !name.trimmingCharacters(
+                    in: .whitespacesAndNewlines).isEmpty {
+                    // Audit R-20: say why (50-category cap
+                    // or over-long name) instead of silence.
+                    self?.presentAlert(
+                        title: "Couldn't create category",
+                        message: "Categories are limited to 50, with names up to 40 characters.")
                 }
                 self?.performContentRebuild()
             }
@@ -962,12 +979,36 @@ extension GPLibraryViewController: UIContextMenuInteractionDelegate {
                 let rename = UIAction(title: "Rename category",
                                       image: UIImage(systemName: "pencil")) { _ in
                     self?.promptCategoryName(title: "Rename category", initial: name) { newName in
-                        GPGameCategories.rename(name, to: newName)
-                        if self?.selectedCategory?.caseInsensitiveCompare(name) == .orderedSame {
-                            self?.selectedCategory = GPGameCategories.names().first {
-                                $0.caseInsensitiveCompare(newName) == .orderedSame }
+                        // Audit R-20: renaming onto an
+                        // existing category merges them —
+                        // confirm instead of doing it silently.
+                        let merges = GPGameCategories.names().contains {
+                            $0.caseInsensitiveCompare(newName) == .orderedSame
+                                && $0.caseInsensitiveCompare(name) != .orderedSame
                         }
-                        self?.performContentRebuild()
+                        let applyRename = {
+                            GPGameCategories.rename(name, to: newName)
+                            if self?.selectedCategory?.caseInsensitiveCompare(name) == .orderedSame {
+                                self?.selectedCategory = GPGameCategories.names().first {
+                                    $0.caseInsensitiveCompare(newName) == .orderedSame }
+                            }
+                            self?.performContentRebuild()
+                        }
+                        if merges {
+                            let alert = UIAlertController(
+                                title: "Merge categories?",
+                                message: "\u{201C}\(name)\u{201D} will merge into \u{201C}\(newName)\u{201D}. Games in either stay in the merged category.",
+                                preferredStyle: .alert)
+                            alert.addAction(UIAlertAction(
+                                title: "Cancel", style: .cancel))
+                            alert.addAction(UIAlertAction(
+                                title: "Merge", style: .default) { _ in
+                                applyRename()
+                            })
+                            self?.gpPresentOnce(alert)
+                        } else {
+                            applyRename()
+                        }
                     }
                 }
                 let delete = UIAction(title: "Delete category",

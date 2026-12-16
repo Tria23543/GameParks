@@ -105,7 +105,12 @@ void DrStop(void)
     GPEnsureConnectionLocks();
     // We return lastVideoStats because it is a complete 1 second window
     [videoStatsLock lock];
-    if (lastVideoStats.endTime != 0) {
+    // Audit R-13: a stalled stream stops flipping the
+    // 1-second window; serving the last window forever
+    // froze the overlay at healthy-looking figures.
+    // Older than ~2.5 windows = no current stats.
+    if (lastVideoStats.endTime != 0
+        && CACurrentMediaTime() - lastVideoStats.endTime <= 2.5) {
         memcpy(stats, &lastVideoStats, sizeof(*stats));
         [videoStatsLock unlock];
         return YES;

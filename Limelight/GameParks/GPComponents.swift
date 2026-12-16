@@ -2825,12 +2825,55 @@ enum GPPowerApps {
     ]
 
     static func kind(ofAppNamed name: String?) -> Kind? {
-        let folded = (name ?? "").lowercased()
+        // Audit R-14: tokenise first (separators and
+        // camelCase boundaries), so "Sleep-PC",
+        // "PC Sleep" and "Shut Down!" match by whole
+        // words while "Sleeping Dogs" (token "sleeping")
+        // and "Restarted" never do. The folded-compound
+        // check below remains for spellings with no
+        // boundary at all ("shutdownpc").
+        let raw = name ?? ""
+        var tokens: [String] = []
+        var current = ""
+        var previousWasLower = false
+        for character in raw {
+            if character.isLetter || character.isNumber {
+                if character.isUppercase, previousWasLower,
+                   !current.isEmpty {
+                    tokens.append(current.lowercased())
+                    current = ""
+                }
+                current.append(character)
+                previousWasLower = character.isLowercase
+            } else {
+                if !current.isEmpty {
+                    tokens.append(current.lowercased())
+                    current = ""
+                }
+                previousWasLower = false
+            }
+        }
+        if !current.isEmpty { tokens.append(current.lowercased()) }
+        let qualifierTokens: Set<String> = [
+            "pc", "computer", "now", "detached", "the", "my",
+        ]
+        let core = tokens.filter { !qualifierTokens.contains($0) }
+        switch core {
+        case ["sleep"], ["suspend"], ["hibernate"]:
+            return .sleep
+        case ["shutdown"], ["shut", "down"],
+             ["power", "off"], ["turn", "off"], ["poweroff"]:
+            return .shutdown
+        case ["restart"], ["reboot"]:
+            return .restart
+        default:
+            break
+        }
+        let folded = raw.lowercased()
             .filter { $0.isLetter || $0.isNumber }
         guard !folded.isEmpty else { return nil }
         for (kind, words) in bases {
             for word in words {
-                // "pcsleep" / "pcshutdown" spellings.
                 for candidate in [folded, folded.hasPrefix("pc")
                                   ? String(folded.dropFirst(2)) : folded]
                 where candidate.hasPrefix(word) {

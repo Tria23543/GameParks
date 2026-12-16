@@ -824,6 +824,10 @@ final class GPConnectingViewController: GPBaseViewController {
         // connects (confirmPendingSession from the stream
         // screen's connectionStarted) — a failed connection
         // counts no playtime/session/last-played/data.
+        // Audit R-10: a power entry is not a game —
+        // launching Sleep/Shut down/Restart records no
+        // playtime, session or last-played.
+        if GPPowerApps.kind(ofAppNamed: app.name) == nil {
         GPStats.shared.beginPendingSession(appKey: GPCatalog.appKey(host: host, app: app),
                                     appName: app.gpDisplayName(),
                                     hostName: host.gpDisplayName(),
@@ -833,6 +837,7 @@ final class GPConnectingViewController: GPBaseViewController {
                                     // per-game override.
                                     bitrateKbps: GPPerGameSettings.override(host: host, app: app)?.bitrateKbps
                                         ?? settings?.bitrate?.intValue ?? 20000)
+        }
         GPSessionController.shared().noteStreamStarted()
     }
 

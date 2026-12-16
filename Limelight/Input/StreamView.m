@@ -235,6 +235,10 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
     NSMutableDictionary<NSNumber*, NSNumber*>* _gpPcModLatchTime;
     NSMutableDictionary<NSNumber*, NSNumber*>* _gpPcKeyDownMask;
     BOOL _gpPcCapsOn;
+    // Audit R-18: key-repeat for a held normal key.
+    NSTimer* _gpPcRepeatTimer;
+    int _gpPcRepeatVk;
+    char _gpPcRepeatMask;
 }
 
 + (dispatch_queue_t)gpKeyQueue {
@@ -2353,7 +2357,26 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
     [_gpPcLatchedMods removeAllObjects];
 }
 
+- (void) gpPcStopKeyRepeat {
+    [_gpPcRepeatTimer invalidate];
+    _gpPcRepeatTimer = nil;
+    _gpPcRepeatVk = 0;
+}
+
 - (void) gpPcKeyboardResetState {
+    [self gpPcStopKeyRepeat];
+    // Audit R-18: Caps state must not desync from the
+    // host — if this keyboard turned Caps on, turn it
+    // back off on reset instead of leaving the host in
+    // Caps with the next keyboard showing it off.
+    if (_gpPcCapsOn) {
+        _gpPcCapsOn = NO;
+        if ([GPInputGate gpIsEstablished]
+            && [GPInputGate gpIsOwner:_gpControllerSupport]) {
+            [self gpPcSendKey:0x14 down:YES modifier:0];
+            [self gpPcSendKey:0x14 down:NO modifier:0];
+        }
+    }
     [_gpPcLatchedMods removeAllObjects];
     [_gpPcLockedMods removeAllObjects];
     [_gpPcHeldMods removeAllObjects];
@@ -2414,6 +2437,39 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
     if ([GPInputGate gpIsEstablished]) {
         _gpPcKeyDownMask[@(vk)] = @(mask);
         [self gpPcSendKey:vk down:YES modifier:mask];
+        // Audit R-18: hold-to-repeat like a real keyboard
+        // (the host does not repeat for us): first repeat
+        // after 0.45 s, then every 0.05 s while held.
+        [self gpPcStopKeyRepeat];
+        _gpPcRepeatVk = vk;
+        _gpPcRepeatMask = mask;
+        __weak StreamView* weakSelf = self;
+        _gpPcRepeatTimer = [NSTimer
+            scheduledTimerWithTimeInterval:0.45 repeats:NO
+            block:^(NSTimer* timer) {
+                StreamView* strongSelf = weakSelf;
+                if (strongSelf == nil
+                    || strongSelf->_gpPcRepeatVk != vk
+                    || strongSelf->_gpPcKeyDownMask[@(vk)] == nil) {
+                    return;
+                }
+                strongSelf->_gpPcRepeatTimer = [NSTimer
+                    scheduledTimerWithTimeInterval:0.05 repeats:YES
+                    block:^(NSTimer* repeatTimer) {
+                        StreamView* repeatSelf = weakSelf;
+                        if (repeatSelf == nil
+                            || repeatSelf->_gpPcRepeatVk != vk
+                            || repeatSelf->_gpPcKeyDownMask[@(vk)] == nil
+                            || ![GPInputGate gpIsEstablished]
+                            || ![GPInputGate gpIsOwner:
+                                    repeatSelf->_gpControllerSupport]) {
+                            [repeatTimer invalidate];
+                            return;
+                        }
+                        [repeatSelf gpPcSendKey:vk down:YES
+                            modifier:repeatSelf->_gpPcRepeatMask];
+                    }];
+            }];
     } else {
         // Pre-establishment tap: on lift, queue the
         // momentary pair like a toolbar tap instead of
@@ -2467,6 +2523,9 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
         }
         [self gpPcRefreshKeyVisuals];
         return;
+    }
+    if (_gpPcRepeatVk == vk) {
+        [self gpPcStopKeyRepeat];
     }
     NSNumber* downMask = _gpPcKeyDownMask[vkNum];
     [_gpPcKeyDownMask removeObjectForKey:vkNum];
