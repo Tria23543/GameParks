@@ -23,6 +23,9 @@
 - (NSArray<CALayer*>*)gpAllControlLayers;
 - (BOOL)gpFrosted;
 - (void)gpApplyPositionOffsets; // v2.60 position editor
+- (void)gpTouchTrigger:(UITouch*)touch side:(int)side value:(int)value; // Audit IN-14
+- (void)gpClearTouchTrigger:(UITouch*)touch;
+- (int)gpAnalogTriggerValueForTouch:(UITouch*)touch layer:(CALayer*)layer;
 @end
 
 #define UPDATE_BUTTON(x, y) (buttonFlags = \

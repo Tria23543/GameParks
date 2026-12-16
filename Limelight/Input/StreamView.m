@@ -790,6 +790,7 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
         block:^(NSTimer *timer) {
             [gpWeakSelf gpCheckModalPresentation];
         }];
+    _gpModalCheckTimer.tolerance = 0.05; // Audit L1
     // Review-23 L2: cleanup releases this view's toolbar
     // keys after mouse teardown (see ControllerSupport).
     [GPInputGate gpRegisterToolbarKeySource:

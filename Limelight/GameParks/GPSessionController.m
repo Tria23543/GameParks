@@ -256,6 +256,7 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
     _clientCert = [CryptoManager readCertFromFile];
 
     _opQueue = [[NSOperationQueue alloc] init];
+    _opQueue.maxConcurrentOperationCount = 4; // Audit M17
 
     [self seedSettingsIfNeeded];
     [self migrateOscToAutoIfNeeded];
@@ -1285,12 +1286,13 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
         // GP: publish only on a real change. Discovery polls every
         // couple of seconds; notifying unconditionally would rebuild
         // the screens constantly and eat touches mid-tap.
-        if ([[self hostsSignature:sorted] isEqualToString:[self hostsSignature:self->_hosts]]) {
+        NSString *gpSortedSignature = [self hostsSignature:sorted];
+        if ([gpSortedSignature isEqualToString:[self hostsSignature:self->_hosts]]) {
             return;
         }
         self->_hosts = sorted;
         [self reresolveSelection];
-        [self postHostsChanged];
+        [self postHostsChangedWithSignature:gpSortedSignature]; // Audit M11
     });
 }
 
@@ -1810,7 +1812,7 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
                     [self postHostsChanged];
                     return;
                 }
-                host.state = StateOffline;
+                @synchronized (host) { host.state = StateOffline; } // Audit M3
                 if (userInitiated) {
                     [self postHostInfoError:host
                                     message:identityMismatch
@@ -1859,13 +1861,17 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
             // address needs no recording here: activation
             // already probed host.activeAddress.
             Log(LOG_W, @"Unauthenticated serverinfo for known paired host %@; signalling re-pair only", host.uuid);
-            host.pairState = PairStateUnpaired;
+            @synchronized (host) { host.pairState = PairStateUnpaired; }
         } else {
             // Authenticated pinned-HTTPS answer, or a
             // certless/unpaired host's HTTP answer (first
             // pairing): update the host object with this
             // data.
-            [serverInfoResp populateHost:host];
+            // Audit M3: background mutation serialised
+            // against main-thread signature/UI reads.
+            @synchronized (host) {
+                [serverInfoResp populateHost:host];
+            }
         }
         // GP v2.6 (B-07): populateHost: never assigns state — but a
         // successful server-info round trip IS proof the PC is
@@ -1873,7 +1879,7 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
         // only other Online writer is the discovery worker; the
         // app-list failure path writing StateOffline is what used
         // to strand a reachable host behind the A-12 gate.)
-        host.state = StateOnline;
+        @synchronized (host) { host.state = StateOnline; } // Audit M3
         [self gpMarkOnlineProofForHost:host]; // Round-31
 
         NSInteger elapsedMs = MAX((NSInteger)(-[successfulRequestStart timeIntervalSinceNow] * 1000), 1);
@@ -3622,12 +3628,17 @@ launchGeneration:(NSNumber *)launchGeneration
 }
 
 - (void)noteStreamStarted {
+    // Audit L7: session state is main-confined by design;
+    // every caller is a UI/navigation path.
+    NSAssert([NSThread isMainThread], @"GPSessionController is main-confined");
     _gpLaunchGeneration += 1;
     _streamActive = YES;
-    // Upstream's front-end disappears when the stream is pushed,
-    // which stops its discovery. Mirror that here.
     [_discMan stopDiscovery];
     [self cancelScanSynchronously];
+    // Audit M8: box-art retrieval/decode stand down and
+    // the decoded cache sheds for the stream.
+    [_assetManager stopRetrieving];
+    [GPGroupCBridge suspendBoxArtForStream];
 }
 
 - (void)noteStreamEnded {
@@ -3639,6 +3650,7 @@ launchGeneration:(NSNumber *)launchGeneration
         return;
     }
     _streamActive = NO;
+    [GPGroupCBridge resumeBoxArtAfterStream]; // Audit M8
     if (_pairingInProgress) {
         return;
     }
@@ -3899,6 +3911,7 @@ launchGeneration:(NSNumber *)launchGeneration
 - (NSString *)hostsSignature:(NSArray<TemporaryHost *> *)hosts {
     NSMutableString *signature = [NSMutableString string];
     for (TemporaryHost *host in hosts) {
+      @synchronized (host) { // Audit M3: vs background populate
         // GP v2.5 (A-09): every rendered/launch-relevant field —
         // codec support, HTTPS port, MAC, addresses, a hash of the
         // server cert, and the app list's CONTENTS (id+name+HDR per
@@ -3932,6 +3945,7 @@ launchGeneration:(NSNumber *)launchGeneration
          host.mac ?: @"", host.address ?: @"", host.localAddress ?: @"", host.externalAddress ?: @"",
          host.ipv6Address ?: @"", host.activeAddress ?: @"",
          (unsigned long)certHash, appsSignature];
+      } // @synchronized (host)
     }
     return signature;
 }
@@ -3949,7 +3963,7 @@ launchGeneration:(NSNumber *)launchGeneration
         _gpLastHostsSignature = [self hostsSignature:_hosts];
     }
     __weak typeof(self) weakSelf = self;
-    _gpHostsSignatureTimer = [NSTimer scheduledTimerWithTimeInterval:2.0
+    _gpHostsSignatureTimer = [NSTimer scheduledTimerWithTimeInterval:4.0 // Audit M11/L1
                                                              repeats:YES
                                                                block:^(NSTimer *timer) {
         GPSessionController *strongSelf = weakSelf;
@@ -3960,9 +3974,11 @@ launchGeneration:(NSNumber *)launchGeneration
         }
         NSString *signature = [strongSelf hostsSignature:strongSelf->_hosts];
         if (![signature isEqualToString:strongSelf->_gpLastHostsSignature]) {
-            [strongSelf postHostsChanged];
+            // Audit M11: reuse the fingerprint just computed.
+            [strongSelf postHostsChangedWithSignature:signature];
         }
     }];
+    _gpHostsSignatureTimer.tolerance = 0.5; // Audit L1
 }
 
 - (void)gpStopHostsSignaturePoll {
@@ -3971,9 +3987,13 @@ launchGeneration:(NSNumber *)launchGeneration
 }
 
 - (void)postHostsChanged {
+    [self postHostsChangedWithSignature:nil];
+}
+
+- (void)postHostsChangedWithSignature:(NSString *)signature {
     // Review-4 B-M1: every post refreshes the poll's baseline,
     // so the poll only fires for mutations nobody posted about.
-    _gpLastHostsSignature = [self hostsSignature:_hosts];
+    _gpLastHostsSignature = signature ?: [self hostsSignature:_hosts];
     [self gpPublishHostShortcuts]; // Review-14 B-F4
     [[NSNotificationCenter defaultCenter] postNotificationName:GPHostsChangedNotification object:self];
 }

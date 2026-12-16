@@ -304,8 +304,13 @@ static BOOL GPFieldEqual(id a, id b) {
 - (void)main {
     while (!self.cancelled) {
         [self discoverHost];
-        if (!self.cancelled) {
-            [NSThread sleepForTimeInterval:POLL_RATE];
+        // Audit M17: interruptible sleep — a stopped worker
+        // exits within 100 ms instead of lingering a full
+        // poll interval into stream start.
+        NSTimeInterval gpSlept = 0;
+        while (!self.cancelled && gpSlept < POLL_RATE) {
+            [NSThread sleepForTimeInterval:0.1];
+            gpSlept += 0.1;
         }
     }
 }

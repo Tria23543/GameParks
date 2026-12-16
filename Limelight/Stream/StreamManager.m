@@ -454,7 +454,8 @@
     
     // FPS — the frames-per-second figure this overlay has always
     // shown; integral values render without a fraction.
-    float fps = stats.totalFrames / interval;
+    // Audit M16: fps is frames received, not received+dropped.
+    float fps = stats.receivedFrames / interval;
     if (fabsf(fps - roundf(fps)) < 0.05f) {
         [items addObject:[NSString stringWithFormat:@"FPS: %.0f", fps]];
     }
@@ -559,7 +560,7 @@
         float interval = stats.endTime - stats.startTime;
         if (interval > 0 && stats.totalFrames > 0) {
             if (fps != NULL) {
-                *fps = stats.totalFrames / interval;
+                *fps = stats.receivedFrames / interval; // Audit M16
             }
             haveSample = YES;
         }

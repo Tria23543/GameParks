@@ -32,6 +32,12 @@
 - (id)initWithRefreshRate:(float)arg1 videoDynamicRange:(int)arg2;
 @end
 
+@interface StreamFrameViewController ()
+- (void)gpInvalidateStreamTimers; // Audit M12
+- (BOOL)gpCanAutoReconnect; // Audit M4
+- (void)gpScheduleAutoReconnect;
+@end
+
 #if !TARGET_OS_TV
 // GameParks v2.11: the in-stream menu (GPStreamPanelViewController,
 // Swift) reports its live effects through this delegate.
@@ -66,6 +72,10 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
     // self and invalidates itself once this screen is torn
     // down, so it needs no teardown-site invalidation.
     BOOL _gpHistorySamplingStarted;
+    NSTimer *_gpHistoryTimer; // Audit M12: stored, invalidated
+    NSOperationQueue *_gpStreamQueue; // Audit L5: retained
+    BOOL _gpConnectionStartedOnce; // Audit M4
+    BOOL _gpReconnectScheduled; // Audit M4
     UITapGestureRecognizer *_menuTapGestureRecognizer;
     UITapGestureRecognizer *_menuDoubleTapGestureRecognizer;
     UITapGestureRecognizer *_playPauseTapGestureRecognizer;
@@ -420,9 +430,10 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
     [super viewDidLoad];
     
     [self.navigationController setNavigationBarHidden:YES animated:YES];
-    
-    [UIApplication sharedApplication].idleTimerDisabled = YES;
-    
+    // Audit M6: idle timer is claimed in viewWillAppear/
+    // viewDidAppear via the chrome owner token — a loaded
+    // but never-pushed screen no longer disables it.
+
     _settings = [[[DataManager alloc] init] getSettings];
     
     _stageLabel = [[UILabel alloc] init];
@@ -497,8 +508,9 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
     _streamMan = [[StreamManager alloc] initWithConfig:self.streamConfig
                                             renderView:_streamView
                                    connectionCallbacks:self];
-    NSOperationQueue* opQueue = [[NSOperationQueue alloc] init];
-    [opQueue addOperation:_streamMan];
+    _gpStreamQueue = [[NSOperationQueue alloc] init];
+    _gpStreamQueue.maxConcurrentOperationCount = 1;
+    [_gpStreamQueue addOperation:_streamMan];
     
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(applicationWillResignActive:)
@@ -1411,12 +1423,7 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
     // The repeating stats timer retains this controller; the normal
     // exit path invalidates it in returnToMainFrame, so do the same
     // here before being removed from the stack.
-    [_statsUpdateTimer invalidate];
-    _statsUpdateTimer = nil;
-    if (_inactivityTimer != nil) {
-        [_inactivityTimer invalidate];
-        _inactivityTimer = nil;
-    }
+    [self gpInvalidateStreamTimers]; // Audit M12
     stack[index] = newStream;
     [nav setViewControllers:stack animated:NO];
     return YES; // Review-9 B-L4
@@ -1609,14 +1616,7 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
         // the successor keeps the idle timer disabled).
         [self gpReleaseStreamChrome];
         [_streamMan stopStream];
-        // Review-3 B1: the repeating stats timer retains this
-        // controller; leaving it running here leaks the screen.
-        [_statsUpdateTimer invalidate];
-        _statsUpdateTimer = nil;
-        if (_inactivityTimer != nil) {
-            [_inactivityTimer invalidate];
-            _inactivityTimer = nil;
-        }
+        [self gpInvalidateStreamTimers]; // Audit M12
         [[NSNotificationCenter defaultCenter] removeObserver:self];
     }
 }
@@ -1733,6 +1733,96 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
     }
 }
 
+// Audit M12: one invalidation point for every stream timer.
+- (void)gpInvalidateStreamTimers {
+    [_statsUpdateTimer invalidate];
+    _statsUpdateTimer = nil;
+    [_gpHistoryTimer invalidate];
+    _gpHistoryTimer = nil;
+    _gpHistorySamplingStarted = NO;
+    if (_inactivityTimer != nil) {
+        [_inactivityTimer invalidate];
+        _inactivityTimer = nil;
+    }
+}
+
+// Audit M4: bounded auto-reconnect. A transient drop
+// after a connection that had started retries up to 3
+// times (1.5 s / 3 s / 6 s) by swapping in a fresh stream
+// screen through the same restart path the panel uses —
+// the host session resumes, stats/idle state carry over
+// like a restart, and a 30 s stable connection resets
+// the budget so a flapping link cannot loop forever.
+// Graceful/protected/frame-conversion endings, power
+// actions, modals, background and launch failures stay
+// manual, exactly as before.
+- (BOOL)gpCanAutoReconnect {
+    return !_gpTornDown && !_gpStreamFailed
+        && !_gpPowerActionInFlight && !_gpReconnectScheduled
+        && self.gpReconnectAttempt < 3
+        && [UIApplication sharedApplication].applicationState
+            == UIApplicationStateActive
+        && self.presentedViewController == nil
+        && self.navigationController != nil;
+}
+
+- (void)gpScheduleAutoReconnect {
+    _gpReconnectScheduled = YES;
+    NSInteger attempt = self.gpReconnectAttempt + 1;
+    [self gpInvalidateStreamTimers];
+    _stageLabel.text = [NSString stringWithFormat:
+        @"Connection lost — reconnecting (%ld/3)…", (long)attempt];
+    [_stageLabel sizeToFit];
+    _stageLabel.center = CGPointMake(self.view.frame.size.width / 2,
+                                     _stageLabel.center.y);
+    _stageLabel.hidden = NO;
+    [_spinner startAnimating];
+    NSTimeInterval delay = attempt == 1 ? 1.5 : (attempt == 2 ? 3.0 : 6.0);
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(delay * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        StreamFrameViewController *strongSelf = weakSelf;
+        if (strongSelf == nil || strongSelf->_gpTornDown
+            || strongSelf->_gpPowerActionInFlight
+            || strongSelf->_gpStreamFailed
+            || [UIApplication sharedApplication].applicationState
+                != UIApplicationStateActive
+            || strongSelf.presentedViewController != nil) {
+            return;
+        }
+        UIViewController *newStream = [[GPSessionController sharedController]
+            streamViewControllerForRestartOfConfig:strongSelf.streamConfig];
+        UINavigationController *nav = strongSelf.navigationController;
+        NSMutableArray<UIViewController *> *stack =
+            [nav.viewControllers mutableCopy];
+        NSUInteger index = [stack indexOfObject:strongSelf];
+        if (newStream == nil || index == NSNotFound) {
+            // Fall back to the manual failure path.
+            [[GPStats shared] endSession];
+            [strongSelf gpReleaseIdleTimer];
+            UIAlertController *alert = [UIAlertController
+                alertControllerWithTitle:@"Connection Error"
+                message:@"The connection was lost and couldn't be restarted automatically. Launch the game again to reconnect."
+                preferredStyle:UIAlertControllerStyleAlert];
+            __weak typeof(strongSelf) alertSelf = strongSelf;
+            [alert addAction:[UIAlertAction
+                actionWithTitle:@"OK" style:UIAlertActionStyleDefault
+                handler:^(UIAlertAction *action) {
+                    [alertSelf returnToMainFrame];
+                }]];
+            [strongSelf gpPresentFailureAlert:alert];
+            return;
+        }
+        if ([newStream isKindOfClass:[StreamFrameViewController class]]) {
+            ((StreamFrameViewController *)newStream).gpReconnectAttempt =
+                attempt;
+        }
+        stack[index] = newStream;
+        [nav setViewControllers:stack animated:NO];
+    });
+}
+
 - (void) returnToMainFrame {
     _gpTornDown = YES; // Review-4 A-M7
     // Review-31: teardown-imminent FIRST — before the modal
@@ -1767,10 +1857,9 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
 #endif
     // Reset display mode back to default
     [self updatePreferredDisplayMode:NO];
-    
-    [_statsUpdateTimer invalidate];
-    _statsUpdateTimer = nil;
-    
+
+    [self gpInvalidateStreamTimers]; // Audit M12
+
     [self.navigationController popToRootViewControllerAnimated:YES];
 }
 
@@ -1788,6 +1877,7 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
                                                     selector:@selector(inactiveTimerExpired:)
                                                     userInfo:nil
                                                      repeats:NO];
+    _inactivityTimer.tolerance = 5.0; // Audit L1
 #endif
 }
 
@@ -1808,6 +1898,12 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
     }
 }
 
+// Audit L9 (accepted): backgrounding disconnects
+// immediately — iOS suspends the app, the host session
+// stays resumable, and holding a stream alive in the
+// background would burn host/battery for nothing.
+// Foreground return relaunches manually; transient
+// foreground drops are M4's auto-reconnect.
 // This fires when the home button is pressed
 - (void)applicationDidEnterBackground:(UIApplication *)application {
     Log(LOG_I, @"Terminating stream immediately for backgrounding");
@@ -1898,10 +1994,23 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
         // retains this screen and stops itself after
         // teardown (a restart swap's new screen starts its
         // own). GPStats drops samples with no session live.
+        self->_gpConnectionStartedOnce = YES; // Audit M4
+        if (self.gpReconnectAttempt > 0) {
+            // 30 s stable = budget reset (Audit M4).
+            __weak typeof(self) stableSelf = self;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                         30 * NSEC_PER_SEC),
+                           dispatch_get_main_queue(), ^{
+                StreamFrameViewController *strongStable = stableSelf;
+                if (strongStable != nil && !strongStable->_gpTornDown) {
+                    strongStable.gpReconnectAttempt = 0;
+                }
+            });
+        }
         if (!self->_gpHistorySamplingStarted) {
             self->_gpHistorySamplingStarted = YES;
             __weak typeof(self) weakSelf = self;
-            [NSTimer scheduledTimerWithTimeInterval:5.0 repeats:YES block:^(NSTimer *timer) {
+            self->_gpHistoryTimer = [NSTimer scheduledTimerWithTimeInterval:5.0 repeats:YES block:^(NSTimer *timer) {
                 __strong typeof(weakSelf) strongSelf = weakSelf;
                 if (strongSelf == nil || strongSelf->_gpTornDown) {
                     [timer invalidate];
@@ -1912,6 +2021,7 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
                     [[GPStats shared] recordStreamSampleRttMs:rttMs fps:fps];
                 }
             }];
+            self->_gpHistoryTimer.tolerance = 1.0; // Audit L1
         }
         // Leave the spinner spinning until it's obscured by
         // the first frame of video.
@@ -1964,6 +2074,7 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
                                                                      selector:@selector(updateStatsOverlay)
                                                                      userInfo:nil
                                                                       repeats:YES];
+            self->_statsUpdateTimer.tolerance = 0.2; // Audit L1
             }
             // GameParks v2.12: show the stats strip; the layout
             // pass moves the pill pair below it. (The strip is
@@ -1977,41 +2088,63 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
 
 - (void)connectionTerminated:(int)errorCode {
     Log(LOG_I, @"Connection terminated: %d", errorCode);
-    
     unsigned int portFlags = LiGetPortFlagsFromTerminationErrorCode(errorCode);
-    unsigned int portTestResults = LiTestClientConnectivity(CONN_TEST_SERVER, 443, portFlags);
-    
+
     dispatch_async(dispatch_get_main_queue(), ^{
-        // Review-5: a late termination for a screen already
-        // torn down (End Stream, restart swap) must not clear
-        // the new stream's idle-timer hold, present an alert on
-        // a popped controller, or pop the new stream to root
-        // via the graceful-termination path.
         if (self->_gpTornDown) {
             return;
         }
-        // Round-30: if the stream died before connecting, the
-        // pending stats session records nothing.
-        // Review-31: endSession, not discardPendingSession —
-        // a confirmed session kept counting while the
-        // failure alert sat on screen, ending only when the
-        // pop to root reached the tab controller, so alert
-        // dwell counted as playtime. endSession records the
-        // confirmed session up to now and discards a merely
-        // pending one; the tab controller's later endSession
-        // is then a no-op. After the torn-down guard, so a
-        // late termination from a swapped-out screen cannot
-        // end its successor's session.
+        // Audit M4: transient drop after a started
+        // connection retries bounded, before any failure
+        // state is recorded. Graceful/protected/frame-
+        // conversion endings are not transient.
+        if (self->_gpConnectionStartedOnce
+            && errorCode != ML_ERROR_GRACEFUL_TERMINATION
+            && errorCode != ML_ERROR_PROTECTED_CONTENT
+            && errorCode != ML_ERROR_FRAME_CONVERSION
+            && [self gpCanAutoReconnect]) {
+            [self gpScheduleAutoReconnect];
+            return;
+        }
+        [self gpInvalidateStreamTimers]; // Audit M12
         [[GPStats shared] endSession];
-        // v2.60 group C: deliberate power action — this
-        // termination is the point, not a failure.
         if (self->_gpPowerActionInFlight) {
             return;
         }
-        // Allow the display to go to sleep now (Review-30:
-        // only if this screen still owns the chrome).
         [self gpReleaseIdleTimer];
+        if (errorCode == ML_ERROR_GRACEFUL_TERMINATION) {
+            [self returnToMainFrame];
+            return;
+        }
+        // Audit L2: connectivity test off the failure path
+        // (it blocked this callback synchronously, and ran
+        // even for graceful/power endings).
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_global_queue(
+                           DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+            unsigned int portTestResults =
+                LiTestClientConnectivity(CONN_TEST_SERVER, 443, portFlags);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                StreamFrameViewController *strongSelf = weakSelf;
+                if (strongSelf == nil || strongSelf->_gpTornDown
+                    || strongSelf->_gpStreamFailed) {
+                    return;
+                }
+                [strongSelf gpPresentTerminationAlertForError:errorCode
+                                                    portFlags:portFlags
+                                              portTestResults:portTestResults];
+            });
+        });
+    });
 
+    [_streamMan stopStream];
+}
+
+// Audit L2: the alert half of connectionTerminated:,
+// presented once the async connectivity test answers.
+- (void)gpPresentTerminationAlertForError:(int)errorCode
+                                portFlags:(unsigned int)portFlags
+                          portTestResults:(unsigned int)portTestResults {
         NSString* title;
         NSString* message;
         
@@ -2085,9 +2218,6 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
             [weakSelf returnToMainFrame];
         }]];
         [self gpPresentFailureAlert:conTermAlert];
-    });
-
-    [_streamMan stopStream];
 }
 
 - (void) stageStarting:(const char*)stageName {
@@ -2122,12 +2252,21 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
     NSString *stage = stageName != NULL
         ? [NSString stringWithUTF8String:stageName] : @"";
 
-    unsigned int portTestResults = LiTestClientConnectivity(CONN_TEST_SERVER, 443, portTestFlags);
-
+    // Audit L2: test runs async below, not blocking here.
     dispatch_async(dispatch_get_main_queue(), ^{
         if (self->_gpTornDown) {
             return; // Review-5: see connectionTerminated:
         }
+        // Audit M4: a stage failure DURING a reconnect
+        // attempt (not a first launch, no port flags =
+        // not a firewall/auth-shaped failure) retries
+        // within the same bound.
+        if (self.gpReconnectAttempt > 0 && portTestFlags == 0
+            && [self gpCanAutoReconnect]) {
+            [self gpScheduleAutoReconnect];
+            return;
+        }
+        [self gpInvalidateStreamTimers]; // Audit M12
         // Review-31: end the stats session at the failure,
         // not after the alert dwell (see
         // connectionTerminated:). A merely pending session
@@ -2140,27 +2279,41 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
         // only if this screen still owns the chrome).
         [self gpReleaseIdleTimer];
 
-        NSString* message = [NSString stringWithFormat:@"%@ failed with error %d", stage, errorCode];
+        NSString* baseMessage = [NSString stringWithFormat:@"%@ failed with error %d", stage, errorCode];
         if (portTestFlags != 0) {
             char failingPorts[256];
             LiStringifyPortFlags(portTestFlags, "\n", failingPorts, sizeof(failingPorts));
-            message = [message stringByAppendingString:[NSString stringWithFormat:@"\n\nCheck your firewall and port forwarding rules for port(s):\n%s", failingPorts]];
+            baseMessage = [baseMessage stringByAppendingString:[NSString stringWithFormat:@"\n\nCheck your firewall and port forwarding rules for port(s):\n%s", failingPorts]];
         }
-        if (portTestResults != ML_TEST_RESULT_INCONCLUSIVE && portTestResults != 0) {
-            message = [message stringByAppendingString:@"\n\nYour device's network connection is blocking GameParks. Streaming may not work while connected to this network."];
-        }
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_global_queue(
+                           DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+            unsigned int portTestResults =
+                LiTestClientConnectivity(CONN_TEST_SERVER, 443, portTestFlags);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                StreamFrameViewController *strongSelf = weakSelf;
+                if (strongSelf == nil || strongSelf->_gpTornDown
+                    || strongSelf->_gpStreamFailed) {
+                    return;
+                }
+                NSString* message = baseMessage;
+                if (portTestResults != ML_TEST_RESULT_INCONCLUSIVE && portTestResults != 0) {
+                    message = [message stringByAppendingString:@"\n\nYour device's network connection is blocking GameParks. Streaming may not work while connected to this network."];
+                }
         
         UIAlertController* alert = [UIAlertController alertControllerWithTitle:@"Connection Failed"
                                                                        message:message
                                                                 preferredStyle:UIAlertControllerStyleAlert];
         [Utils addHelpOptionToDialog:alert];
-        __weak typeof(self) weakSelf = self; // Review-32: see connectionTerminated:
+        __weak typeof(strongSelf) alertSelf = strongSelf;
         [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(UIAlertAction* action){
-            [weakSelf returnToMainFrame];
+            [alertSelf returnToMainFrame];
         }]];
-        [self gpPresentFailureAlert:alert];
+        [strongSelf gpPresentFailureAlert:alert];
+            });
+        });
     });
-    
+
     [_streamMan stopStream];
 }
 
@@ -2171,8 +2324,7 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
         if (self->_gpTornDown) {
             return; // Review-5: see connectionTerminated:
         }
-        // Review-31: end the stats session at the failure
-        // (see connectionTerminated:).
+        [self gpInvalidateStreamTimers]; // Audit M12
         [[GPStats shared] endSession];
         // Allow the display to go to sleep now (Review-30:
         // only if this screen still owns the chrome).
@@ -2191,13 +2343,13 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
 }
 
 - (void)rumble:(unsigned short)controllerNumber lowFreqMotor:(unsigned short)lowFreqMotor highFreqMotor:(unsigned short)highFreqMotor {
-    Log(LOG_I, @"Rumble on gamepad %d: %04x %04x", controllerNumber, lowFreqMotor, highFreqMotor);
+    Log(LOG_D, @"Rumble on gamepad %d: %04x %04x", controllerNumber, lowFreqMotor, highFreqMotor); // Audit L3
     
     [_controllerSupport rumble:controllerNumber lowFreqMotor:lowFreqMotor highFreqMotor:highFreqMotor];
 }
 
 - (void) rumbleTriggers:(uint16_t)controllerNumber leftTrigger:(uint16_t)leftTrigger rightTrigger:(uint16_t)rightTrigger {
-    Log(LOG_I, @"Trigger rumble on gamepad %d: %04x %04x", controllerNumber, leftTrigger, rightTrigger);
+    Log(LOG_D, @"Trigger rumble on gamepad %d: %04x %04x", controllerNumber, leftTrigger, rightTrigger); // Audit L3
     
     [_controllerSupport rumbleTriggers:controllerNumber leftTrigger:leftTrigger rightTrigger:rightTrigger];
 }
@@ -2296,7 +2448,10 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
 - (void)didReceiveMemoryWarning
 {
     [super didReceiveMemoryWarning];
-    // Dispose of any resources that can be recreated.
+    // Audit M8: shed the decoded box-art cache under
+    // memory pressure instead of holding ~24 MB through
+    // the stream.
+    [GPGroupCBridge shedBoxArtCache];
 }
 
 - (void)gamepadPresenceChanged {
@@ -2375,6 +2530,19 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
 
 - (BOOL)shouldAutorotate {
     return YES;
+}
+
+// Audit M6: dealloc backstop — timers/observers/chrome
+// released even if willMove never ran.
+- (void)dealloc {
+    [_statsUpdateTimer invalidate];
+    [_gpHistoryTimer invalidate];
+    [_inactivityTimer invalidate];
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+    if (gpStreamChromeOwner == self) {
+        gpStreamChromeOwner = nil;
+        [UIApplication sharedApplication].idleTimerDisabled = NO;
+    }
 }
 
 - (BOOL)prefersPointerLocked {

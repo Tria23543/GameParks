@@ -10,6 +10,7 @@
 #import "Utils.h"
 
 #import <VideoToolbox/VideoToolbox.h>
+#import <AVFoundation/AVFoundation.h> // Audit M5
 
 #define SDL_MAIN_HANDLED
 #import <SDL.h>
@@ -61,6 +62,19 @@ static int audioFrameSize;
 
 static VideoDecoderRenderer* renderer;
 
+// Audit M5/L6: audio globals are serialised; interruption
+// and route changes are observed while audio runs.
+static NSLock* gpAudioLock;
+static id gpAudioInterruptionObserver;
+static id gpAudioRouteObserver;
+static BOOL gpAudioSessionActive;
+static void GPEnsureAudioLock(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        gpAudioLock = [[NSLock alloc] init];
+    });
+}
+
 // Review-12 B-M2: the locks were created check-then-set in
 // init — two Connections initialising concurrently (double
 // Connecting) could each create a different lock and then
@@ -105,7 +119,11 @@ void DrStop(void)
     GPEnsureConnectionLocks();
     // We return lastVideoStats because it is a complete 1 second window
     [videoStatsLock lock];
-    if (lastVideoStats.endTime != 0) {
+    // Audit M16: a window older than ~2 s is stale (dead
+    // connection) — report no stats instead of sampling
+    // it as current.
+    if (lastVideoStats.endTime != 0
+        && CACurrentMediaTime() - lastVideoStats.endTime <= 2.0) {
         memcpy(stats, &lastVideoStats, sizeof(*stats));
         [videoStatsLock unlock];
         return YES;
@@ -118,7 +136,11 @@ void DrStop(void)
 
 -(NSString*) getActiveCodecName
 {
-    switch (activeVideoFormat)
+    GPEnsureConnectionLocks(); // Audit M3
+    [videoStatsLock lock];
+    int gpFormat = activeVideoFormat;
+    [videoStatsLock unlock];
+    switch (gpFormat)
     {
         case VIDEO_FORMAT_H264:
             return @"H.264";
@@ -180,27 +202,36 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit)
         return DR_NEED_IDR;
     }
     
+    // Audit M2 (accepted, documented): per-frame malloc +
+    // copy stays. The buffer's ownership transfers to
+    // CMBlockBuffer (which free()s it) and a dozen failure
+    // paths free() it directly; a pool would need every
+    // one converted plus a custom block source, and a
+    // missed path is a use-after-free in the decode path.
+    // Same-size repeated malloc is thread-cache cheap.
+    // Audit M3/M16: all stats mutation under the lock
+    // readers use; dropped delta clamped (frame-number
+    // reset = new epoch, never negative dropped).
+    GPEnsureConnectionLocks();
+    [videoStatsLock lock];
     CFTimeInterval now = CACurrentMediaTime();
     if (!lastFrameNumber) {
         currentVideoStats.startTime = now;
         lastFrameNumber = decodeUnit->frameNumber;
     }
     else {
-        // Flip stats roughly every second
         if (now - currentVideoStats.startTime >= 1.0f) {
             currentVideoStats.endTime = now;
-            
-            [videoStatsLock lock];
             lastVideoStats = currentVideoStats;
-            [videoStatsLock unlock];
-            
             memset(&currentVideoStats, 0, sizeof(currentVideoStats));
             currentVideoStats.startTime = now;
         }
-        
-        // Any frame number greater than m_LastFrameNumber + 1 represents a dropped frame
-        currentVideoStats.networkDroppedFrames += decodeUnit->frameNumber - (lastFrameNumber + 1);
-        currentVideoStats.totalFrames += decodeUnit->frameNumber - (lastFrameNumber + 1);
+        int gpDropped = decodeUnit->frameNumber - (lastFrameNumber + 1);
+        if (gpDropped < 0) {
+            gpDropped = 0; // reset/backwards: new epoch
+        }
+        currentVideoStats.networkDroppedFrames += gpDropped;
+        currentVideoStats.totalFrames += gpDropped;
         lastFrameNumber = decodeUnit->frameNumber;
     }
     
@@ -238,6 +269,7 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit)
             currentVideoStats.framesWithRenderQueue++;
         }
     }
+    [videoStatsLock unlock];
 
     PLENTRY entry = decodeUnit->bufferList;
     while (entry != NULL) {
@@ -276,8 +308,10 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit)
     if (gpSubmitEndUs >= gpSubmitStartUs) {
         uint64_t submitUs = gpSubmitEndUs - gpSubmitStartUs;
         if (submitUs <= 1000000) {
+            [videoStatsLock lock];
             currentVideoStats.totalDecodeSubmitUs += (int64_t)submitUs;
             currentVideoStats.framesWithDecodeSubmit++;
+            [videoStatsLock unlock];
         }
     }
     return ret;
@@ -287,7 +321,71 @@ int ArInit(int audioConfiguration, POPUS_MULTISTREAM_CONFIGURATION opusConfig, v
 {
     int err;
     SDL_AudioSpec want, have;
-    
+
+    // Audit L6: re-entry cleans the previous setup first
+    // instead of leaking/overwriting live globals. One
+    // active connection is the design (initLock in main).
+    GPEnsureAudioLock();
+    if (audioDevice != 0 || opusDecoder != NULL || audioBuffer != NULL) {
+        ArCleanup();
+    }
+    // Audit M5: session category + activation BEFORE the
+    // device opens, errors checked (was one unguarded line
+    // after playback started, never activated/restored).
+    NSError* gpSessionError = nil;
+    AVAudioSession* gpSession = [AVAudioSession sharedInstance];
+    if (![gpSession setCategory:AVAudioSessionCategoryPlayback
+                    withOptions:AVAudioSessionCategoryOptionMixWithOthers
+                          error:&gpSessionError]) {
+        Log(LOG_W, @"Audio session category failed: %@", gpSessionError);
+    }
+    gpSessionError = nil;
+    if (![gpSession setActive:YES error:&gpSessionError]) {
+        Log(LOG_W, @"Audio session activation failed: %@", gpSessionError);
+    } else {
+        gpAudioSessionActive = YES;
+    }
+    if (gpAudioInterruptionObserver == nil) {
+        gpAudioInterruptionObserver = [[NSNotificationCenter defaultCenter]
+            addObserverForName:AVAudioSessionInterruptionNotification
+                        object:nil
+                         queue:nil
+                    usingBlock:^(NSNotification* note) {
+            NSNumber* gpType = note.userInfo[AVAudioSessionInterruptionTypeKey];
+            GPEnsureAudioLock();
+            [gpAudioLock lock];
+            if (audioDevice != 0) {
+                if (gpType.unsignedIntegerValue
+                        == AVAudioSessionInterruptionTypeBegan) {
+                    SDL_PauseAudioDevice(audioDevice, 1);
+                    SDL_ClearQueuedAudio(audioDevice);
+                } else {
+                    NSError* gpErr = nil;
+                    [[AVAudioSession sharedInstance] setActive:YES
+                                                         error:&gpErr];
+                    SDL_PauseAudioDevice(audioDevice, 0);
+                }
+            }
+            [gpAudioLock unlock];
+        }];
+    }
+    if (gpAudioRouteObserver == nil) {
+        gpAudioRouteObserver = [[NSNotificationCenter defaultCenter]
+            addObserverForName:AVAudioSessionRouteChangeNotification
+                        object:nil
+                         queue:nil
+                    usingBlock:^(NSNotification* note) {
+            // Drop stale queued audio so the new route
+            // starts from live samples, not a backlog.
+            GPEnsureAudioLock();
+            [gpAudioLock lock];
+            if (audioDevice != 0) {
+                SDL_ClearQueuedAudio(audioDevice);
+            }
+            [gpAudioLock unlock];
+        }];
+    }
+
     if (SDL_InitSubSystem(SDL_INIT_AUDIO) < 0) {
         Log(LOG_E, @"Failed to initialize audio subsystem: %s\n", SDL_GetError());
         return -1;
@@ -327,17 +425,14 @@ int ArInit(int audioConfiguration, POPUS_MULTISTREAM_CONFIGURATION opusConfig, v
         return -1;
     }
     
-    // Start playback
     SDL_PauseAudioDevice(audioDevice, 0);
-    
-    // Disable lowering volume of other audio streams (SDL sets AVAudioSessionCategoryOptionDuckOthers by default)
-    [[AVAudioSession sharedInstance] setCategory:AVAudioSessionCategoryPlayback withOptions:AVAudioSessionCategoryOptionMixWithOthers error:nil];
-    
     return 0;
 }
 
 void ArCleanup(void)
 {
+    GPEnsureAudioLock();
+    [gpAudioLock lock];
     if (opusDecoder != NULL) {
         opus_multistream_decoder_destroy(opusDecoder);
         opusDecoder = NULL;
@@ -354,9 +449,30 @@ void ArCleanup(void)
     }
     
     SDL_QuitSubSystem(SDL_INIT_AUDIO);
+    [gpAudioLock unlock];
+    // Audit M5: observers out, session handed back so
+    // other audio un-ducks/resumes.
+    if (gpAudioInterruptionObserver != nil) {
+        [[NSNotificationCenter defaultCenter]
+            removeObserver:gpAudioInterruptionObserver];
+        gpAudioInterruptionObserver = nil;
+    }
+    if (gpAudioRouteObserver != nil) {
+        [[NSNotificationCenter defaultCenter]
+            removeObserver:gpAudioRouteObserver];
+        gpAudioRouteObserver = nil;
+    }
+    if (gpAudioSessionActive) {
+        gpAudioSessionActive = NO;
+        NSError* gpErr = nil;
+        [[AVAudioSession sharedInstance]
+            setActive:NO
+            withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
+                  error:&gpErr];
+    }
 }
 
-void ArDecodeAndPlaySample(char* sampleData, int sampleLength)
+static void GPArDecodeAndPlaySampleLocked(char* sampleData, int sampleLength)
 {
     int decodeLen;
 
@@ -715,3 +831,16 @@ void ClSetControllerLED(uint16_t controllerNumber, uint8_t r, uint8_t g, uint8_t
 }
 
 @end
+
+
+// Audit L6: decode/queue serialised against cleanup, so
+// teardown can never destroy the decoder/device under a
+// sample in flight. The H1 backpressure bound (50 ms)
+// caps how long cleanup can wait.
+void ArDecodeAndPlaySample(char* sampleData, int sampleLength)
+{
+    GPEnsureAudioLock();
+    [gpAudioLock lock];
+    GPArDecodeAndPlaySampleLocked(sampleData, sampleLength);
+    [gpAudioLock unlock];
+}

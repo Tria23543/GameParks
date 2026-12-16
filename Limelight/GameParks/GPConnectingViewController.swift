@@ -802,13 +802,22 @@ final class GPConnectingViewController: GPBaseViewController {
         // Review-12 B-M2: never push a second stream screen.
         // Nor push one at all once the run has failed.
         guard !launched, !failed, !cancelled else { return }
-        // Review-13 B-L4: push FIRST, side effects after. The
-        // stats session and noteStreamStarted (discovery stop,
-        // stream-active latch) used to run before gpPushOnce —
-        // when the push was refused (transition running, not
-        // topmost) a phantom session ran and discovery stayed
-        // stopped with no stream on screen.
+        // Audit L8: pending session + stream-active latch
+        // BEFORE the push (pushing runs viewDidLoad, which
+        // starts the stream) — with rollback if the push is
+        // refused, so Review-13's phantom-session case
+        // still cannot happen.
+        let settings = DataManager().getSettings()
+        GPStats.shared.beginPendingSession(
+            appKey: GPCatalog.appKey(host: host, app: app),
+            appName: app.gpDisplayName(),
+            hostName: host.gpDisplayName(),
+            bitrateKbps: GPPerGameSettings.override(host: host, app: app)?.bitrateKbps
+                ?? settings?.bitrate?.intValue ?? 20000)
+        GPSessionController.shared().noteStreamStarted()
         guard gpPushOnce(streamVC) else {
+            GPStats.shared.discardPendingSession()
+            GPSessionController.shared().noteStreamEnded()
             pendingLaunchVC = nil // Review-15 B3
             setStep(2, state: .failed)
             showFailure(message: "The stream couldn't be started just now. Try again.")
@@ -816,24 +825,8 @@ final class GPConnectingViewController: GPBaseViewController {
         }
         launched = true
         pendingLaunchVC = nil // Review-15 B3
-        let settings = DataManager().getSettings()
-        // A-43: the stats session starts at the last responsible
-        // moment — immediately before the stream is handed over —
-        // so negotiation time is never counted as playtime.
-        // Round-30: pending until the stream actually
-        // connects (confirmPendingSession from the stream
-        // screen's connectionStarted) — a failed connection
-        // counts no playtime/session/last-played/data.
-        GPStats.shared.beginPendingSession(appKey: GPCatalog.appKey(host: host, app: app),
-                                    appName: app.gpDisplayName(),
-                                    hostName: host.gpDisplayName(),
-                                    // v2.60 group C: the bitrate this
-                                    // game actually streams at, so
-                                    // the data estimate follows a
-                                    // per-game override.
-                                    bitrateKbps: GPPerGameSettings.override(host: host, app: app)?.bitrateKbps
-                                        ?? settings?.bitrate?.intValue ?? 20000)
-        GPSessionController.shared().noteStreamStarted()
+        // Pending session + noteStreamStarted ran before
+        // the push above (Audit L8, with rollback).
     }
 
     private func refreshHost() {

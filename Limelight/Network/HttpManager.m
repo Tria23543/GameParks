@@ -152,6 +152,20 @@ didCompleteWithError:(NSError *)error {
     }
     dispatch_semaphore_signal(self.done);
 }
+// Audit M9: task-level challenge (shared session +
+// per-task delegate); same fail-closed forwarding.
+- (void)URLSession:(NSURLSession *)session
+              task:(NSURLSessionTask *)task
+didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
+ completionHandler:(void (^)(NSURLSessionAuthChallengeDisposition, NSURLCredential *))completionHandler {
+    HttpManager *manager = self.manager;
+    if (manager != nil) {
+        [manager URLSession:session didReceiveChallenge:challenge
+          completionHandler:completionHandler];
+    } else {
+        completionHandler(NSURLSessionAuthChallengeCancelAuthenticationChallenge, nil);
+    }
+}
 - (void)URLSession:(NSURLSession *)session
 didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
  completionHandler:(void (^)(NSURLSessionAuthChallengeDisposition, NSURLCredential *))completionHandler {
@@ -478,11 +492,25 @@ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
     // as the semaphore wait below (which also bounds a task
     // stuck before the resource clock starts).
     NSTimeInterval deadline = GPOverallDeadline(request.request);
-    NSURLSessionConfiguration *sessionConfig =
-        [NSURLSessionConfiguration ephemeralSessionConfiguration];
-    sessionConfig.timeoutIntervalForResource = deadline;
-    NSURLSession* urlSession = [NSURLSession sessionWithConfiguration:sessionConfig delegate:taskDelegate delegateQueue:nil];
-    NSURLSessionDataTask *task = [urlSession dataTaskWithRequest:request.request];
+    // Audit M9: one shared ephemeral session (connection
+    // reuse across polls) with a per-task delegate; the
+    // semaphore deadline below still bounds every request
+    // and cancels on expiry, redirect rejection, the
+    // 16 MB cap and cert pinning are unchanged. Resource
+    // timeout is the longest deadline any request type
+    // uses (pair PIN window); per-request bounds are the
+    // semaphore's job now.
+    static NSURLSession *gpSharedSession;
+    static dispatch_once_t gpSharedOnce;
+    dispatch_once(&gpSharedOnce, ^{
+        NSURLSessionConfiguration *config =
+            [NSURLSessionConfiguration ephemeralSessionConfiguration];
+        config.timeoutIntervalForResource = EXTRA_LONG_TIMEOUT_SEC + 15;
+        config.HTTPMaximumConnectionsPerHost = 4;
+        gpSharedSession = [NSURLSession sessionWithConfiguration:config];
+    });
+    NSURLSessionDataTask *task = [gpSharedSession dataTaskWithRequest:request.request];
+    task.delegate = taskDelegate;
     [task resume];
     long waitResult = dispatch_semaphore_wait(taskDelegate.done,
         dispatch_time(DISPATCH_TIME_NOW, (int64_t)(deadline * NSEC_PER_SEC)));
@@ -513,7 +541,8 @@ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
             requestResp = [HttpManager fixXmlVersion:data];
         }
     }
-    [urlSession invalidateAndCancel];
+    // Shared session stays alive for reuse (Audit M9);
+    // a timed-out task was cancelled above.
 
     if (!respError && request.response) {
         // v2.60 group C: Apollo fields are trusted only

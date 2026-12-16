@@ -104,6 +104,7 @@
       removalGeneration:_removalGeneration];
     
     _opQueue = [[NSOperationQueue alloc] init];
+    _opQueue.maxConcurrentOperationCount = 4; // Audit M17
     _mdnsMan = [[MDNSManager alloc] initWithCallback:self];
     [CryptoManager generateKeyPairUsingSSL];
     _uniqueId = [IdManager getUniqueId];

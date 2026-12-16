@@ -3596,7 +3596,10 @@ static BOOL gpIsTypedSource(NSString *source) {
         }
     }
     
+    __weak typeof(self) gpWeakObserverSelf1 = self; // Audit M6
     _controllerConnectObserver = [[NSNotificationCenter defaultCenter] addObserverForName:GCControllerDidConnectNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
+        __strong typeof(gpWeakObserverSelf1) self = gpWeakObserverSelf1;
+        if (self == nil) { return; }
         Log(LOG_I, @"Controller connected!");
         // Review-24: a superseded stream's observers stay
         // registered until its cleanup, which can run after
@@ -3645,7 +3648,10 @@ static BOOL gpIsTypedSource(NSString *source) {
             [self->_delegate gamepadPresenceChanged];
         }
     }];
+    __weak typeof(self) gpWeakObserverSelf2 = self; // Audit M6
     _controllerDisconnectObserver = [[NSNotificationCenter defaultCenter] addObserverForName:GCControllerDidDisconnectNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
+        __strong typeof(gpWeakObserverSelf2) self = gpWeakObserverSelf2;
+        if (self == nil) { return; }
         Log(LOG_I, @"Controller disconnected!");
         // Review-24: a superseded stream's observers stay
         // registered until its cleanup, which can run after
@@ -3774,7 +3780,10 @@ static BOOL gpIsTypedSource(NSString *source) {
     }];
 
     if (@available(iOS 14.0, tvOS 14.0, *)) {
+        __weak typeof(self) gpWeakObserverSelf3 = self; // Audit M6
         _mouseConnectObserver = [[NSNotificationCenter defaultCenter] addObserverForName:GCMouseDidConnectNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
+            __strong typeof(gpWeakObserverSelf3) self = gpWeakObserverSelf3;
+            if (self == nil) { return; }
             Log(LOG_I, @"Mouse connected!");
             // Review-24: superseded stream's observer — see
             // the controller-connect guard above.
@@ -3803,7 +3812,10 @@ static BOOL gpIsTypedSource(NSString *source) {
             // Notify the delegate
             [self->_delegate mousePresenceChanged];
         }];
+        __weak typeof(self) gpWeakObserverSelf4 = self; // Audit M6
         _mouseDisconnectObserver = [[NSNotificationCenter defaultCenter] addObserverForName:GCMouseDidDisconnectNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
+            __strong typeof(gpWeakObserverSelf4) self = gpWeakObserverSelf4;
+            if (self == nil) { return; }
             Log(LOG_I, @"Mouse disconnected!");
             // Review-24: superseded stream's observer — see
             // the controller-connect guard above.
@@ -3836,7 +3848,10 @@ static BOOL gpIsTypedSource(NSString *source) {
         // stream (one already present at init is untracked —
         // the coalesced check on disconnect covers it).
         _gpConnectedKeyboards = [NSMutableSet set];
+        __weak typeof(self) gpWeakObserverSelf5 = self; // Audit M6
         _keyboardConnectObserver = [[NSNotificationCenter defaultCenter] addObserverForName:GCKeyboardDidConnectNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
+            __strong typeof(gpWeakObserverSelf5) self = gpWeakObserverSelf5;
+            if (self == nil) { return; }
             Log(LOG_I, @"Keyboard connected!");
             // Review-24: superseded stream's observer — see
             // the controller-connect guard above.
@@ -3874,7 +3889,10 @@ static BOOL gpIsTypedSource(NSString *source) {
             // Re-evaluate the on-screen control mode
             [self updateAutoOnScreenControlMode];
         }];
+        __weak typeof(self) gpWeakObserverSelf6 = self; // Audit M6
         _keyboardDisconnectObserver = [[NSNotificationCenter defaultCenter] addObserverForName:GCKeyboardDidDisconnectNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
+            __strong typeof(gpWeakObserverSelf6) self = gpWeakObserverSelf6;
+            if (self == nil) { return; }
             Log(LOG_I, @"Keyboard disconnected!");
             // Review-24: superseded stream's observer — see
             // the controller-connect guard above.
@@ -4039,6 +4057,17 @@ static BOOL gpIsTypedSource(NSString *source) {
         [self updateRightStick:_oscController x:0 y:0];
         [self updateFinished:_oscController];
     }
+}
+
+// Audit M6: backstop if cleanup never ran — observers
+// are weak-capturing now, so dealloc is reachable.
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:_controllerConnectObserver];
+    [[NSNotificationCenter defaultCenter] removeObserver:_controllerDisconnectObserver];
+    [[NSNotificationCenter defaultCenter] removeObserver:_mouseConnectObserver];
+    [[NSNotificationCenter defaultCenter] removeObserver:_mouseDisconnectObserver];
+    [[NSNotificationCenter defaultCenter] removeObserver:_keyboardConnectObserver];
+    [[NSNotificationCenter defaultCenter] removeObserver:_keyboardDisconnectObserver];
 }
 
 -(void) cleanup

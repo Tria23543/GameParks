@@ -30,6 +30,9 @@ extern NSNotificationName const GPStreamMenuDidDismissNotification;
 @interface StreamFrameViewController : UIViewController <ConnectionCallbacks, ControllerSupportDelegate, UserInteractionDelegate, UIScrollViewDelegate>
 #endif
 @property (nonatomic) StreamConfiguration* streamConfig;
+// Audit M4: bounded auto-reconnect attempt carried across
+// the restart-swap screens (0 = fresh launch).
+@property (nonatomic) NSInteger gpReconnectAttempt;
 
 -(void)updatePreferredDisplayMode:(BOOL)streamActive;
 

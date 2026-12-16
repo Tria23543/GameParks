@@ -736,6 +736,17 @@ final class GPGroupCBridge: NSObject {
         return true
     }
 
+    // Audit M8: box-art stand-down for streams.
+    @objc static func suspendBoxArtForStream() {
+        GPCatalog.suspendBoxArtForStream()
+    }
+    @objc static func resumeBoxArtAfterStream() {
+        GPCatalog.resumeBoxArtAfterStream()
+    }
+    @objc static func shedBoxArtCache() {
+        GPCatalog.shedBoxArtCache()
+    }
+
     @objc static func isPowerCommandName(_ name: String) -> Bool {
         GPPowerApps.isPowerCommandName(name)
     }

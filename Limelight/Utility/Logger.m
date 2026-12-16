@@ -8,7 +8,14 @@
 
 #import "Logger.h"
 
+// Audit L3: release builds log warnings/errors only
+// (per-IDR/per-rumble INFO also demoted at call sites);
+// debug builds keep INFO for development.
+#ifdef DEBUG
 static LogLevel LoggerLogLevel = LOG_I;
+#else
+static LogLevel LoggerLogLevel = LOG_W;
+#endif
 
 void LogTagv(LogLevel level, NSString* tag, NSString* fmt, va_list args);
 
