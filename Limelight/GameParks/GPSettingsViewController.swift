@@ -2091,6 +2091,15 @@ final class GPSettingsViewController: GPBaseViewController,
         cloudRow.subtitle = "Not set up yet — joins as a second host when one is ready"
         cloudRow.addTarget(self, action: #selector(cloudTapped), for: .touchUpInside)
         dynamicStack.addArrangedSubview(cloudRow)
+
+        // B-17: licence notices travel in the bundle (Licenses/)
+        // and are readable here.
+        dynamicStack.addArrangedSubview(gpSectionHeader("About"))
+        let licencesRow = GPRow()
+        licencesRow.titleLabel.text = "Open-source licences"
+        licencesRow.subtitle = "Moonlight engine and bundled libraries"
+        licencesRow.addTarget(self, action: #selector(licencesTapped), for: .touchUpInside)
+        dynamicStack.addArrangedSubview(licencesRow)
     }
 
     /// Engine level names (OnScreenControlsLevel): Off 0, Auto 1,
@@ -2181,6 +2190,10 @@ final class GPSettingsViewController: GPBaseViewController,
         UIPasteboard.general.string = lines.joined(separator: "\n")
         presentAlert(title: "Diagnostics copied",
                      message: "Version, current PC and last error are on the clipboard.")
+    }
+
+    @objc private func licencesTapped() {
+        gpPushOnce(GPLicencesViewController())
     }
 
     @objc private func cloudTapped() {
@@ -5044,5 +5057,57 @@ final class GPConnectionDiagnosticsViewController: GPBaseViewController {
         row.subtitle = subtitle
         row.valueLabel.text = value
         return row
+    }
+}
+
+
+// MARK: - Open-source licences (B-17)
+
+/// Reads the bundled Licenses/ folder (copied into both targets'
+/// Resources) so the notices that travel with the binary are also
+/// readable in the app. Missing folder degrades to a plain note,
+/// never a crash.
+final class GPLicencesViewController: GPBaseViewController {
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        contentStack.addArrangedSubview(
+            makeHeader(title: "Open-source licences",
+                       subtitle: "Notices for the engine and bundled libraries",
+                       showsBack: true))
+        let textView = UITextView()
+        textView.isEditable = false
+        textView.isSelectable = true
+        textView.backgroundColor = .clear
+        textView.textColor = GPColor.textSecondary
+        textView.font = GPFont.body(13)
+        textView.text = Self.bundledLicenceText()
+        textView.translatesAutoresizingMaskIntoConstraints = false
+        contentStack.addArrangedSubview(textView)
+        textView.heightAnchor.constraint(
+            equalTo: view.safeAreaLayoutGuide.heightAnchor,
+            multiplier: 0.72).isActive = true
+    }
+
+    private static func bundledLicenceText() -> String {
+        guard let dir = Bundle.main.url(forResource: "Licenses",
+                                        withExtension: nil),
+              let files = try? FileManager.default
+                .contentsOfDirectory(at: dir,
+                                     includingPropertiesForKeys: nil)
+        else {
+            return "Licence notices are missing from this build."
+        }
+        let texts = files
+            .filter { $0.pathExtension == "txt" }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+            .compactMap { url -> String? in
+                guard let body = try? String(contentsOf: url,
+                                             encoding: .utf8)
+                else { return nil }
+                return "===== \(url.lastPathComponent) =====\n\n" + body
+            }
+        return texts.isEmpty
+            ? "Licence notices are missing from this build."
+            : texts.joined(separator: "\n\n")
     }
 }

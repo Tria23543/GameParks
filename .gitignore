@@ -7,3 +7,11 @@ DerivedData
 
 # GameParks: the shared scheme must stay committed (CI builds with it)
 !**/xcschemes/GameParks.xcscheme
+
+# B-24: local build/package output (pipelines use lowercase build/)
+build/
+Payload/
+*.ipa
+*.ipa.sha256
+*.xcuserstate
+.swiftpm/

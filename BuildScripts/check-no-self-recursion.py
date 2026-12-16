@@ -26,12 +26,10 @@ ALLOWLIST = {
     # (file suffix, name): reason
 }
 
-# Exact round-15 patterns, checked even if the general pass
-# below is ever weakened.
-EXACT = [
-    (r"\[self\s+gpClaimDpadSlot\s*:", "gpClaimDpadSlot: self-call (A1)"),
-    (r"return\s+GPMemBIO\s*\(", "GPMemBIO self-return (B1)"),
-]
+# B-20: the former exact-pattern list was dead code (its loop
+# was `pass`); the general passes below already flag both
+# round-15 patterns (gpClaimDpadSlot: self-send, GPMemBIO
+# self-return), so the dead list was removed.
 
 
 def strip_comments_and_strings(src: str) -> str:
@@ -129,13 +127,6 @@ def check_file(path: Path):
     problems = []
     raw = path.read_text(errors="replace")
     src = strip_comments_and_strings(raw)
-    for pattern, label in EXACT:
-        # Only flag inside the defining file scope is overkill:
-        # neither selector/function may be called on self /
-        # returned anywhere (callers use gpClaimDpadSlot: on
-        # self legitimately from OTHER methods, so restrict
-        # the exact check to the definition body below).
-        pass
 
     # Objective-C method definitions: -/+ (type)name... { body }
     for m in re.finditer(r"^[-+]\s*\([^)]*\)\s*([A-Za-z_]\w*)", src, re.M):

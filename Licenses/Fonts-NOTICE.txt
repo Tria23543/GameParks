@@ -1,0 +1,8 @@
+Bundled fonts: Manrope (Regular/SemiBold/Bold/ExtraBold) and
+Sora (SemiBold/Bold/ExtraBold), in Limelight/GameParks/Fonts.
+
+Both families are distributed under the SIL Open Font License,
+Version 1.1. Full licence text:
+https://openfontlicense.org/open-font-license-official-text/
+(Full text and per-family copyright lines not bundled here;
+add them before any distribution beyond personal use.)

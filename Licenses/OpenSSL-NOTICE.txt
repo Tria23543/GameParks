@@ -1,0 +1,10 @@
+OpenSSL (SPM package krzyzanowskim/OpenSSL-Package, pinned in
+Package.resolved to 3.6.3000, revision
+a3809db22a45e3ff658377a24da252982a306b9b)
+
+OpenSSL is licensed under the Apache License, Version 2.0.
+Copyright The OpenSSL Project Authors / OpenSSL Software
+Foundation. Full licence text:
+https://www.apache.org/licenses/LICENSE-2.0
+(Full text not bundled here; add it before any distribution
+beyond personal use.)

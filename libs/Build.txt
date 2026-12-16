@@ -1,1 +1,5 @@
 Static libraries were built from https://github.com/cgutman/moonlight-mobile-deps using AppVeyor CI 
+
+See libs/PROVENANCE.md for versions, checksums (libs/SHA256SUMS),
+what is not recorded (upstream commit, configure flags), and the
+refresh procedure. See VENDORED.md for vendored source provenance.
