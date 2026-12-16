@@ -2747,8 +2747,49 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
 
 #pragma mark - Host actions (upstream: hostLongClicked menu)
 
+- (NSString *)gpWakeMACKeyForHost:(TemporaryHost *)host {
+    NSString *uuid = [host.uuid stringByTrimmingCharactersInSet:
+        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (uuid.length > 0) {
+        return [@"GPWakeMACOverride." stringByAppendingString:uuid];
+    }
+    NSString *mac = [self gpCanonicalMAC:host.mac];
+    if (mac != nil) {
+        return [@"GPWakeMACOverride.mac:" stringByAppendingString:mac];
+    }
+    return [NSString stringWithFormat:@"GPWakeMACOverride.nouuid:%@|%@",
+            [self gpCanonicalHostName:host.name] ?: @"",
+            host.address ?: @""];
+}
+
+- (NSString *)wakeMACOverrideForHost:(TemporaryHost *)host {
+    NSString *mac = [[NSUserDefaults standardUserDefaults]
+        stringForKey:[self gpWakeMACKeyForHost:host]];
+    return [WakeOnLanManager isValidMacAddress:mac] ? mac : nil;
+}
+
+- (NSString *)wakeMACForHost:(TemporaryHost *)host {
+    return [self wakeMACOverrideForHost:host] ?: host.mac;
+}
+
+- (BOOL)setWakeMACOverride:(NSString *)mac forHost:(TemporaryHost *)host {
+    NSString *trimmed = [mac stringByTrimmingCharactersInSet:
+        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    NSString *key = [self gpWakeMACKeyForHost:host];
+    if (trimmed.length == 0) {
+        [defaults removeObjectForKey:key];
+        return YES;
+    }
+    if (![WakeOnLanManager isValidMacAddress:trimmed]) {
+        return NO;
+    }
+    [defaults setObject:trimmed forKey:key];
+    return YES;
+}
+
 - (BOOL)canWakeHost:(TemporaryHost *)host {
-    return [WakeOnLanManager isValidMacAddress:host.mac];
+    return [WakeOnLanManager isValidMacAddress:[self wakeMACForHost:host]];
 }
 
 - (BOOL)wakeHost:(TemporaryHost *)host {
@@ -2761,7 +2802,7 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
     // promise — the success alert fired even when every
     // sendto failed. UDP sends to literal addresses (plus the
     // broadcast fallback) do not block meaningfully.
-    return [WakeOnLanManager wakeHost:host];
+    return [WakeOnLanManager wakeHost:host withMacAddress:[self wakeMACForHost:host]]; // v2.62 override wins
 }
 
 - (void)removeHost:(TemporaryHost *)host {
