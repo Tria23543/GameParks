@@ -351,6 +351,16 @@ final class GPGameViewController: GPBaseViewController {
         perGameRow.addTarget(self, action: #selector(perGameSettingsTapped), for: .touchUpInside)
         dynamicStack.addArrangedSubview(perGameRow)
 
+        let categoryRow = GPRow()
+        let gameCategories = GPGameCategories.categories(host: host, app: app)
+        categoryRow.titleLabel.text = "Categories"
+        categoryRow.subtitle = gameCategories.isEmpty
+            ? "Put this game in your own Library categories"
+            : gameCategories.joined(separator: ", ")
+        categoryRow.valueLabel.text = gameCategories.isEmpty ? "None" : "\(gameCategories.count)"
+        categoryRow.addTarget(self, action: #selector(categoriesTapped), for: .touchUpInside)
+        dynamicStack.addArrangedSubview(categoryRow)
+
         let launchRow = GPRow(showsChevron: false)
         launchRow.titleLabel.text = "Launch options"
         launchRow.subtitle = "Games start from Sunshine as-is"
@@ -400,6 +410,47 @@ final class GPGameViewController: GPBaseViewController {
         return !(app.id?.isEmpty ?? true)
             && current.appList.compactMap { $0 as? TemporaryApp }
                 .contains(where: { $0.id == app.id })
+    }
+
+    @objc private func categoriesTapped() {
+        guard membershipIsCurrent() else { markUnavailable(); return }
+        let sheet = UIAlertController(
+            title: "Categories",
+            message: "Tap a category to add or remove this game.",
+            preferredStyle: .actionSheet)
+        for name in GPGameCategories.names() {
+            let included = GPGameCategories.isIn(name, host: host, app: app)
+            sheet.addAction(UIAlertAction(
+                title: (included ? "✓ " : "") + name, style: .default) { [weak self] _ in
+                guard let self = self else { return }
+                GPGameCategories.set(name, included: !included,
+                                     host: self.host, app: self.app)
+                self.requestContentRebuild()
+            })
+        }
+        sheet.addAction(UIAlertAction(title: "New category…", style: .default) { [weak self] _ in
+            guard let self = self else { return }
+            let alert = UIAlertController(title: "New category", message: nil,
+                                          preferredStyle: .alert)
+            alert.addTextField { $0.placeholder = "Category name" }
+            alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+            alert.addAction(UIAlertAction(title: "Save", style: .default) { _ in
+                if let created = GPGameCategories.create(
+                    alert.textFields?.first?.text ?? "") {
+                    GPGameCategories.set(created, included: true,
+                                         host: self.host, app: self.app)
+                }
+                self.requestContentRebuild()
+            })
+            self.gpPresentOnce(alert)
+        })
+        sheet.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        if let popover = sheet.popoverPresentationController {
+            popover.sourceView = view
+            popover.sourceRect = CGRect(x: view.bounds.midX, y: view.bounds.midY,
+                                        width: 1, height: 1)
+        }
+        gpPresentOnce(sheet)
     }
 
     @objc private func playTapped(_ sender: UIButton) {

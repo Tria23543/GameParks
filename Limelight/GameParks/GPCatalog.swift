@@ -1752,3 +1752,104 @@ enum GPCatalog {
         favouritesLock.unlock()
     }
 }
+
+// MARK: - Custom library categories (v2.63 safe set)
+/// User categories, persisted device-locally. Assignments are
+/// keyed by the same host+app identity as favourites, so a
+/// category follows the game on that PC only.
+enum GPGameCategories {
+    private static let namesKey = "GPGameCategoryNamesV1"
+    private static let assignKey = "GPGameCategoryAssignmentsV1"
+    private static let lock = NSLock()
+
+    static func names() -> [String] {
+        lock.lock(); defer { lock.unlock() }
+        let raw = UserDefaults.standard.stringArray(forKey: namesKey) ?? []
+        var seen = Set<String>(); var out: [String] = []
+        for name in raw {
+            let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty, clean.count <= 40, seen.insert(clean.lowercased()).inserted {
+                out.append(clean)
+            }
+        }
+        return Array(out.prefix(50))
+    }
+
+    private static func assignments() -> [String: [String]] {
+        (UserDefaults.standard.dictionary(forKey: assignKey) as? [String: [String]]) ?? [:]
+    }
+
+    static func categories(host: TemporaryHost, app: TemporaryApp) -> [String] {
+        let key = GPCatalog.appKey(host: host, app: app)
+        lock.lock(); defer { lock.unlock() }
+        let valid = Set(names().map { $0.lowercased() })
+        return (assignments()[key] ?? []).filter { valid.contains($0.lowercased()) }
+    }
+
+    static func isIn(_ category: String, host: TemporaryHost, app: TemporaryApp) -> Bool {
+        categories(host: host, app: app).contains {
+            $0.caseInsensitiveCompare(category) == .orderedSame
+        }
+    }
+
+    @discardableResult
+    static func create(_ raw: String) -> String? {
+        let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, clean.count <= 40 else { return nil }
+        lock.lock(); defer { lock.unlock() }
+        var current = names()
+        if let existing = current.first(where: {
+            $0.caseInsensitiveCompare(clean) == .orderedSame }) { return existing }
+        guard current.count < 50 else { return nil }
+        current.append(clean)
+        UserDefaults.standard.set(current, forKey: namesKey)
+        return clean
+    }
+
+    static func rename(_ old: String, to raw: String) {
+        guard let clean = create(raw) else { return }
+        lock.lock(); defer { lock.unlock() }
+        var current = names().filter {
+            $0.caseInsensitiveCompare(old) != .orderedSame }
+        if !current.contains(where: {
+            $0.caseInsensitiveCompare(clean) == .orderedSame }) {
+            current.append(clean)
+        }
+        UserDefaults.standard.set(current, forKey: namesKey)
+        var map = assignments()
+        for (key, values) in map {
+            var next = values.map {
+                $0.caseInsensitiveCompare(old) == .orderedSame ? clean : $0 }
+            var seen = Set<String>()
+            next = next.filter { seen.insert($0.lowercased()).inserted }
+            map[key] = next
+        }
+        UserDefaults.standard.set(map, forKey: assignKey)
+    }
+
+    static func delete(_ name: String) {
+        lock.lock(); defer { lock.unlock() }
+        UserDefaults.standard.set(
+            names().filter { $0.caseInsensitiveCompare(name) != .orderedSame },
+            forKey: namesKey)
+        var map = assignments()
+        for (key, values) in map {
+            map[key] = values.filter {
+                $0.caseInsensitiveCompare(name) != .orderedSame }
+        }
+        UserDefaults.standard.set(map, forKey: assignKey)
+    }
+
+    static func set(_ category: String, included: Bool,
+                    host: TemporaryHost, app: TemporaryApp) {
+        guard let clean = create(category) else { return }
+        let key = GPCatalog.appKey(host: host, app: app)
+        lock.lock(); defer { lock.unlock() }
+        var map = assignments()
+        var values = (map[key] ?? []).filter {
+            $0.caseInsensitiveCompare(clean) != .orderedSame }
+        if included { values.append(clean) }
+        if values.isEmpty { map.removeValue(forKey: key) } else { map[key] = values }
+        UserDefaults.standard.set(map, forKey: assignKey)
+    }
+}

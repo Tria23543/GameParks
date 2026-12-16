@@ -21,6 +21,7 @@ final class GPLibraryViewController: GPBaseViewController {
     private let subtitleLabel = gpLabel(nil, font: GPFont.body(14), color: GPColor.textSecondary, lines: 2)
     private let searchField = UITextField()
     private var filter: Filter = .all
+    private var selectedCategory: String?
     private var chips: [Filter: GPChipButton] = [:]
     private let dynamicStack = UIStackView()
     /// A-74: the host the visible rows were rendered for.
@@ -594,7 +595,17 @@ final class GPLibraryViewController: GPBaseViewController {
             dynamicStack.addArrangedSubview(message)
         }
 
+        addCategoryRow(host: host)
         var apps = allApps
+        if let selectedCategory = selectedCategory {
+            if GPGameCategories.names().contains(where: {
+                $0.caseInsensitiveCompare(selectedCategory) == .orderedSame }) {
+                apps = apps.filter {
+                    GPGameCategories.isIn(selectedCategory, host: host, app: $0) }
+            } else {
+                self.selectedCategory = nil
+            }
+        }
         switch filter {
         case .all:
             break
@@ -643,6 +654,8 @@ final class GPLibraryViewController: GPBaseViewController {
             let subtitleParts = [
                 isFavourite ? "★ Pinned on Home" : nil,
                 perGame.map { "Per-game: \($0.summary)" },
+                GPGameCategories.categories(host: host, app: app).isEmpty
+                    ? nil : GPGameCategories.categories(host: host, app: app).joined(separator: ", "),
                 info.sourceTag,
             ].compactMap { $0 }
             let subtitle = subtitleParts.isEmpty
@@ -662,6 +675,113 @@ final class GPLibraryViewController: GPBaseViewController {
         } else {
             addHiddenHint(hiddenApps: hiddenApps)
         }
+    }
+
+
+    // MARK: - Custom categories (v2.63)
+    private func addCategoryRow(host: TemporaryHost) {
+        let scroll = UIScrollView()
+        scroll.showsHorizontalScrollIndicator = false
+        let row = UIStackView()
+        row.axis = .horizontal
+        row.spacing = 8
+        row.translatesAutoresizingMaskIntoConstraints = false
+        scroll.addSubview(row)
+        NSLayoutConstraint.activate([
+            row.topAnchor.constraint(equalTo: scroll.topAnchor),
+            row.bottomAnchor.constraint(equalTo: scroll.bottomAnchor),
+            row.leadingAnchor.constraint(equalTo: scroll.leadingAnchor),
+            row.trailingAnchor.constraint(equalTo: scroll.trailingAnchor),
+            row.heightAnchor.constraint(equalTo: scroll.heightAnchor),
+        ])
+        let allChip = GPChipButton(title: "All categories")
+        allChip.chipSelected = selectedCategory == nil
+        allChip.addAction(UIAction { [weak self] _ in
+            self?.selectedCategory = nil
+            self?.performContentRebuild()
+        }, for: .touchUpInside)
+        row.addArrangedSubview(allChip)
+        for name in GPGameCategories.names() {
+            let chip = GPChipButton(title: name)
+            chip.chipSelected = selectedCategory?.caseInsensitiveCompare(name) == .orderedSame
+            chip.accessibilityHint = "Long press to rename or delete this category."
+            chip.addAction(UIAction { [weak self] _ in
+                self?.selectedCategory = name
+                self?.performContentRebuild()
+            }, for: .touchUpInside)
+            chip.addInteraction(UIContextMenuInteraction(delegate: self))
+            chip.accessibilityIdentifier = "category:" + name
+            row.addArrangedSubview(chip)
+        }
+        let newChip = GPChipButton(title: "+ New category")
+        newChip.addAction(UIAction { [weak self] _ in
+            self?.promptCategoryName(title: "New category", initial: "") { name in
+                if let created = GPGameCategories.create(name) {
+                    self?.selectedCategory = created
+                }
+                self?.performContentRebuild()
+            }
+        }, for: .touchUpInside)
+        row.addArrangedSubview(newChip)
+        dynamicStack.addArrangedSubview(scroll)
+    }
+
+    fileprivate func promptCategoryName(title: String, initial: String,
+                                        done: @escaping (String) -> Void) {
+        let alert = UIAlertController(title: title, message: nil,
+                                      preferredStyle: .alert)
+        alert.addTextField { field in
+            field.text = initial
+            field.placeholder = "Category name"
+            field.autocapitalizationType = .words
+        }
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        alert.addAction(UIAlertAction(title: "Save", style: .default) { _ in
+            done(alert.textFields?.first?.text ?? "")
+        })
+        gpPresentOnce(alert)
+    }
+
+    fileprivate func categoryMenu(appKey key: String) -> UIMenu {
+        var children: [UIMenuElement] = GPGameCategories.names().map { name in
+            let included = categoryIncluded(appKey: key, category: name)
+            return UIAction(title: name,
+                            image: UIImage(systemName: included ? "checkmark.circle.fill" : "circle"),
+                            state: included ? .on : .off) { [weak self] _ in
+                self?.toggleCategory(appKey: key, category: name)
+            }
+        }
+        children.append(UIAction(title: "New category…",
+                                 image: UIImage(systemName: "plus")) { [weak self] _ in
+            self?.promptCategoryName(title: "New category", initial: "") { name in
+                if let created = GPGameCategories.create(name) {
+                    self?.toggleCategory(appKey: key, category: created, force: true)
+                }
+            }
+        })
+        return UIMenu(title: "Categories", image: UIImage(systemName: "folder"),
+                      children: children)
+    }
+
+    private func resolveApp(appKey key: String) -> (TemporaryHost, TemporaryApp)? {
+        guard let host = currentActionHost(),
+              let app = GPAppPrefs.visibleApps(for: host).first(where: {
+                  GPCatalog.appKey(host: host, app: $0) == key })
+        else { return nil }
+        return (host, app)
+    }
+
+    private func categoryIncluded(appKey key: String, category: String) -> Bool {
+        guard let (host, app) = resolveApp(appKey: key) else { return false }
+        return GPGameCategories.isIn(category, host: host, app: app)
+    }
+
+    fileprivate func toggleCategory(appKey key: String, category: String,
+                                    force: Bool = false) {
+        guard let (host, app) = resolveApp(appKey: key) else { return }
+        let included = force || !GPGameCategories.isIn(category, host: host, app: app)
+        GPGameCategories.set(category, included: included, host: host, app: app)
+        performContentRebuild()
     }
 
     /// Round-31: when a search or filter is active the
@@ -832,6 +952,34 @@ extension GPLibraryViewController: UIContextMenuInteractionDelegate {
     func contextMenuInteraction(_ interaction: UIContextMenuInteraction,
                                 configurationForMenuAtLocation location: CGPoint)
         -> UIContextMenuConfiguration? {
+        if let chip = interaction.view as? GPChipButton,
+           let identifier = chip.accessibilityIdentifier,
+           identifier.hasPrefix("category:") {
+            let name = String(identifier.dropFirst("category:".count))
+            return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
+                let rename = UIAction(title: "Rename category",
+                                      image: UIImage(systemName: "pencil")) { _ in
+                    self?.promptCategoryName(title: "Rename category", initial: name) { newName in
+                        GPGameCategories.rename(name, to: newName)
+                        if self?.selectedCategory?.caseInsensitiveCompare(name) == .orderedSame {
+                            self?.selectedCategory = GPGameCategories.names().first {
+                                $0.caseInsensitiveCompare(newName) == .orderedSame }
+                        }
+                        self?.performContentRebuild()
+                    }
+                }
+                let delete = UIAction(title: "Delete category",
+                                      image: UIImage(systemName: "trash"),
+                                      attributes: .destructive) { _ in
+                    GPGameCategories.delete(name)
+                    if self?.selectedCategory?.caseInsensitiveCompare(name) == .orderedSame {
+                        self?.selectedCategory = nil
+                    }
+                    self?.performContentRebuild()
+                }
+                return UIMenu(children: [rename, delete])
+            }
+        }
         guard let row = interaction.view as? GPAppRow,
               let key = row.appKey else { return nil }
         let pinned = isFavourite(appKey: key)
@@ -846,7 +994,7 @@ extension GPLibraryViewController: UIContextMenuInteractionDelegate {
                 image: UIImage(systemName: "slider.horizontal.3")) { _ in
                 self?.openPerGameSettings(appKey: key)
             }
-            return UIMenu(children: [toggle, perGame])
+            return UIMenu(children: [toggle, perGame, self?.categoryMenu(appKey: key) ?? UIMenu(children: [])])
         }
     }
 }
