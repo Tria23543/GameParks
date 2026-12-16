@@ -354,6 +354,7 @@ static float L3_Y;
     stick.borderWidth = 0.0f;
     stick.transform = CATransform3DIdentity;
     [self gpApplyOpacity]; // v2.59: twin follows restored artwork
+    [self gpApplySizeTransforms]; // v2.62: restore size scale (opacity no longer does)
 }
 
 // Review-13 A6: bump both pulse generations so any pending
@@ -486,7 +487,14 @@ static float L3_Y;
         _r2Button.opacity = base * (rightTrigger ? 0.55f : 1.0f);
         [CATransaction commit];
     }
-    [self gpApplySizeTransforms];
+    // v2.62 guard: opacity NEVER touches geometry. It used to
+    // re-apply the size transforms on every slider tick, and
+    // those read the already-transformed layer frames, so each
+    // tick drifted the clusters further from their rings and
+    // hit-testing/dead-zones no longer matched the artwork —
+    // screen and buttons stopped working after an opacity
+    // change. Size is applied only by setControlsSizePercent:,
+    // updateControls and the position editor.
 }
 
 - (void) setControlsOpacityPercent:(CGFloat)percent {
@@ -525,22 +533,26 @@ static float L3_Y;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     for (CALayer* layer in [self gpAllControlLayers]) {
+        // v2.62: derive spread from layer.position (the
+        // untransformed centre), never layer.frame — frame
+        // already includes the previous transform, so reading
+        // it compounded the offset on every re-apply.
         float dx = 0, dy = 0;
         float layerScale = scale;
         if (layer == _aButton || layer == _bButton
             || layer == _xButton || layer == _yButton) {
-            dx = (CGRectGetMidX(layer.frame) - BUTTON_CENTER_X) * (scale - 1.0f);
-            dy = (CGRectGetMidY(layer.frame) - BUTTON_CENTER_Y) * (scale - 1.0f);
+            dx = (layer.position.x - BUTTON_CENTER_X) * (scale - 1.0f);
+            dy = (layer.position.y - BUTTON_CENTER_Y) * (scale - 1.0f);
         } else if (layer == _upButton || layer == _downButton
                    || layer == _leftButton || layer == _rightButton) {
-            dx = (CGRectGetMidX(layer.frame) - D_PAD_CENTER_X) * (scale - 1.0f);
-            dy = (CGRectGetMidY(layer.frame) - D_PAD_CENTER_Y) * (scale - 1.0f);
+            dx = (layer.position.x - D_PAD_CENTER_X) * (scale - 1.0f);
+            dy = (layer.position.y - D_PAD_CENTER_Y) * (scale - 1.0f);
         } else if ([self gpFrosted]
                    && (layer == _selectButton || layer == _startButton
                        || layer == _frostGuide)) {
             float midX = (SELECT_X + START_X) / 2;
-            dx = (CGRectGetMidX(layer.frame) - midX) * (scale - 1.0f);
-            dy = (CGRectGetMidY(layer.frame) - SELECT_Y) * (scale - 1.0f);
+            dx = (layer.position.x - midX) * (scale - 1.0f);
+            dy = (layer.position.y - SELECT_Y) * (scale - 1.0f);
         }
         // LS/RS pulse sink composes with size, never replaces it.
         if (layer == _leftStick && (_gpPulseVisualFlags & LS_CLK_FLAG)) {
@@ -557,7 +569,7 @@ static float L3_Y;
 
 - (void) setControlsSizePercent:(CGFloat)percent {
     _gpSizePercent = MIN(MAX((float)percent, 70.0f), 130.0f);
-    [self gpApplyOpacity]; // applies opacity + size together
+    [self gpApplySizeTransforms]; // v2.62: size only, no opacity/geometry cross-talk
 }
 
 // GameParks v2.19: the Xbox arrangement, reorganised to the
@@ -708,8 +720,13 @@ static float L3_Y;
     _r3Button.borderWidth = 0.0f;
     _leftStick.borderWidth = 0.0f;
     _rightStick.borderWidth = 0.0f;
-    _leftStick.transform = CATransform3DIdentity;
-    _rightStick.transform = CATransform3DIdentity;
+    // v2.62: every layer back to identity before the redraw
+    // below sets frames — frame-under-transform corruption
+    // (see gpPlaceLayer) hit ABXY/PS5/stick layers that set
+    // frame directly. Size transforms re-apply at the end.
+    for (CALayer* gpLayer in [self gpAllControlLayers]) {
+        gpLayer.transform = CATransform3DIdentity;
+    }
     // Review-32: pulse artwork dies with the rebuild too
     // (drawSticks below repaints for the new layout; a
     // level that hides the sticks must not keep LS/RS
@@ -896,7 +913,10 @@ static float L3_Y;
     }
     // v2.59: redraws reset some layers' opacity/contents;
     // re-apply the chosen opacity (and twin artwork) last.
+    // v2.62: size transforms re-apply here explicitly now
+    // that opacity no longer does it as a side effect.
     [self gpApplyOpacity];
+    [self gpApplySizeTransforms];
     if (gpHadInput || _gpClearedSendOwed) {
         _gpClearedSendOwed = NO; // Review-19 A1
         [_controllerSupport updateFinished:_controller];
@@ -1099,11 +1119,15 @@ static float L3_Y;
 // handling follows on its own. Decorative background circles are
 // added first so the buttons draw and hit-test above them.
 - (void) gpPlaceLayer:(CALayer*)layer image:(UIImage*)image centerX:(float)cx centerY:(float)cy {
+    // v2.62: identity BEFORE frame — setting frame under a
+    // scale transform corrupts bounds/position (undefined
+    // per CALayer docs), which broke the layout on redraw
+    // (rotation/stream restart) whenever size != 100%.
+    layer.transform = CATransform3DIdentity;
     layer.frame = CGRectMake(cx - image.size.width / 2, cy - image.size.height / 2,
                              image.size.width, image.size.height);
     layer.contents = (id) image.CGImage;
     layer.opacity = [self gpBaseOpacity];
-    layer.transform = CATransform3DIdentity;
     [_view.layer addSublayer:layer];
 }
 
@@ -1664,7 +1688,7 @@ static float L3_Y;
             if (yLoc > lsMaxY) yLoc = lsMaxY;
             if (yLoc < lsMinY) yLoc = lsMinY;
             
-            _leftStick.frame = CGRectMake(xLoc - STICK_INNER_SIZE / 2, yLoc - STICK_INNER_SIZE / 2, STICK_INNER_SIZE, STICK_INNER_SIZE);
+            _leftStick.position = CGPointMake(xLoc, yLoc); // v2.62: position, not frame-under-transform
             
             float xStickVal = (xLoc - LS_CENTER_X) / (lsMaxX - LS_CENTER_X);
             float yStickVal = (yLoc - LS_CENTER_Y) / (lsMaxY - LS_CENTER_Y);
@@ -1692,7 +1716,7 @@ static float L3_Y;
             if (yLoc > rsMaxY) yLoc = rsMaxY;
             if (yLoc < rsMinY) yLoc = rsMinY;
             
-            _rightStick.frame = CGRectMake(xLoc - STICK_INNER_SIZE / 2, yLoc - STICK_INNER_SIZE / 2, STICK_INNER_SIZE, STICK_INNER_SIZE);
+            _rightStick.position = CGPointMake(xLoc, yLoc); // v2.62: position, not frame-under-transform
             
             float xStickVal = (xLoc - RS_CENTER_X) / (rsMaxX - RS_CENTER_X);
             float yStickVal = (yLoc - RS_CENTER_Y) / (rsMaxY - RS_CENTER_Y);
@@ -2048,7 +2072,7 @@ static float L3_Y;
             _r2Touch = nil;
             updated = true;
         } else if (touch == _lsTouch) {
-            _leftStick.frame = CGRectMake(LS_CENTER_X - STICK_INNER_SIZE / 2, LS_CENTER_Y - STICK_INNER_SIZE / 2, STICK_INNER_SIZE, STICK_INNER_SIZE);
+            _leftStick.position = CGPointMake(LS_CENTER_X, LS_CENTER_Y); // v2.62
             [_controllerSupport updateLeftStick:_controller x:0 y:0];
             // Review-3 A6: a latched LS (l3Set) survives stick-up.
             [self gpClearTouch:touch]; // Review-14 A-F7 (latch survives via recompute)
@@ -2080,7 +2104,7 @@ static float L3_Y;
             }
             updated = true;
         } else if (touch == _rsTouch) {
-            _rightStick.frame = CGRectMake(RS_CENTER_X - STICK_INNER_SIZE / 2, RS_CENTER_Y - STICK_INNER_SIZE / 2, STICK_INNER_SIZE, STICK_INNER_SIZE);
+            _rightStick.position = CGPointMake(RS_CENTER_X, RS_CENTER_Y); // v2.62
             [_controllerSupport updateRightStick:_controller x:0 y:0];
             [self gpClearTouch:touch];
             r3TouchStart = cancelled ? nil : [NSDate date];
@@ -2297,20 +2321,19 @@ static float L3_Y;
     [CATransaction setDisableActions:YES];
     for (CALayer* layer in [self gpLayersForPositionGroup:group]) {
         if (layer.superlayer != nil) {
-            CGRect frame = layer.frame;
-            frame.origin.x += dx;
-            frame.origin.y += dy;
-            layer.frame = frame;
+            // v2.62: shift position, never frame — the size
+            // transform may be live while editing, and frame
+            // writes under it corrupt bounds.
+            layer.position = CGPointMake(layer.position.x + dx,
+                                         layer.position.y + dy);
         }
     }
     // The frosted guide is decorative and sits between BACK
     // and START; keep it at their midpoint when either moves.
     if (([group isEqualToString:@"back"] || [group isEqualToString:@"start"])
         && _frostGuide.superlayer != nil) {
-        CGRect frame = _frostGuide.frame;
-        frame.origin.x = (SELECT_X + START_X) / 2 - frame.size.width / 2;
-        frame.origin.y = SELECT_Y - 4 - frame.size.height / 2;
-        _frostGuide.frame = frame;
+        _frostGuide.position = CGPointMake((SELECT_X + START_X) / 2,
+                                           SELECT_Y - 4); // v2.62
     }
     [CATransaction commit];
 }
@@ -2484,13 +2507,13 @@ static float L3_Y;
                                  _l1Button, _l2Button, _r1Button, _r2Button,
                                  _selectButton, _startButton]) {
             if (layer.superlayer != nil &&
+                // v2.62: layer.frame already includes the size
+                // transform; the old extra (scale-1)*size/2
+                // term double-counted it and dead zones
+                // swallowed most of the screen at 130%.
                 CGRectContainsPoint(CGRectInset(layer.frame,
-                    -(DEAD_ZONE_PADDING * [self gpEffectiveSizeScale]
-                      + MAX(0.0f, [self gpEffectiveSizeScale] - 1.0f)
-                        * MAX(layer.frame.size.width, layer.frame.size.height) / 2),
-                    -(DEAD_ZONE_PADDING * [self gpEffectiveSizeScale]
-                      + MAX(0.0f, [self gpEffectiveSizeScale] - 1.0f)
-                        * MAX(layer.frame.size.width, layer.frame.size.height) / 2)), loc)) {
+                    -(DEAD_ZONE_PADDING * [self gpEffectiveSizeScale]),
+                    -(DEAD_ZONE_PADDING * [self gpEffectiveSizeScale])), loc)) {
                 return true;
             }
         }
