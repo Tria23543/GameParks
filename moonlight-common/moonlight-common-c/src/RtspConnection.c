@@ -1157,21 +1157,21 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
         }
         EncryptionFeaturesEnabled = 0;
 
-        // Audit-net P2: an encrypted-RTSP session must
-        // actually advertise video+audio+control-v2
-        // encryption. A DESCRIBE that strips them (MITM
-        // on the plain-TCP leg, or a downgrading host)
-        // fails the handshake instead of silently
-        // streaming in the clear.
+        // Audit-net P2, corrected v2.65: real Sunshine/
+        // Apollo hosts offer an rtspenc session while
+        // advertising only a subset of media encryption
+        // (e.g. control+video, no audio), so hard-failing
+        // here broke every stream to such a host with
+        // RTSP handshake error -1 (device, 2026-12-17).
+        // The RTSP channel itself is still encrypted;
+        // negotiate whatever media encryption the host
+        // supports, as upstream does, and log the subset.
         if (encryptedRtspEnabled &&
                 (EncryptionFeaturesSupported &
                  (SS_ENC_VIDEO | SS_ENC_AUDIO | SS_ENC_CONTROL_V2)) !=
                 (SS_ENC_VIDEO | SS_ENC_AUDIO | SS_ENC_CONTROL_V2)) {
-            Limelog("Encrypted RTSP session but host does not advertise full stream encryption (supported=0x%x); refusing\n",
+            Limelog("Encrypted RTSP session with partial stream encryption support (supported=0x%x); continuing\n",
                     EncryptionFeaturesSupported);
-            freeMessage(&response);
-            ret = -1;
-            goto Exit;
         }
 
         // Parse the Opus surround parameters out of the RTSP DESCRIBE response.

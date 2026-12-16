@@ -174,7 +174,19 @@
     // Port: digits after the last ':' before any '/'.
     NSString *authority = [sessionUrl substringFromIndex:scheme.length + 3];
     NSRange slash = [authority rangeOfString:@"/"];
+    NSString *path = @"";
     if (slash.location != NSNotFound) {
+        // Preserve the host's path (v2.63 passed the URL
+        // through verbatim; dropping it could break hosts
+        // that route on it). Reject whitespace/control.
+        path = [authority substringFromIndex:slash.location];
+        if ([path rangeOfCharacterFromSet:
+                [NSCharacterSet whitespaceAndNewlineCharacterSet]].location != NSNotFound
+            || [path rangeOfCharacterFromSet:
+                [NSCharacterSet controlCharacterSet]].location != NSNotFound) {
+            *failed = YES;
+            return nil;
+        }
         authority = [authority substringToIndex:slash.location];
     }
     NSRange at = [authority rangeOfString:@"@" options:NSBackwardsSearch];
@@ -212,8 +224,8 @@
     if (!encrypted) {
         Log(LOG_W, @"Plain RTSP session URL accepted for local PC only");
     }
-    return [NSString stringWithFormat:@"%@://%@:%ld",
-        scheme, hostForUrl, (long)port];
+    return [NSString stringWithFormat:@"%@://%@:%ld%@",
+        scheme, hostForUrl, (long)port, path];
 }
 
 - (void)main {
