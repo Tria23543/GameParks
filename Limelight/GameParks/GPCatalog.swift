@@ -447,7 +447,7 @@ enum GPCatalog {
     /// The host's visible apps, name-sorted — the one list every
     /// screen renders from.
     static func sortedApps(for host: TemporaryHost) -> [TemporaryApp] {
-        let apps = host.appList.compactMap { $0 as? TemporaryApp }.filter { !$0.hidden }
+        let apps = host.appList.compactMap { $0 as? TemporaryApp }.filter { !$0.hidden && GPPowerApps.kind(ofAppNamed: $0.name) == nil } // v2.62: power entries are not games
         return apps.sorted {
             ($0.name ?? "").localizedCaseInsensitiveCompare($1.name ?? "") == .orderedAscending
         }

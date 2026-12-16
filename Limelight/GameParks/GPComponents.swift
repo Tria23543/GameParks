@@ -2005,8 +2005,15 @@ enum GPAppPrefs {
 
     /// Every app the screens should render: Sunshine-visible
     /// apps plus hidden ones the user chose to show here.
+    /// v2.62: power entries (Sleep/Shutdown/Restart PC) are
+    /// NEVER games — excluded here, the one list Library,
+    /// Home (favourites + Continue Playing), search, host
+    /// page and per-game settings all render from, so they
+    /// appear only in the Power menu (GPPowerApps reads the
+    /// raw app list itself).
     static func visibleApps(for host: TemporaryHost) -> [TemporaryApp] {
         let apps = host.appList.compactMap { $0 as? TemporaryApp }
+            .filter { GPPowerApps.kind(ofAppNamed: $0.name) == nil }
             .filter { !$0.hidden || isShownDespiteHidden(host: host, app: $0) }
         return apps.sorted {
             ($0.name ?? "").localizedCaseInsensitiveCompare($1.name ?? "") == .orderedAscending
@@ -2016,7 +2023,7 @@ enum GPAppPrefs {
     /// Apps Sunshine hides, for the unhide route.
     static func hiddenApps(for host: TemporaryHost) -> [TemporaryApp] {
         return host.appList.compactMap { $0 as? TemporaryApp }
-            .filter { $0.hidden }
+            .filter { $0.hidden && GPPowerApps.kind(ofAppNamed: $0.name) == nil } // v2.62
             .sorted {
                 ($0.name ?? "").localizedCaseInsensitiveCompare($1.name ?? "") == .orderedAscending
             }
