@@ -37,7 +37,7 @@ import GameController
     /// reconnect feedback also clears on a timeout.
     private var reconnectTimeoutWorkItem: DispatchWorkItem?
     /// UI-17: rendered games cap (Show all raises it).
-    private var visibleGamesLimit = 100
+    private var visibleGamesLimit = Int.max // pre-audit: all games shown
 
     @objc init(host: TemporaryHost) { // Review-13 B-L20
         self.host = host
@@ -220,7 +220,7 @@ import GameController
         if host.state == .online, session.lastPingMs(for: host) >= 0 {
             // Audit M9: this is a full server-info round
             // trip, not an ICMP ping — label it honestly.
-            let pingLabel = host.gpIsLocalConnection ? "Home PC response" : "PC response"
+            let pingLabel = host.gpIsLocalConnection ? "Home ping" : "Ping"
             statusCard.stack.addArrangedSubview(gpLabel("\(pingLabel) \(session.lastPingMs(for: host)) ms", font: GPFont.body(12, weight: .semibold), color: GPColor.accent, lines: 1))
         }
         dynamicStack.addArrangedSubview(statusCard)
@@ -354,7 +354,7 @@ import GameController
         let diagnosticsRow = GPRow()
         diagnosticsRow.titleLabel.text = "Connection diagnostics"
         diagnosticsRow.subtitle =
-            "PC response time, jitter and loss, with a suggested bitrate"
+            "Ping, jitter and loss, with a suggested bitrate"
         diagnosticsRow.addTarget(
             self, action: #selector(diagnosticsTapped),
             for: .touchUpInside)
@@ -369,10 +369,8 @@ import GameController
         powerRow.titleLabel.text = "Power"
         let powerApps = GPPowerApps.powerApps(for: host)
         if host.state == .offline {
-            // UI-31: Wake lives on the Wake PC button above;
-            // this row no longer duplicates that route.
             powerRow.subtitle = GPSessionController.shared().canWakeHost(host)
-                ? "Use Wake PC above while this PC is offline"
+                ? "Wake this PC"
                 : "This PC is offline"
         } else if !powerApps.isEmpty {
             powerRow.subtitle = powerApps.map { $0.kind.rawValue }
@@ -521,11 +519,13 @@ import GameController
             title: "Power — \(host.gpDisplayName(fallback: "your PC"))",
             message: nil, preferredStyle: .actionSheet)
         if host.state == .offline {
-            // UI-31: single Wake route — the Wake PC button
-            // on this page; the menu just points to it.
-            sheet.message = session.canWakeHost(host)
-                ? "This PC is offline — use the Wake PC button on this page to wake it."
-                : "This PC is offline and hasn't reported a usable MAC address, so it can't be woken from here."
+            if session.canWakeHost(host) {
+                sheet.addAction(UIAlertAction(title: "Wake PC", style: .default) { [weak self] _ in
+                    self?.wakeTapped()
+                })
+            } else {
+                sheet.message = "This PC is offline and hasn't reported a usable MAC address, so it can't be woken from here."
+            }
         } else if host.pairState != .paired {
             sheet.message = "Pair with this PC first — power actions run through Sunshine on the PC."
         } else {
@@ -541,6 +541,7 @@ import GameController
                 let help = commands.isEmpty
                     ? "Sunshine has no built-in sleep, shutdown or restart button.\n\nTo add one:\n1. Open Sunshine's web UI on the PC.\n2. Add an application named e.g. “Sleep PC” (or “Shutdown PC” / “Restart PC”).\n3. Set it to run detached, with the PC's sleep/shutdown/restart command.\n\nIt then appears here by itself."
                     : "This Apollo PC advertises server commands (\(commands.joined(separator: ", "))) — those run from the Power menu inside a stream.\n\nSleep/shutdown/restart entries can also be added as detached applications in Sunshine's web UI on the PC, named e.g. “Sleep PC”, set to run detached with the PC's sleep/shutdown/restart command."
+                sheet.message = help
                 sheet.addAction(UIAlertAction(
                     title: "How to set up power entries",
                     style: .default) { [weak self] _ in

@@ -2639,6 +2639,25 @@ static float L3_Y;
     return CGPointZero;
 }
 
+// Half-extent of a group's artwork (scaled), so clamping
+// keeps the whole control on screen — a fixed 28pt centre
+// margin clipped wide LB/LT pills at the left edge.
+- (CGSize) gpPositionGroupHalfExtent:(NSString*)group {
+    float scale = [self gpEffectiveSizeScale];
+    float halfW = 28.0f, halfH = 28.0f;
+    CGPoint centre = [self gpPositionGroupCenter:group];
+    for (CALayer* layer in [self gpLayersForPositionGroup:group]) {
+        if (layer.bounds.size.width <= 0) continue;
+        float dx = fabsf((float)layer.position.x - (float)centre.x)
+            + (float)layer.bounds.size.width * scale / 2.0f;
+        float dy = fabsf((float)layer.position.y - (float)centre.y)
+            + (float)layer.bounds.size.height * scale / 2.0f;
+        halfW = MAX(halfW, dx);
+        halfH = MAX(halfH, dy);
+    }
+    return CGSizeMake(halfW, halfH);
+}
+
 - (BOOL) gpPositionGroupVisible:(NSString*)group {
     for (CALayer* layer in [self gpLayersForPositionGroup:group]) {
         if (layer.superlayer != nil) return YES;
@@ -2747,13 +2766,14 @@ static float L3_Y;
         // editor uses (gpMovePositionGroup:byDelta:).
         CGPoint centre = [self gpPositionGroupCenter:group];
         CGSize bounds = _view.bounds.size;
-        if (bounds.width > 56) {
-            dx = MIN(MAX(dx, 28.0f - centre.x),
-                     bounds.width - 28.0f - centre.x);
+        CGSize half = [self gpPositionGroupHalfExtent:group];
+        if (bounds.width > half.width * 2) {
+            dx = MIN(MAX(dx, (float)half.width - centre.x),
+                     bounds.width - (float)half.width - centre.x);
         }
-        if (bounds.height > 56) {
-            dy = MIN(MAX(dy, 28.0f - centre.y),
-                     bounds.height - 28.0f - centre.y);
+        if (bounds.height > half.height * 2) {
+            dy = MIN(MAX(dy, (float)half.height - centre.y),
+                     bounds.height - (float)half.height - centre.y);
         }
         [self gpShiftPositionGroup:group dx:dx dy:dy];
     }
@@ -2987,13 +3007,16 @@ static float L3_Y;
     // slider does to the artwork around it.
     CGPoint centre = [self gpPositionGroupCenter:group];
     CGSize bounds = _view.bounds.size;
+    CGSize half = [self gpPositionGroupHalfExtent:group];
     float dx = (float)delta.x;
     float dy = (float)delta.y;
-    if (bounds.width > 56) {
-        dx = MIN(MAX(dx, 28.0f - centre.x), bounds.width - 28.0f - centre.x);
+    if (bounds.width > half.width * 2) {
+        dx = MIN(MAX(dx, (float)half.width - centre.x),
+                 bounds.width - (float)half.width - centre.x);
     }
-    if (bounds.height > 56) {
-        dy = MIN(MAX(dy, 28.0f - centre.y), bounds.height - 28.0f - centre.y);
+    if (bounds.height > half.height * 2) {
+        dy = MIN(MAX(dy, (float)half.height - centre.y),
+                 bounds.height - (float)half.height - centre.y);
     }
     [self gpShiftPositionGroup:group dx:dx dy:dy];
     NSMutableDictionary* working =

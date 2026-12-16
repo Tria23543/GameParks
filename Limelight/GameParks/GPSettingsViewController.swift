@@ -653,12 +653,7 @@ enum GPHostProfiles {
                 ?? cur?.framerate?.intValue ?? 60,
             bitrateKbps: optField("bitrateKbps", 1000...200000)
                 ?? cur?.bitrate?.intValue ?? 20000,
-            codec: optField("codec", 0...3).map { UInt32($0) },
-            audioChannels: optField("audioChannels", 2...8),
-            onscreenControls: optField("oscLevel", 0...3),
             optimizeGames: bundle["optimize"].map { $0 != 0 },
-            multiController: bundle["multiController"].map { $0 != 0 },
-            swapABXYButtons: bundle["swapABXY"].map { $0 != 0 },
             absoluteTouchMode: bundle["touchAbsolute"].map { $0 != 0 })
         guard saved else { return false }
         if bundle["layout"] != nil {
@@ -671,56 +666,12 @@ enum GPHostProfiles {
         if let size = bundle["size"], size.isFinite {
             GPSettingsStore.controllerSizePercent = size
         }
-        if bundle["aspect"] != nil {
-            GPSettingsStore.displayAspectMode =
-                intField("aspect", GPSettingsStore.displayAspectMode, 0...5)
-        }
-        if bundle["keyboard"] != nil {
-            GPSettingsStore.keyboardMode =
-                intField("keyboard", GPSettingsStore.keyboardMode, 0...1)
-        } else if bundle["keyboardMode"] != nil {
-            // Audit IN-23 spelling, older IN bundles.
-            GPSettingsStore.keyboardMode =
-                intField("keyboardMode", GPSettingsStore.keyboardMode, 0...1)
-        }
-        if let hidden = bundle["topButtonsHidden"], hidden.isFinite {
-            GPSettingsStore.topButtonsHidden = hidden != 0
-        }
-        // Opt-in sliders: -1 restores key absence.
-        func applyOptIn(_ field: String, _ key: String,
-                        _ range: ClosedRange<Double>) {
-            guard let value = bundle[field], value.isFinite
-            else { return }
-            if value < 0 {
-                UserDefaults.standard.removeObject(forKey: key)
-            } else {
-                UserDefaults.standard.set(
-                    min(max(value, range.lowerBound), range.upperBound),
-                    forKey: key)
-            }
-        }
-        applyOptIn("deadZone", "GPControllerDeadZone", 0...30)
-        applyOptIn("sensitivity", "GPControllerSensitivity", 50...150)
-        applyOptIn("vibration", "GPVibrationIntensity", 0...100)
+        // Pre-audit profile scope restored: switching PC
+        // must not silently change aspect, keyboard type,
+        // top-buttons visibility or stick/vibration feel —
+        // those are device choices, not per-PC ones. Stored
+        // fields from audit builds are ignored, not applied.
         return true
-    }
-
-    /// Audit D-25: apply a bundle's stored positions
-    /// (only when the bundle carries the field; older
-    /// bundles leave positions as they are).
-    private static func applyPositions(fromRawEntry raw: Any?) {
-        guard let entry = raw as? [String: Any],
-              let stored = entry["positions"] else { return }
-        let positions = GPPerGameSettings.validatedPositions(stored)
-            ?? [:]
-        for bucket in GPPerGameSettings.positionBuckets {
-            let key = "GPControllerPositions.v1." + bucket
-            if let groups = positions[bucket], !groups.isEmpty {
-                UserDefaults.standard.set(groups, forKey: key)
-            } else {
-                UserDefaults.standard.removeObject(forKey: key)
-            }
-        }
     }
 
     /// Audit D-11: bound the profile store. Entries
@@ -826,7 +777,6 @@ enum GPHostProfiles {
             // retries instead of snapshotting globals that
             // were never this host's into its profile.
             if applyBundle(bundle) {
-                applyPositions(fromRawEntry: raw[newKey])
                 UserDefaults.standard.set(newKey, forKey: activeKeyKey)
             }
         } else {
@@ -2091,7 +2041,7 @@ final class GPSettingsViewController: GPBaseViewController,
             // UI-23: same words as the behaviour — tapping
             // switches to this PC and opens its page.
             row.valueLabel.text = isSelectedHost
-                ? "Selected · Manage" : "Switch & manage"
+                ? "Selected" : "Manage"
             if isSelectedHost { row.valueLabel.textColor = GPColor.accent }
             // A-27 completed: tap identity rides on the row's
             // dedicated hostUUID, never accessibilityIdentifier.
@@ -2629,6 +2579,9 @@ func gpSegmented(items: [String]) -> UISegmentedControl {
     default: segmented.gpMaxTitlePointSize = 20
     }
     segmented.gpApplyDynamicTypeTitles()
+    // Segments shrink to the card, never widen the panel.
+    segmented.setContentCompressionResistancePriority(
+        .defaultLow, for: .horizontal)
     // UI-09: 44pt hit height (was ~32pt).
     segmented.heightAnchor.constraint(
         greaterThanOrEqualToConstant: 44).isActive = true
@@ -2777,8 +2730,13 @@ final class GPStreamPanelViewController: UIViewController {
         stack.translatesAutoresizingMaskIntoConstraints = false
         scroll.addSubview(stack)
 
+        // Restore pre-audit right-side panel: width must win
+        // over content intrinsic sizes (long multiline labels
+        // otherwise widen it to nearly full screen, clipping
+        // the left edge). 999 so a sub-384pt screen can still
+        // shrink it via the required leading cap below.
         let panelWidth = panelView.widthAnchor.constraint(equalToConstant: 360)
-        panelWidth.priority = .defaultHigh
+        panelWidth.priority = UILayoutPriority(999)
         NSLayoutConstraint.activate([
             backdropView.topAnchor.constraint(equalTo: view.topAnchor),
             backdropView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
@@ -2789,6 +2747,7 @@ final class GPStreamPanelViewController: UIViewController {
             panelView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
             panelView.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor),
             panelView.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor),
+            panelView.leadingAnchor.constraint(greaterThanOrEqualTo: view.leadingAnchor, constant: 12),
             panelWidth,
             panelView.widthAnchor.constraint(lessThanOrEqualTo: view.widthAnchor, constant: -24),
             scroll.topAnchor.constraint(equalTo: panelView.topAnchor),

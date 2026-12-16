@@ -102,6 +102,11 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
     OnScreenControls* onScreenControls;
     
     KeyboardInputField* keyInputField;
+    // Phone/PC toolbar item sets, swapped on toggle so the
+    // shortcut row (Win/Esc/Tab/Shift/Ctrl/Alt/Del) returns
+    // when switching back to Phone.
+    NSArray* _gpPhoneToolbarItems;
+    NSArray* _gpPcToolbarItems;
     BOOL isInputingText;
     NSMutableSet* keysDown;
     
@@ -2083,11 +2088,10 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
                 keyInputField.inputView = (gpKeyboardMode == 1)
                     ? [self gpPcKeyboardView] : nil;
 
-                if (gpKeyboardMode == 1) {
-                    [customToolbarView setItems:@[doneBarButton, keyboardTypeItem, flexibleSpace]];
-                } else {
-                    [customToolbarView setItems:[NSArray arrayWithObjects:doneBarButton, keyboardTypeItem, windowsBarButton, escapeBarButton, tabBarButton, shiftBarButton, controlBarButton, altBarButton, deleteBarButton, flexibleSpace, nil]];
-                }
+                _gpPcToolbarItems = @[doneBarButton, keyboardTypeItem, flexibleSpace];
+                _gpPhoneToolbarItems = [NSArray arrayWithObjects:doneBarButton, keyboardTypeItem, windowsBarButton, escapeBarButton, tabBarButton, shiftBarButton, controlBarButton, altBarButton, deleteBarButton, flexibleSpace, nil];
+                [customToolbarView setItems:(gpKeyboardMode == 1)
+                    ? _gpPcToolbarItems : _gpPhoneToolbarItems];
                 keyInputField.inputAccessoryView = customToolbarView;
 #endif
                 [keyInputField becomeFirstResponder];
@@ -2723,6 +2727,18 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
         }
         [self gpPcKeyboardResetState];
         keyInputField.inputView = nil;
+    }
+    // Restore the matching toolbar row: Phone gets the
+    // shortcut buttons back, PC drops them (its keyboard
+    // has those keys). Without this, opening in PC mode
+    // then switching to Phone left only X + Phone/PC.
+    UIToolbar* toolbar = (UIToolbar*)keyInputField.inputAccessoryView;
+    if ([toolbar isKindOfClass:[UIToolbar class]]) {
+        NSArray* items = (mode == 1)
+            ? _gpPcToolbarItems : _gpPhoneToolbarItems;
+        if (items != nil) {
+            [toolbar setItems:items animated:NO];
+        }
     }
     [keyInputField reloadInputViews];
 }

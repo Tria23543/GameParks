@@ -51,10 +51,8 @@ final class GPTabBarController: UITabBarController, UINavigationControllerDelega
                                            selectedImage: UIImage(systemName: "gearshape.fill"))
 
         viewControllers = [home, library, stats, settings]
-        let restoredTab = UserDefaults.standard.integer(forKey: "GPSelectedTab")
-        if (0..<4).contains(restoredTab) {
-            selectedIndex = restoredTab
-        }
+        // Pre-audit: always open on Home.
+        selectedIndex = 0
 
         let appearance = UITabBarAppearance()
         appearance.configureWithOpaqueBackground()

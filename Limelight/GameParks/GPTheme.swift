@@ -112,5 +112,13 @@ func gpLabel(_ text: String?, font: UIFont, color: UIColor, lines: Int = 0) -> U
     label.textColor = color
     label.numberOfLines = lines
     label.adjustsFontForContentSizeCategory = true
+    // Multiline labels must wrap inside their container,
+    // never widen it: intrinsic width is the full
+    // single-line text, which stretched the stream panel
+    // to nearly full screen.
+    if lines == 0 {
+        label.setContentCompressionResistancePriority(
+            .defaultLow, for: .horizontal)
+    }
     return label
 }

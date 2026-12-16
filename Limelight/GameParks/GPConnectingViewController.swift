@@ -224,23 +224,16 @@ final class GPConnectingViewController: GPBaseViewController {
             "Waking \(host.gpDisplayName(fallback: "your PC"))",
             resuming ? "Resuming the game" : "Starting the game",
             "Negotiating stream · \(streamSummary)",
-            "Controller", // UI-28: neutral until one actually connects
+            "Controller connected",
         ]
         originalStepTitles = stepTitles
         for title in stepTitles {
             contentStack.addArrangedSubview(makeStepRow(title: title))
         }
 
-        // A-50: an explicit way out, wired to the same cancelled
-        // flag as disappearing. UI-28: this Cancel is the one
-        // exit while connecting; the header Back is hidden
-        // (its button is the first arranged subview) so the
-        // screen never shows two exits for one state. The
-        // failure footer keeps its own Back and hides Cancel.
-        if let header = contentStack.arrangedSubviews.first as? UIStackView,
-           let back = header.arrangedSubviews.first as? UIButton {
-            back.isHidden = true
-        }
+        // A-50: an explicit way out, wired to the same
+        // cancelled flag as disappearing. Header Back stays
+        // visible as before the audit.
         let cancelButton = gpSecondaryButton("Cancel")
         cancelButton.accessibilityLabel = "Cancel connecting"
         cancelButton.addTarget(self, action: #selector(cancelTapped), for: .touchUpInside)
@@ -513,9 +506,6 @@ final class GPConnectingViewController: GPBaseViewController {
         let backButton = gpSecondaryButton("Back")
         backButton.addTarget(self, action: #selector(gpGoBack), for: .touchUpInside)
         footerStack.addArrangedSubview(backButton)
-        // UI-28: failure state has one exit (this Back);
-        // Cancel belongs to the connecting state only.
-        cancelButton?.isHidden = true
         // Round-32: the failure footer appears without a
         // screen change — announce it, or VoiceOver users
         // are left on a checklist that silently stopped.
@@ -532,7 +522,7 @@ final class GPConnectingViewController: GPBaseViewController {
         // must not start a second run over the first.
         guard failed else { return }
         footerStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
-        cancelButton?.isHidden = false // UI-28: connecting again
+        cancelButton?.isHidden = false
         // A-105: restore the original step titles as well as states.
         for index in stepRows.indices {
             let title = originalStepTitles.indices.contains(index) ? originalStepTitles[index] : nil

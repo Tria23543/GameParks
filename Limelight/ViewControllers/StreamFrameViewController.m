@@ -1648,7 +1648,10 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
                 CGFloat stripHeight = ceilf(_statsLabel.font.lineHeight) + 4;
                 _statsStrip.frame = CGRectMake(0, 0, bounds.size.width, stripHeight);
                 _statsLabel.frame = CGRectInset(_statsStrip.bounds, 2, 2);
-                pairY = stripHeight + 6;
+                // Pills below the strip AND the safe area,
+                // never overlapping the stats text.
+                pairY = MAX(stripHeight + 6,
+                            self.view.safeAreaInsets.top + 6);
             }
         }
         // GameParks v2.11: the exit and menu pills sit as one

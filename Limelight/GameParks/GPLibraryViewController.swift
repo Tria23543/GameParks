@@ -37,7 +37,7 @@ final class GPLibraryViewController: GPBaseViewController, UITextFieldDelegate {
     private weak var hiddenSectionHeader: UIView?
     /// UI-17: rendered-row cap (Show-all raises it); reset
     /// whenever the filter/search/host changes.
-    private var visibleRowLimit = 100
+    private var visibleRowLimit = Int.max
     /// UI-36: host the last render belonged to.
     private var lastHostKey: String?
     /// UI-36: switch-computer chip in the header.
@@ -141,15 +141,9 @@ final class GPLibraryViewController: GPBaseViewController, UITextFieldDelegate {
                                                name: .GPHostsChanged, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(stateChanged),
                                                name: .GPAppListChanged, object: nil)
-        // UI-26: restore the last filter/search across
-        // relaunch instead of always starting at All/empty.
-        switch UserDefaults.standard.string(forKey: "GPLibraryFilter") {
-        case "big": filter = .big
-        case "classics": filter = .classics
-        case "favourites": filter = .favourites
-        default: filter = .all
-        }
-        searchField.text = UserDefaults.standard.string(forKey: "GPLibrarySearch") ?? ""
+        // Pre-audit: Library always opens All/empty.
+        filter = .all
+        searchField.text = ""
         refreshChips()
         // A-73: chips take the scroll-safe path too.
         requestContentRebuild()
@@ -189,13 +183,13 @@ final class GPLibraryViewController: GPBaseViewController, UITextFieldDelegate {
             // UI-36: a new PC starts with a clean search.
             self?.searchField.text = ""
             self?.selectedCategory = nil
-            self?.visibleRowLimit = 100
+            self?.visibleRowLimit = Int.max
             self?.performContentRebuild()
         }
     }
 
     @objc private func searchChanged() {
-        visibleRowLimit = 100 // UI-17
+        visibleRowLimit = Int.max // UI-17
         UserDefaults.standard.set(searchField.text ?? "",
                                   forKey: "GPLibrarySearch") // UI-26
         // A-73: debounce keystrokes, then take the scroll-safe path.
@@ -567,7 +561,7 @@ final class GPLibraryViewController: GPBaseViewController, UITextFieldDelegate {
         searchWorkItem?.cancel()
         searchWorkItem = nil
         searchField.text = ""
-        visibleRowLimit = 100 // UI-17
+        visibleRowLimit = Int.max // UI-17
         persistFilter() // UI-26
         UserDefaults.standard.set("", forKey: "GPLibrarySearch")
         refreshChips()
@@ -601,7 +595,7 @@ final class GPLibraryViewController: GPBaseViewController, UITextFieldDelegate {
         case 3: filter = .favourites
         default: filter = .all
         }
-        visibleRowLimit = 100 // UI-17
+        visibleRowLimit = Int.max // UI-17
         persistFilter() // UI-26
         refreshChips()
         // A-73: chips take the scroll-safe path too.
@@ -645,7 +639,7 @@ final class GPLibraryViewController: GPBaseViewController, UITextFieldDelegate {
         if selectedCategoryHostKey != hostKey {
             if selectedCategoryHostKey != nil {
                 searchField.text = ""
-                visibleRowLimit = 100
+                visibleRowLimit = Int.max
                 UserDefaults.standard.set("", forKey: "GPLibrarySearch")
             }
             selectedCategoryHostKey = hostKey
@@ -1112,7 +1106,7 @@ final class GPLibraryViewController: GPBaseViewController, UITextFieldDelegate {
         // UI-14: discoverable sheet — grabber + detents.
         sheet.modalPresentationStyle = .pageSheet
         if let sheetController = sheet.sheetPresentationController {
-            sheetController.detents = [.medium(), .large()]
+            sheetController.detents = [.large()]
             sheetController.prefersGrabberVisible = true
         }
         gpPresentOnce(sheet)

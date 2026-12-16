@@ -686,7 +686,7 @@ func gpPresentHostSwitcher(from presenter: GPBaseViewController,
     }
     sheet.modalPresentationStyle = .pageSheet
     if let sheetController = sheet.sheetPresentationController {
-        sheetController.detents = [.medium(), .large()]
+        sheetController.detents = [.large()]
         sheetController.prefersGrabberVisible = true
     }
     presenter.gpPresentOnce(sheet)
@@ -751,7 +751,7 @@ final class GPHostSwitcherViewController: GPBaseViewController {
             let ping = session.lastPingMs(for: host)
             if host.state == .online, ping >= 0 {
                 subtitle += host.gpIsLocalConnection
-                    ? " · Home PC response \(ping) ms" : " · PC response \(ping) ms"
+                    ? " · Home ping \(ping) ms" : " · Ping \(ping) ms"
             }
             if isCurrent {
                 subtitle += "\nPairing, Wake PC and more"

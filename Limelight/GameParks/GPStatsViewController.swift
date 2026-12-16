@@ -162,7 +162,7 @@ final class GPStatsViewController: GPBaseViewController {
                 let showMore = gpSecondaryButton(
                     "Show all \(history.count) sessions")
                 showMore.addAction(UIAction { [weak self] _ in
-                    self?.historyLimit = 100
+                    self?.historyLimit = Int.max
                     self?.performContentRebuild()
                 }, for: .touchUpInside)
                 dynamicStack.addArrangedSubview(showMore)

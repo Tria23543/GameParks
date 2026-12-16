@@ -1469,15 +1469,6 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
         }
         return;
     }
-    if (!force && _hosts.count == 0 && _gpDidInitialAutoScan) {
-        if (completion != nil) {
-            dispatch_async(dispatch_get_main_queue(), completion);
-        }
-        return;
-    }
-    if (!force) {
-        _gpDidInitialAutoScan = YES;
-    }
     if (_scanInProgress) {
         // Round-32: join the sweep already running instead
         // of completing before it (or never).
@@ -1489,7 +1480,7 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
         return;
     }
     if (!force && _lastScanStart != nil
-        && [[NSDate date] timeIntervalSinceDate:_lastScanStart] < 120) {
+        && [[NSDate date] timeIntervalSinceDate:_lastScanStart] < 20) {
         if (completion != nil) {
             dispatch_async(dispatch_get_main_queue(), completion);
         }

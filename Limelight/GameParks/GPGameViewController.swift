@@ -594,7 +594,7 @@ final class GPGameViewController: GPBaseViewController {
         // UI-14: discoverable sheet — grabber + detents.
         sheet.modalPresentationStyle = .pageSheet
         if let sheetController = sheet.sheetPresentationController {
-            sheetController.detents = [.medium(), .large()]
+            sheetController.detents = [.large()]
             sheetController.prefersGrabberVisible = true
         }
         gpPresentOnce(sheet)
