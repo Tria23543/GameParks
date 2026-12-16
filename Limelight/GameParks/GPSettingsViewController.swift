@@ -478,6 +478,13 @@ enum GPHostProfiles {
             "opacity": GPSettingsStore.controllerOpacityPercent,
             "size": GPSettingsStore.controllerSizePercent,
             "optimize": (cur?.optimizeGames ?? true) ? 1 : 0,
+            // Audit IN-23: the rest of the controls bundle.
+            // Positions stay global/per-game (they are not
+            // per-PC), documented in the audit notes.
+            "oscLevel": Double(cur?.onscreenControls?.intValue ?? 1),
+            "swapABXY": (cur?.swapABXYButtons ?? false) ? 1 : 0,
+            "multiController": (cur?.multiController ?? false) ? 1 : 0,
+            "keyboardMode": Double(GPSettingsStore.keyboardMode),
         ]
     }
 
@@ -501,12 +508,23 @@ enum GPHostProfiles {
                               Double(range.upperBound))
             return Int(clamped)
         }
+        // Audit IN-23: old bundles without the new keys
+        // keep the current globals for those fields.
+        let cur = GPSettingsStore.current()
         let saved = GPSettingsStore.save(
             width: intField("width", 1920, 320...7680),
             height: intField("height", 1080, 240...4320),
             fps: intField("fps", 60, 1...240),
             bitrateKbps: intField("bitrateKbps", 20000, 1000...200000),
+            onscreenControls: intField("oscLevel",
+                cur?.onscreenControls?.intValue ?? 1, 0...3),
             optimizeGames: (bundle["optimize"] ?? 1) != 0,
+            multiController: bundle["multiController"] != nil
+                ? bundle["multiController"] != 0
+                : (cur?.multiController ?? false),
+            swapABXYButtons: bundle["swapABXY"] != nil
+                ? bundle["swapABXY"] != 0
+                : (cur?.swapABXYButtons ?? false),
             absoluteTouchMode: (bundle["touchAbsolute"] ?? 0) != 0)
         guard saved else { return false }
         GPSettingsStore.controllerLayout =
@@ -516,6 +534,10 @@ enum GPHostProfiles {
         }
         if let size = bundle["size"], size.isFinite {
             GPSettingsStore.controllerSizePercent = size
+        }
+        if bundle["keyboardMode"] != nil {
+            GPSettingsStore.keyboardMode =
+                intField("keyboardMode", GPSettingsStore.keyboardMode, 0...1)
         }
         return true
     }
@@ -624,6 +646,8 @@ final class GPGroupCBridge: NSObject {
             defaults.removeObject(forKey: GPPerGameSettings.activeOpacityKey)
             defaults.removeObject(forKey: GPPerGameSettings.activeSizeKey)
             defaults.removeObject(forKey: GPPerGameSettings.activePositionsKey)
+            defaults.removeObject(forKey: GPPerGameSettings.activeOscLevelKey)
+            defaults.removeObject(forKey: GPPerGameSettings.activeTouchAbsoluteKey)
             return nil
         }
         defaults.set(GPCatalog.appKey(host: host, app: app),
@@ -652,6 +676,18 @@ final class GPGroupCBridge: NSObject {
         } else {
             defaults.removeObject(forKey: GPPerGameSettings.activePositionsKey)
         }
+        // Audit IN-23: per-game level/touch for this stream.
+        if let oscLevel = override.oscLevel {
+            defaults.set(oscLevel, forKey: GPPerGameSettings.activeOscLevelKey)
+        } else {
+            defaults.removeObject(forKey: GPPerGameSettings.activeOscLevelKey)
+        }
+        if let touchAbsolute = override.touchAbsolute {
+            defaults.set(touchAbsolute,
+                         forKey: GPPerGameSettings.activeTouchAbsoluteKey)
+        } else {
+            defaults.removeObject(forKey: GPPerGameSettings.activeTouchAbsoluteKey)
+        }
         var result: [String: NSNumber] = [:]
         if let width = override.width { result["width"] = NSNumber(value: width) }
         if let height = override.height { result["height"] = NSNumber(value: height) }
@@ -665,6 +701,15 @@ final class GPGroupCBridge: NSObject {
         }
         if let size = override.sizePercent {
             result["sizePercent"] = NSNumber(value: size)
+        }
+        // Audit IN-23/IN-35: resolved per-game swap/multi
+        // ride the same dictionary into streamConfig, so
+        // the launch gamepad mask sees them too.
+        if let swapABXY = override.swapABXY {
+            result["swapABXY"] = NSNumber(value: swapABXY)
+        }
+        if let multiController = override.multiController {
+            result["multiController"] = NSNumber(value: multiController)
         }
         return result as NSDictionary
     }
@@ -940,6 +985,38 @@ final class GPSettingsViewController: GPBaseViewController,
         GPSettingsStore.controllerLayout = sender.selectedSegmentIndex
     }
 
+    @objc private func stickCurveChanged(_ sender: UISegmentedControl) {
+        UserDefaults.standard.set(sender.selectedSegmentIndex,
+                                  forKey: "GPStickCurve")
+    }
+
+    @objc private func stickClickModeChanged(_ sender: UISegmentedControl) {
+        UserDefaults.standard.set(sender.selectedSegmentIndex,
+                                  forKey: "GPStickClickMode")
+    }
+
+    @objc private func palmRadiusChanged(_ sender: UISegmentedControl) {
+        let values = [35.0, 45.0, 60.0]
+        guard values.indices.contains(sender.selectedSegmentIndex) else { return }
+        UserDefaults.standard.set(values[sender.selectedSegmentIndex],
+                                  forKey: "GPPalmRadius")
+    }
+
+    @objc private func resetAllPositionsTapped() {
+        let alert = UIAlertController(
+            title: "Reset all control positions?",
+            message: "PS5 and Xbox, Full and Simple arrangements all return to their default positions. Per-game positions are not changed.",
+            preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        alert.addAction(UIAlertAction(title: "Reset", style: .destructive) { _ in
+            for bucket in GPPerGameSettings.positionBuckets {
+                UserDefaults.standard.removeObject(
+                    forKey: "GPControllerPositions.v1." + bucket)
+            }
+        })
+        gpPresentOnce(alert)
+    }
+
     @objc private func moveControlsTapped() {
         let editor = GPPositionEditorViewController()
         editor.standalonePreview = true
@@ -1196,6 +1273,15 @@ final class GPSettingsViewController: GPBaseViewController,
         if controllers.isEmpty {
             controllerRow.subtitle = "Connect one to play with a gamepad"
             controllerRow.valueLabel.text = "Not connected"
+        } else if controllers.allSatisfy({ $0.extendedGamepad == nil }) {
+            // Audit IN-16: a micro/non-extended pad connects
+            // but cannot play — say so instead of silence.
+            // (The AutoGCGamepad complement path stays for
+            // pads iOS reports differently; full micro-pad
+            // play is not supported, documented.)
+            controllerRow.subtitle =
+                "Connected, but this controller type isn't supported for play — it needs an extended gamepad profile"
+            controllerRow.valueLabel.text = "Unsupported"
         } else {
             let names = controllers.compactMap { $0.vendorName }.filter { !$0.isEmpty }
             controllerRow.subtitle = names.isEmpty
@@ -1280,6 +1366,14 @@ final class GPSettingsViewController: GPBaseViewController,
         multiRow.onToggle = { isOn in GPSettingsStore.save(multiController: isOn) }
         dynamicStack.addArrangedSubview(multiRow)
 
+        // Audit IN-25: the emulated chords, documented where
+        // users look. They stay always-on (hosts/games rely
+        // on Select/Special existing); the combo is the
+        // documented way out, not a hidden trap.
+        dynamicStack.addArrangedSubview(gpLabel(
+            "Controller shortcuts: holding Select/Back (or Share) and pressing a face button sends the Guide/Special button; holding it with Start/Options quits the stream. The guide button on the on-screen Xbox layout sends Special too.",
+            font: GPFont.body(13), color: GPColor.textSecondary, lines: 0))
+
         let btMouseRow = GPSwitchRow()
         btMouseRow.titleLabel.text = "Bluetooth mouse"
         btMouseRow.subtitle = "Use a connected Bluetooth mouse in the stream"
@@ -1317,6 +1411,66 @@ final class GPSettingsViewController: GPBaseViewController,
             GPSettingsStore.vibrationIntensityPercent = percent
         })
 
+        // Audit IN-04/IN-07/IN-10/IN-14/IN-29/IN-33: feel
+        // and pointer options, all defaulting to shipped.
+        dynamicStack.addArrangedSubview(gpPercentSliderCard(
+            title: "Pointer sensitivity",
+            subtitle: "100% is the current speed — applies to relative touch, a Bluetooth mouse and the X1 mouse.",
+            minimum: 25, maximum: 300,
+            value: UserDefaults.standard.object(forKey: "GPPointerSensitivity") != nil
+                ? UserDefaults.standard.double(forKey: "GPPointerSensitivity") : 100) { percent in
+            UserDefaults.standard.set(percent, forKey: "GPPointerSensitivity")
+        })
+        let curveControl = gpSegmented(items: ["Linear", "Soft centre", "Aggressive"])
+        curveControl.selectedSegmentIndex = min(max(
+            UserDefaults.standard.integer(forKey: "GPStickCurve"), 0), 2)
+        curveControl.addTarget(self, action: #selector(stickCurveChanged(_:)),
+                               for: .valueChanged)
+        dynamicStack.addArrangedSubview(gpStreamPanelCard(
+            title: "Stick response curve", control: curveControl))
+        let invertRow = GPSwitchRow()
+        invertRow.titleLabel.text = "Invert stick Y"
+        invertRow.subtitle = "Flight-style: push up to look down, for both sticks"
+        invertRow.isOn = UserDefaults.standard.bool(forKey: "GPInvertStickY")
+        invertRow.onToggle = { isOn in
+            UserDefaults.standard.set(isOn, forKey: "GPInvertStickY")
+        }
+        dynamicStack.addArrangedSubview(invertRow)
+        let stickClickControl = gpSegmented(items: ["Tap", "Hold"])
+        stickClickControl.selectedSegmentIndex =
+            UserDefaults.standard.integer(forKey: "GPStickClickMode") == 1 ? 1 : 0
+        stickClickControl.addTarget(self, action: #selector(stickClickModeChanged(_:)),
+                                    for: .valueChanged)
+        dynamicStack.addArrangedSubview(gpStreamPanelCard(
+            title: "Stick click (L3/R3)", control: stickClickControl))
+        dynamicStack.addArrangedSubview(gpLabel(
+            "Tap: quick centre tap pulses L3/R3 (PS5 layout latches). Hold: press and hold the stick centre (or L3/R3) to keep it held, like sprint in many games.",
+            font: GPFont.body(13), color: GPColor.textSecondary, lines: 0))
+        let analogRow = GPSwitchRow()
+        analogRow.titleLabel.text = "Analog on-screen triggers"
+        analogRow.subtitle = "Slide up on LT/RT to press harder, down to ease off — off keeps them fully on/off"
+        analogRow.isOn = UserDefaults.standard.bool(forKey: "GPAnalogTriggers")
+        analogRow.onToggle = { isOn in
+            UserDefaults.standard.set(isOn, forKey: "GPAnalogTriggers")
+        }
+        dynamicStack.addArrangedSubview(analogRow)
+        let exactTextRow = GPSwitchRow()
+        exactTextRow.titleLabel.text = "Paste exact text"
+        exactTextRow.subtitle = "Send pasted text as-is instead of keystrokes — use when the PC keyboard layout isn't US. Some games and password fields ignore exact text."
+        exactTextRow.isOn = UserDefaults.standard.bool(forKey: "GPPreferExactText")
+        exactTextRow.onToggle = { isOn in
+            UserDefaults.standard.set(isOn, forKey: "GPPreferExactText")
+        }
+        dynamicStack.addArrangedSubview(exactTextRow)
+        let palmControl = gpSegmented(items: ["Sensitive", "Normal", "Strong"])
+        let palmValue = UserDefaults.standard.object(forKey: "GPPalmRadius") != nil
+            ? UserDefaults.standard.double(forKey: "GPPalmRadius") : 45
+        palmControl.selectedSegmentIndex = palmValue <= 35 ? 0 : (palmValue >= 60 ? 2 : 1)
+        palmControl.addTarget(self, action: #selector(palmRadiusChanged(_:)),
+                              for: .valueChanged)
+        dynamicStack.addArrangedSubview(gpStreamPanelCard(
+            title: "Palm rejection", control: palmControl))
+
         // v2.60: drag-to-move position editor (standalone
         // preview; the stream menu opens the same editor over
         // the live stream).
@@ -1340,6 +1494,14 @@ final class GPSettingsViewController: GPBaseViewController,
         importRow.addTarget(self, action: #selector(importLayoutTapped),
                             for: .touchUpInside)
         dynamicStack.addArrangedSubview(importRow)
+
+        // Audit IN-08/IN-22: reset every arrangement at once.
+        let resetAllRow = GPRow()
+        resetAllRow.titleLabel.text = "Reset all control positions"
+        resetAllRow.subtitle = "Every layout and level back to default positions — per-game positions are kept"
+        resetAllRow.addTarget(self, action: #selector(resetAllPositionsTapped),
+                              for: .touchUpInside)
+        dynamicStack.addArrangedSubview(resetAllRow)
 
         let statsRow = GPSwitchRow()
         statsRow.titleLabel.text = "Stats overlay"
@@ -2411,6 +2573,22 @@ final class GPStreamPanelViewController: UIViewController {
         oscRowRef = oscRow
         stack.addArrangedSubview(oscRow)
 
+        // Audit IN-24: level choice mid-stream, not just
+        // on/off. With a per-game override running the
+        // choice belongs to that game (IN-23).
+        let oscLevelControl = gpSegmented(items: ["Off", "Auto", "Simple", "Full"])
+        let gpActiveOsc = UserDefaults.standard.object(
+            forKey: GPPerGameSettings.activeOscLevelKey) as? NSNumber
+        let gpShownLevel = gpActiveOsc?.intValue ?? oscLevel
+        oscLevelControl.selectedSegmentIndex =
+            (0...3).contains(gpShownLevel) ? gpShownLevel : 1
+        oscLevelControl.isEnabled = !cur.absoluteTouchMode
+        oscLevelControl.alpha = cur.absoluteTouchMode ? 0.55 : 1
+        oscLevelControl.addTarget(self, action: #selector(oscLevelChanged(_:)),
+                                  for: .valueChanged)
+        stack.addArrangedSubview(gpStreamPanelCard(
+            title: "On-screen controls level", control: oscLevelControl))
+
         // v2.60: touch mode, live — the same setting as
         // Settings → Touch mode. Absolute sends touches
         // straight to the PC pointer (and hides the pad);
@@ -2493,8 +2671,54 @@ final class GPStreamPanelViewController: UIViewController {
         GPSettingsStore.keyboardMode = sender.selectedSegmentIndex
     }
 
+    @objc private func oscLevelChanged(_ sender: UISegmentedControl) {
+        guard (0...3).contains(sender.selectedSegmentIndex) else { return }
+        let level = sender.selectedSegmentIndex
+        if level > 0 {
+            UserDefaults.standard.set(level, forKey: "GPOscPreviousLevel")
+        }
+        if GPPerGameSettings.updateActiveStreamOverride(oscLevel: level) {
+            UserDefaults.standard.set(
+                level, forKey: GPPerGameSettings.activeOscLevelKey)
+        } else {
+            GPSettingsStore.save(onscreenControls: level)
+        }
+        if let oscRow = oscRowRef {
+            oscRow.isOn = level != 0
+            oscRow.subtitle = GPSettingsViewController.oscSubtitle(level: level)
+        }
+        delegate?.streamPanelDidChangeOnScreenControls()
+    }
+
     @objc private func touchModeChanged(_ sender: UISegmentedControl) {
         let absolute = sender.selectedSegmentIndex == 1
+        // Audit IN-23: per-game touch mode absorbs the choice.
+        if GPPerGameSettings.updateActiveStreamOverride(
+            touchAbsolute: absolute ? 1 : 0) {
+            UserDefaults.standard.set(
+                absolute ? 1 : 0,
+                forKey: GPPerGameSettings.activeTouchAbsoluteKey)
+            if let oscRow = oscRowRef {
+                if absolute {
+                    oscRow.subtitle = "Hidden — absolute touch is on (Settings → Touch mode)"
+                    oscRow.isOn = false
+                    oscRow.isUserInteractionEnabled = false
+                    oscRow.isEnabled = false
+                    oscRow.accessibilityTraits.insert(.notEnabled)
+                    oscRow.alpha = 0.55
+                } else {
+                    let level = GPSettingsStore.current()?.onscreenControls?.intValue ?? 0
+                    oscRow.subtitle = GPSettingsViewController.oscSubtitle(level: level)
+                    oscRow.isOn = level != 0
+                    oscRow.isUserInteractionEnabled = true
+                    oscRow.isEnabled = true
+                    oscRow.accessibilityTraits.remove(.notEnabled)
+                    oscRow.alpha = 1
+                }
+            }
+            delegate?.streamPanelDidChangeTouchMode(absolute)
+            return
+        }
         guard GPSettingsStore.save(absoluteTouchMode: absolute) else {
             // Save failed: snap back to what is persisted.
             sender.selectedSegmentIndex =
@@ -2702,7 +2926,7 @@ func gpControllerSizeCard(value: Double? = nil,
                           onChange: @escaping (Double) -> Void) -> UIView {
     gpPercentSliderCard(
         title: "Controller size",
-        subtitle: "100% is the current size — higher makes every button and stick bigger, lower makes them smaller.",
+        subtitle: "100% is the current size — higher makes every button and stick bigger, lower makes them smaller. On narrow screens the top end is capped so every control stays reachable on screen.",
         minimum: 70, maximum: 130,
         value: value ?? GPSettingsStore.controllerSizePercent,
         onChange: onChange)
@@ -3238,6 +3462,44 @@ final class GPPerGameSettingsViewController: GPBaseViewController {
             title: "Controller layout (global: \(GPSettingsStore.controllerLayout == 1 ? "Xbox" : "PS5"))",
             control: layout))
 
+        // Audit IN-23: per-game level / touch / swap / multi.
+        let oscLevelControl = gpSegmented(
+            items: ["Global", "Off", "Auto", "Simple", "Full"])
+        oscLevelControl.selectedSegmentIndex =
+            override.oscLevel.map { $0 + 1 } ?? 0
+        oscLevelControl.addTarget(self, action: #selector(perGameOscLevelChanged(_:)),
+                                  for: .valueChanged)
+        dynamicStack.addArrangedSubview(gpStreamPanelCard(
+            title: "On-screen controls (global: \(["Off", "Auto", "Simple", "Full"][min(max(global?.onscreenControls?.intValue ?? 1, 0), 3)]))",
+            control: oscLevelControl))
+
+        let touchControl = gpSegmented(items: ["Global", "Relative", "Absolute"])
+        touchControl.selectedSegmentIndex =
+            override.touchAbsolute.map { $0 + 1 } ?? 0
+        touchControl.addTarget(self, action: #selector(perGameTouchChanged(_:)),
+                               for: .valueChanged)
+        dynamicStack.addArrangedSubview(gpStreamPanelCard(
+            title: "Touch mode (global: \((global?.absoluteTouchMode ?? false) ? "Absolute" : "Relative"))",
+            control: touchControl))
+
+        let swapControl = gpSegmented(items: ["Global", "Off", "On"])
+        swapControl.selectedSegmentIndex =
+            override.swapABXY.map { $0 + 1 } ?? 0
+        swapControl.addTarget(self, action: #selector(perGameSwapChanged(_:)),
+                              for: .valueChanged)
+        dynamicStack.addArrangedSubview(gpStreamPanelCard(
+            title: "Swap A/B and X/Y (global: \((global?.swapABXYButtons ?? false) ? "On" : "Off"))",
+            control: swapControl))
+
+        let multiControl = gpSegmented(items: ["Global", "Off", "On"])
+        multiControl.selectedSegmentIndex =
+            override.multiController.map { $0 + 1 } ?? 0
+        multiControl.addTarget(self, action: #selector(perGameMultiChanged(_:)),
+                               for: .valueChanged)
+        dynamicStack.addArrangedSubview(gpStreamPanelCard(
+            title: "Multiple controllers (global: \((global?.multiController ?? false) ? "On" : "Off"))",
+            control: multiControl))
+
         // Safe-B: per-game touch controls — opacity, size
         // and moved positions for this game only, each
         // falling back to the global value until set.
@@ -3358,6 +3620,34 @@ final class GPPerGameSettingsViewController: GPBaseViewController {
     @objc private func layoutChanged(_ sender: UISegmentedControl) {
         var value = current
         value.layout = sender.selectedSegmentIndex <= 0
+            ? nil : sender.selectedSegmentIndex - 1
+        save(value)
+    }
+
+    @objc private func perGameOscLevelChanged(_ sender: UISegmentedControl) {
+        var value = current
+        value.oscLevel = sender.selectedSegmentIndex <= 0
+            ? nil : sender.selectedSegmentIndex - 1
+        save(value)
+    }
+
+    @objc private func perGameTouchChanged(_ sender: UISegmentedControl) {
+        var value = current
+        value.touchAbsolute = sender.selectedSegmentIndex <= 0
+            ? nil : sender.selectedSegmentIndex - 1
+        save(value)
+    }
+
+    @objc private func perGameSwapChanged(_ sender: UISegmentedControl) {
+        var value = current
+        value.swapABXY = sender.selectedSegmentIndex <= 0
+            ? nil : sender.selectedSegmentIndex - 1
+        save(value)
+    }
+
+    @objc private func perGameMultiChanged(_ sender: UISegmentedControl) {
+        var value = current
+        value.multiController = sender.selectedSegmentIndex <= 0
             ? nil : sender.selectedSegmentIndex - 1
         save(value)
     }

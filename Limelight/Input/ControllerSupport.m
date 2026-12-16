@@ -432,6 +432,27 @@ static BOOL gpIsTypedSource(NSString *source) {
         LiSendKeyboardEvent(keycode, down ? KEY_ACTION_DOWN : KEY_ACTION_UP, modifier);
     }
 }
++ (BOOL)gpKeyHeldForSource:(NSString *)source keycode:(short)keycode {
+    @synchronized ([GPInputGate class]) {
+        [self gpEnsureStorage];
+        return [gpKeysBySource[source]
+            containsObject:[self gpKeyIdentity:keycode]];
+    }
+}
++ (void)gpRepeatKey:(short)keycode source:(NSString *)source {
+    @synchronized ([GPInputGate class]) {
+        [self gpEnsureStorage];
+        NSNumber *identity = [self gpKeyIdentity:keycode];
+        if (gpInputSuspended || !gpGateEstablished
+            || ![gpKeysBySource[source] containsObject:identity]) {
+            return;
+        }
+        NSDictionary *spec = gpKeySpecsBySource[source][identity];
+        if (spec != nil) {
+            [self gpSendKeyLocked:spec down:YES];
+        }
+    }
+}
 + (void)gpKey:(short)keycode down:(BOOL)down modifier:(char)modifier
     nonNormalized:(BOOL)nonNormalized source:(NSString *)source {
     if (source.length == 0 || (keycode & 0x7FFF) == 0) {
@@ -1024,6 +1045,8 @@ static BOOL gpIsTypedSource(NSString *source) {
 #define EMULATING_SPECIAL    0x2
     
     bool _oscEnabled;
+    NSInteger _gpOscLayout; // Audit IN-15 (0 PS, 1 Xbox)
+    NSInteger _gpOscLevel; // resolved OnScreenControlsLevel
     // Review-4 A-M1: auto re-evaluation is live only while the
     // stored level is Auto (initAutoOnScreenControlMode: sets it,
     // a manual level clears it via gpSetOscAutoMode:).
@@ -1494,6 +1517,18 @@ static BOOL gpIsTypedSource(NSString *source) {
 // key's presence is the opt-in); sensitivity 100% is
 // the shipped response. Both unset/neutral returns the
 // values exactly as shipped.
+// Audit IN-10/IN-30: GPPointerSensitivity percent, 100 =
+// shipped feel everywhere it is applied.
++ (double)gpPointerSensitivityScale {
+    NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
+    if ([defaults objectForKey:@"GPPointerSensitivity"] == nil) {
+        return 1.0;
+    }
+    double percent = [defaults doubleForKey:@"GPPointerSensitivity"];
+    if (!isfinite(percent)) return 1.0;
+    return MIN(MAX(percent, 25.0), 300.0) / 100.0;
+}
+
 -(void) gpTransformPhysicalStickX:(short*)x y:(short*)y
 {
     NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
@@ -1511,15 +1546,33 @@ static BOOL gpIsTypedSource(NSString *source) {
             sensitivityPercent = MIN(MAX(stored, 50.0), 150.0);
         }
     }
-    if (deadZonePercent == 0.0 && sensitivityPercent == 100.0) {
+    // Audit IN-12/IN-04: radial dead zone with rescaling,
+    // response curve, invert-Y — same feel as OSC. Still
+    // opt-in: shipped bit-for-bit until a feel setting moves.
+    NSInteger gpCurve = MIN(MAX([defaults integerForKey:@"GPStickCurve"], 0), 2);
+    BOOL gpInvertY = [defaults boolForKey:@"GPInvertStickY"];
+    if (deadZonePercent == 0.0 && sensitivityPercent == 100.0
+        && gpCurve == 0 && !gpInvertY) {
         return; // shipped behaviour, bit for bit
     }
-    double threshold = deadZonePercent / 100.0 * 0x7FFE;
+    double deadZone = deadZonePercent / 100.0;
     double scale = sensitivityPercent / 100.0;
-    double newX = fabs((double)*x) < threshold ? 0.0 : *x * scale;
-    double newY = fabs((double)*y) < threshold ? 0.0 : *y * scale;
-    *x = (short)MIN(MAX(newX, -0x7FFE), 0x7FFE);
-    *y = (short)MIN(MAX(newY, -0x7FFE), 0x7FFE);
+    double exponent = gpCurve == 1 ? 1.35 : (gpCurve == 2 ? 0.75 : 1.0);
+    double fx = *x / 32766.0, fy = *y / 32766.0;
+    double magnitude = hypot(fx, fy);
+    if (magnitude < deadZone || magnitude == 0) {
+        fx = 0; fy = 0;
+    } else {
+        double scaled = (magnitude - deadZone) / MAX(1.0 - deadZone, 0.01);
+        scaled = pow(MIN(scaled, 1.0), exponent) * scale;
+        fx = fx / magnitude * scaled;
+        fy = fy / magnitude * scaled;
+    }
+    if (gpInvertY) fy = -fy;
+    double outMagnitude = hypot(fx, fy);
+    if (outMagnitude > 1.0) { fx /= outMagnitude; fy /= outMagnitude; }
+    *x = (short)lround(MIN(MAX(fx, -1.0), 1.0) * 0x7FFE);
+    *y = (short)lround(MIN(MAX(fy, -1.0), 1.0) * 0x7FFE);
 }
 
 -(void) updateLeftStick:(Controller*)controller x:(short)x y:(short)y
@@ -2451,12 +2504,26 @@ static BOOL gpIsTypedSource(NSString *source) {
         // otherwise arrival goes out as type UNKNOWN with no
         // supported buttons and some hosts create no gamepad.
 
-        // TODO: Support various layouts and button labels on the OSC
-        type = LI_CTYPE_XBOX;
+        // Audit IN-15: announce what is drawn. PS layout is
+        // a PS pad; Simple has no shoulders/stick-clicks;
+        // Auto complement levels carry only shown buttons.
+        // Levels: 2 Simple, 3 Full, 4 AutoGCGamepad,
+        // 5 AutoGCExtended, 6 AutoGCExtendedWithStickButtons.
+        type = _gpOscLayout == 0 ? LI_CTYPE_PS : LI_CTYPE_XBOX;
         capabilities = 0;
-        supportedButtonFlags =
-            PLAY_FLAG | BACK_FLAG | UP_FLAG | DOWN_FLAG | LEFT_FLAG | RIGHT_FLAG |
-            LB_FLAG | RB_FLAG | LS_CLK_FLAG | RS_CLK_FLAG | A_FLAG | B_FLAG | X_FLAG | Y_FLAG;
+        if (_gpOscLevel == 5) {
+            supportedButtonFlags = BACK_FLAG | LS_CLK_FLAG | RS_CLK_FLAG;
+        } else if (_gpOscLevel == 6) {
+            supportedButtonFlags = BACK_FLAG;
+        } else if (_gpOscLevel == 2) {
+            supportedButtonFlags =
+                PLAY_FLAG | BACK_FLAG | UP_FLAG | DOWN_FLAG | LEFT_FLAG | RIGHT_FLAG |
+                A_FLAG | B_FLAG | X_FLAG | Y_FLAG;
+        } else {
+            supportedButtonFlags =
+                PLAY_FLAG | BACK_FLAG | UP_FLAG | DOWN_FLAG | LEFT_FLAG | RIGHT_FLAG |
+                LB_FLAG | RB_FLAG | LS_CLK_FLAG | RS_CLK_FLAG | A_FLAG | B_FLAG | X_FLAG | Y_FLAG;
+        }
     }
 
     // Report the new controller to the host
@@ -2681,6 +2748,11 @@ static BOOL gpIsTypedSource(NSString *source) {
         }
     }
     if (@available(iOS 13.0, tvOS 13.0, *)) {
+        // Audit IN-26 (accepted): pads with Menu but no
+        // Options are legacy MFi whose Menu is an instant
+        // down+up handled by controllerPausedHandler;
+        // sampling buttonMenu here too would double-fire,
+        // and no API reliably tells legacy from modern.
         if (gamepad.buttonOptions != nil) {
             UPDATE_BUTTON_FLAG(limeController, BACK_FLAG, gamepad.buttonOptions.pressed);
             UPDATE_BUTTON_FLAG(limeController, PLAY_FLAG, gamepad.buttonMenu.pressed);
@@ -2712,14 +2784,14 @@ static BOOL gpIsTypedSource(NSString *source) {
         }
     }
     [self updateLeftStick:limeController
-                        x:(short)(gamepad.leftThumbstick.xAxis.value * 0x7FFE)
-                        y:(short)(gamepad.leftThumbstick.yAxis.value * 0x7FFE)];
+                        x:(short)lroundf(MIN(MAX(gamepad.leftThumbstick.xAxis.value, -1.0f), 1.0f) * 0x7FFE)
+                        y:(short)lroundf(MIN(MAX(gamepad.leftThumbstick.yAxis.value, -1.0f), 1.0f) * 0x7FFE)];
     [self updateRightStick:limeController
-                         x:(short)(gamepad.rightThumbstick.xAxis.value * 0x7FFE)
-                         y:(short)(gamepad.rightThumbstick.yAxis.value * 0x7FFE)];
+                         x:(short)lroundf(MIN(MAX(gamepad.rightThumbstick.xAxis.value, -1.0f), 1.0f) * 0x7FFE)
+                         y:(short)lroundf(MIN(MAX(gamepad.rightThumbstick.yAxis.value, -1.0f), 1.0f) * 0x7FFE)];
     [self updateTriggers:limeController
-                    left:(unsigned char)(gamepad.leftTrigger.value * 0xFF)
-                   right:(unsigned char)(gamepad.rightTrigger.value * 0xFF)];
+                    left:(unsigned char)lroundf(MIN(MAX(gamepad.leftTrigger.value, 0.0f), 1.0f) * 0xFF)
+                   right:(unsigned char)lroundf(MIN(MAX(gamepad.rightTrigger.value, 0.0f), 1.0f) * 0xFF)];
 }
 
 // Review-15 A4: per-pad paused-press generation (see ivars).
@@ -2980,11 +3052,11 @@ static BOOL gpIsTypedSource(NSString *source) {
                     }
                 }
                 
-                leftStickX = gamepad.leftThumbstick.xAxis.value * 0x7FFE;
-                leftStickY = gamepad.leftThumbstick.yAxis.value * 0x7FFE;
+                leftStickX = lroundf(MIN(MAX(gamepad.leftThumbstick.xAxis.value, -1.0f), 1.0f) * 0x7FFE);
+                leftStickY = lroundf(MIN(MAX(gamepad.leftThumbstick.yAxis.value, -1.0f), 1.0f) * 0x7FFE);
                 
-                rightStickX = gamepad.rightThumbstick.xAxis.value * 0x7FFE;
-                rightStickY = gamepad.rightThumbstick.yAxis.value * 0x7FFE;
+                rightStickX = lroundf(MIN(MAX(gamepad.rightThumbstick.xAxis.value, -1.0f), 1.0f) * 0x7FFE);
+                rightStickY = lroundf(MIN(MAX(gamepad.rightThumbstick.yAxis.value, -1.0f), 1.0f) * 0x7FFE);
                 
                 leftTrigger = gamepad.leftTrigger.value * 0xFF;
                 rightTrigger = gamepad.rightTrigger.value * 0xFF;
@@ -3111,10 +3183,12 @@ static BOOL gpIsTypedSource(NSString *source) {
         // Review-30: clamp the send to short range and cap
         // the retained excess — the old (short) cast wrapped
         // a huge accumulated delta to the opposite direction.
+        // Audit IN-30: pointer sensitivity (100 = shipped).
+        double gpPointerScale = [ControllerSupport gpPointerSensitivityScale];
         float accX = MAX(-65534.0f, MIN(65534.0f,
-            gpAccumulator[0].floatValue + deltaX / MOUSE_SPEED_DIVISOR));
+            gpAccumulator[0].floatValue + deltaX / MOUSE_SPEED_DIVISOR * gpPointerScale));
         float accY = MAX(-65534.0f, MIN(65534.0f,
-            gpAccumulator[1].floatValue - deltaY / MOUSE_SPEED_DIVISOR));
+            gpAccumulator[1].floatValue - deltaY / MOUSE_SPEED_DIVISOR * gpPointerScale));
         short truncatedDeltaX = (short)MAX(-32767.0f,
             MIN(32767.0f, truncf(accX)));
         short truncatedDeltaY = (short)MAX(-32767.0f,
@@ -3318,6 +3392,15 @@ static BOOL gpIsTypedSource(NSString *source) {
             LiSendMultiControllerEvent(0, [self getActiveGamepadMask], 0, 0, 0, 0, 0, 0, 0);
         }
     }
+}
+
+-(void) gpNoteOnScreenControls:(OnScreenControls*)osc
+                        layout:(NSInteger)layout
+                         level:(NSInteger)level
+{
+    _osc = osc;
+    _gpOscLayout = MIN(MAX(layout, 0), 1);
+    _gpOscLevel = level;
 }
 
 -(void) initAutoOnScreenControlMode:(OnScreenControls*)osc

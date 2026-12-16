@@ -3543,10 +3543,17 @@ launchGeneration:(NSNumber *)launchGeneration
     streamConfig.optimizeGameSettings = streamSettings.optimizeGames;
     streamConfig.playAudioOnPC = streamSettings.playAudioOnPC;
     streamConfig.useFramePacing = streamSettings.useFramePacing;
-    streamConfig.swapABXYButtons = streamSettings.swapABXYButtons;
+    // Audit IN-23/IN-35: per-game swap/multi win over the
+    // globals here, BEFORE the gamepad mask is computed,
+    // so the mask reflects the resolved stream state.
+    NSNumber *perGameSwap = perGame[@"swapABXY"];
+    NSNumber *perGameMulti = perGame[@"multiController"];
+    streamConfig.swapABXYButtons = perGameSwap != nil
+        ? perGameSwap.boolValue : streamSettings.swapABXYButtons;
 
     // multiController must be set before calling getConnectedGamepadMask
-    streamConfig.multiController = streamSettings.multiController;
+    streamConfig.multiController = perGameMulti != nil
+        ? perGameMulti.boolValue : streamSettings.multiController;
     streamConfig.gamepadMask = [ControllerSupport getConnectedGamepadMask:streamConfig];
 
     // Probe for supported channel configurations

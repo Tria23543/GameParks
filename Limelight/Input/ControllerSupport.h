@@ -57,6 +57,13 @@
 // string into the new session.
 + (BOOL)gpSendUtf8Text:(NSData *)utf8 onlyIfGeneration:(NSUInteger)generation;
 + (void)gpReleaseKeySource:(NSString *)source;
+// Audit IN-34: is this source holding this key right now?
+// (toolbar visuals initialise from the gate, not from NO.)
++ (BOOL)gpKeyHeldForSource:(NSString *)source keycode:(short)keycode;
+// Audit IN-32: re-send KEY_DOWN for a key this source still
+// holds (PC-keyboard auto-repeat). No-op unless held,
+// established and not suspended; held state is unchanged.
++ (void)gpRepeatKey:(short)keycode source:(NSString *)source;
 // Review-24: release several key sources as one unwind in
 // global reverse press order (cleanup: physical + toolbar),
 // and defer a key-source release until every mouse button
@@ -150,6 +157,7 @@
 @end
 
 @interface ControllerSupport : NSObject
++ (double)gpPointerSensitivityScale; // Audit IN-10/IN-30
 
 -(id) initWithConfig:(StreamConfiguration*)streamConfig delegate:(id<ControllerSupportDelegate>)delegate;
 -(void) connectionEstablished;
@@ -163,6 +171,13 @@
 -(void) gpSetTeardownImminent:(BOOL)imminent;
 
 -(void) initAutoOnScreenControlMode:(OnScreenControls*)osc;
+// Audit IN-15: what the OSC actually shows (layout 0 PS /
+// 1 Xbox, resolved level) so host arrival matches the drawn
+// controls. Mid-stream changes apply at next arrival (the
+// protocol has no re-announce).
+-(void) gpNoteOnScreenControls:(OnScreenControls*)osc
+                        layout:(NSInteger)layout
+                         level:(NSInteger)level;
 // Review-3 A10: update OSC-enabled state when a level is applied.
 -(void) gpSetOscEnabled:(BOOL)enabled;
 // Review-4 A-M1: leaving Auto (panel toggle / absolute touch)

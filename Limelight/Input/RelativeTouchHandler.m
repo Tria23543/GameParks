@@ -63,6 +63,8 @@ static dispatch_queue_t gpClickQueue(void) {
     char _gpDragModifierMask;
     char _gpGestureModifierMask; // Review-30: at gesture start
     BOOL _gpInvalidated; // Review-28: teardown is terminal
+    int _gpStreamWidth; // Audit IN-10 (0 = reference)
+    int _gpStreamHeight;
     
 #if TARGET_OS_TV
     UIGestureRecognizer* remotePressRecognizer;
@@ -108,6 +110,11 @@ static dispatch_queue_t gpClickQueue(void) {
             }
         }
     }
+}
+// Audit IN-10: stream resolution for uniform scaling.
+- (void)gpSetStreamWidth:(int)width height:(int)height {
+    _gpStreamWidth = width;
+    _gpStreamHeight = height;
 }
 - (id)initWithView:(StreamView*)view {
     self = [self init];
@@ -349,7 +356,7 @@ static dispatch_queue_t gpClickQueue(void) {
         UITouch *touch = [_gpActiveMouseTouches anyObject];
         originalLocation = touchLocation = [touch locationInView:view];
         if (!isDragging) {
-            dragTimer = [NSTimer scheduledTimerWithTimeInterval:0.650
+            dragTimer = [NSTimer scheduledTimerWithTimeInterval:0.450
                                                      target:self
                                                    selector:@selector(onDragStart:)
                                                    userInfo:nil
@@ -377,8 +384,19 @@ static dispatch_queue_t gpClickQueue(void) {
         if (touchLocation.x != currentLocation.x ||
             touchLocation.y != currentLocation.y)
         {
-            CGFloat scaleX = REFERENCE_WIDTH / view.bounds.size.width;
-            CGFloat scaleY = REFERENCE_HEIGHT / view.bounds.size.height;
+            // Audit IN-10: ONE uniform scale (was anisotropic
+            // 1280/w vs 720/h, distorting diagonals), based
+            // on the actual stream width when known, times
+            // the pointer-sensitivity setting (100 = the
+            // horizontal feel shipped; vertical now matches
+            // it instead of running ~35% hotter).
+            CGFloat gpReference = _gpStreamWidth > 0
+                ? _gpStreamWidth : REFERENCE_WIDTH;
+            CGFloat gpUniform = view.bounds.size.width > 0
+                ? gpReference / view.bounds.size.width : 1.0;
+            gpUniform *= [ControllerSupport gpPointerSensitivityScale];
+            CGFloat scaleX = gpUniform;
+            CGFloat scaleY = gpUniform;
             // Review-30: clamp to the short the wire takes,
             // retaining the excess in touchLocation (only
             // the sent amount advances it, below) — a huge
@@ -449,7 +467,18 @@ static dispatch_queue_t gpClickQueue(void) {
                     ? avgLocation.y
                     : touchLocation.y + scrollUnits / 10;
             }
-            touchLocation.x = avgLocation.x;
+            // Audit IN-28: horizontal two-finger scroll too
+            // (midpoint X was discarded). Sign matches the
+            // GCMouse/indirect paths in StreamView.
+            double gpRawHScroll = (avgLocation.x - touchLocation.x) * 10;
+            double hScrollUnits = MAX(-32767.0, MIN(32767.0,
+                trunc(gpRawHScroll)));
+            if (hScrollUnits != 0) {
+                LiSendHighResHScrollEvent((short)-hScrollUnits);
+                touchLocation.x = fabs(gpRawHScroll) > 32767.0
+                    ? avgLocation.x
+                    : touchLocation.x + hScrollUnits / 10;
+            }
         } else {
             // Gated scroll is discarded, not replayed.
             touchLocation = avgLocation;
@@ -500,7 +529,7 @@ static dispatch_queue_t gpClickQueue(void) {
                 // the two-finger tap still right-clicks below.
                 originalLocation = touchLocation;
                 [dragTimer invalidate];
-                dragTimer = [NSTimer scheduledTimerWithTimeInterval:0.650
+                dragTimer = [NSTimer scheduledTimerWithTimeInterval:0.450
                                                              target:self
                                                            selector:@selector(onDragStart:)
                                                            userInfo:nil
@@ -577,7 +606,7 @@ static dispatch_queue_t gpClickQueue(void) {
         } else if (!touchMoved) {
             originalLocation = touchLocation;
             [dragTimer invalidate];
-            dragTimer = [NSTimer scheduledTimerWithTimeInterval:0.650
+            dragTimer = [NSTimer scheduledTimerWithTimeInterval:0.450
                                                          target:self
                                                        selector:@selector(onDragStart:)
                                                        userInfo:nil

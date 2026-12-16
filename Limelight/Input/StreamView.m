@@ -235,6 +235,29 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
     NSMutableDictionary<NSNumber*, NSNumber*>* _gpPcModLatchTime;
     NSMutableDictionary<NSNumber*, NSNumber*>* _gpPcKeyDownMask;
     BOOL _gpPcCapsOn;
+    BOOL _gpSetupDone; // Audit IN-20
+    UIEdgeInsets _gpLastSafeAreaInsets; // Audit IN-21
+    NSMutableDictionary<NSNumber*, NSNumber*>* _gpPcKeyRefCounts; // IN-32
+    NSTimer* _gpPcRepeatTimer; // Audit IN-32
+    int _gpPcRepeatVk;
+    int _gpStreamWidth; // Audit IN-10
+    int _gpStreamHeight;
+}
+
+// Audit IN-29: palm-rejection radius is tunable
+// (GPPalmRadius, default 45 shipped). The three-finger
+// keyboard gesture still counts mouse touches only:
+// counting OSC-claimed fingers reintroduces the mixed
+// OSC+mouse phantom gestures that rule exists to prevent
+// (accepted, documented in the audit notes).
++ (CGFloat)gpPalmRadiusThreshold {
+    NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
+    if ([defaults objectForKey:@"GPPalmRadius"] == nil) {
+        return 45.0;
+    }
+    double value = [defaults doubleForKey:@"GPPalmRadius"];
+    if (!isfinite(value)) return 45.0;
+    return MIN(MAX(value, 20.0), 90.0);
 }
 
 + (dispatch_queue_t)gpKeyQueue {
@@ -716,6 +739,16 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
 - (void) setupStreamView:(ControllerSupport*)controllerSupport
      interactionDelegate:(id<UserInteractionDelegate>)interactionDelegate
                   config:(StreamConfiguration*)streamConfig {
+    // Audit IN-20: setup is once per view. A second call
+    // would stack ghost OSC layers/recognizers/interactions
+    // on top of the first; the restart swap always builds a
+    // fresh view, so re-entry here is a caller bug — keep
+    // the working first setup instead of duplicating it.
+    if (_gpSetupDone) {
+        Log(LOG_W, @"setupStreamView re-entry ignored");
+        return;
+    }
+    _gpSetupDone = YES;
     // Review-4 A-L4: a new stream session retires any keystrokes
     // still queued from the previous one.
     atomic_fetch_add(&gpKeyGenerationStorage, 1);
@@ -845,7 +878,15 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
     self->touchHandler = [[RelativeTouchHandler alloc] initWithView:self];
 #else
     // iOS uses RelativeTouchHandler or AbsoluteTouchHandler depending on user preference
-    if (settings.absoluteTouchMode) {
+    // Audit IN-23: per-game touch/OSC overrides published at
+    // stream build win over globals for this stream only.
+    BOOL gpAbsoluteTouch = settings.absoluteTouchMode;
+    NSNumber* gpPerGameTouch = [[NSUserDefaults standardUserDefaults]
+        objectForKey:@"GPActiveStreamTouchAbsolute"];
+    if ([gpPerGameTouch isKindOfClass:[NSNumber class]]) {
+        gpAbsoluteTouch = gpPerGameTouch.boolValue;
+    }
+    if (gpAbsoluteTouch) {
         self->touchHandler = [[AbsoluteTouchHandler alloc] initWithView:self];
     }
     else {
@@ -892,7 +933,12 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
             ? [gpDefaults doubleForKey:@"GPControllerSize"] : 100.0);
     [onScreenControls setControlsSizePercent:MIN(MAX(gpSize, 70.0), 130.0)];
     OnScreenControlsLevel level = (OnScreenControlsLevel)[settings.onscreenControls integerValue];
-    if (settings.absoluteTouchMode) {
+    NSNumber* gpPerGameOsc = [[NSUserDefaults standardUserDefaults]
+        objectForKey:@"GPActiveStreamOscLevel"];
+    if ([gpPerGameOsc isKindOfClass:[NSNumber class]]) {
+        level = (OnScreenControlsLevel)gpPerGameOsc.integerValue;
+    }
+    if (gpAbsoluteTouch) {
         Log(LOG_I, @"On-screen controls disabled in absolute touch mode");
         [controllerSupport gpSetOscAutoMode:NO];
         [onScreenControls setLevel:OnScreenControlsLevelOff];
@@ -908,9 +954,20 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
     // Review-4 A-M1: pass the RESOLVED level, not the stored
     // setting — Auto with a keyboard/mouse resolves to Off and
     // must not announce the OSC gamepad.
-    [controllerSupport gpSetOscEnabled:(!settings.absoluteTouchMode
+    [controllerSupport gpSetOscEnabled:(!gpAbsoluteTouch
                                         && [onScreenControls getLevel] != OnScreenControlsLevelOff)];
-    
+    // Audit IN-15: arrival announcement matches drawn OSC.
+    [controllerSupport gpNoteOnScreenControls:onScreenControls
+                                       layout:gpLayout
+                                        level:[onScreenControls getLevel]];
+    // Audit IN-10: relative handler scales to stream size.
+    _gpStreamWidth = streamConfig.width;
+    _gpStreamHeight = streamConfig.height;
+    if ([touchHandler respondsToSelector:@selector(gpSetStreamWidth:height:)]) {
+        [(id)touchHandler gpSetStreamWidth:_gpStreamWidth
+                                    height:_gpStreamHeight];
+    }
+
     // It would be nice to just use GCMouse on iOS 14+ and the older API on iOS 13
     // but unfortunately that isn't possible today. GCMouse doesn't recognize many
     // mice correctly, but UIKit does. We will register for both and ignore UIKit
@@ -1008,8 +1065,17 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
     if (onScreenControls == nil && self.videoRenderer == nil) {
         return;
     }
-    if (!CGSizeEqualToSize(self.bounds.size, _lastLayoutSize)) {
+    // Audit IN-21: refresh on safe-area change too (notch
+    // side flips on 180-degree rotation at the same bounds
+    // size). Geometry stays full-view by design: saved
+    // moved positions are fractions of the full view, and
+    // insetting to the safe area would shift every saved
+    // layout; the refresh recomputes against current bounds.
+    if (!CGSizeEqualToSize(self.bounds.size, _lastLayoutSize)
+        || !UIEdgeInsetsEqualToEdgeInsets(self.safeAreaInsets,
+                                          _gpLastSafeAreaInsets)) {
         _lastLayoutSize = self.bounds.size;
+        _gpLastSafeAreaInsets = self.safeAreaInsets;
         [onScreenControls refreshLayout];
         [self.videoRenderer updateDisplayLayerGeometry];
     }
@@ -1025,7 +1091,11 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
 // controls, which redraw in place when they are showing.
 - (void) setOnScreenControllerLayout:(NSInteger)layout {
 #if !TARGET_OS_TV
+    layout = MIN(MAX(layout, 0), 1); // Audit IN-19
     [onScreenControls setControllerLayout:layout];
+    [_gpControllerSupport gpNoteOnScreenControls:onScreenControls
+                                          layout:layout
+                                           level:[onScreenControls getLevel]];
 #endif
 }
 
@@ -1058,7 +1128,18 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
     }
     TemporarySettings* settings = [[[DataManager alloc] init] getSettings];
     OnScreenControlsLevel level = (OnScreenControlsLevel)[settings.onscreenControls integerValue];
-    if (settings.absoluteTouchMode) {
+    // Audit IN-23: per-game overrides win for this stream.
+    NSUserDefaults* gpApplyDefaults = [NSUserDefaults standardUserDefaults];
+    NSNumber* gpPerGameOsc = [gpApplyDefaults objectForKey:@"GPActiveStreamOscLevel"];
+    if ([gpPerGameOsc isKindOfClass:[NSNumber class]]) {
+        level = (OnScreenControlsLevel)gpPerGameOsc.integerValue;
+    }
+    BOOL gpAbsoluteTouch = settings.absoluteTouchMode;
+    NSNumber* gpPerGameTouch = [gpApplyDefaults objectForKey:@"GPActiveStreamTouchAbsolute"];
+    if ([gpPerGameTouch isKindOfClass:[NSNumber class]]) {
+        gpAbsoluteTouch = gpPerGameTouch.boolValue;
+    }
+    if (gpAbsoluteTouch) {
         [controllerSupport gpSetOscAutoMode:NO];
         [onScreenControls setLevel:OnScreenControlsLevelOff];
     }
@@ -1074,8 +1155,15 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
     }
     // Review-3 A10: the panel toggle path keeps _oscEnabled current.
     // Review-4 A-M1: resolved level, not the stored setting.
-    [controllerSupport gpSetOscEnabled:(!settings.absoluteTouchMode
+    [controllerSupport gpSetOscEnabled:(!gpAbsoluteTouch
                                         && [onScreenControls getLevel] != OnScreenControlsLevelOff)];
+    NSNumber* gpLayoutNum = [gpApplyDefaults objectForKey:@"GPActiveStreamLayout"];
+    NSInteger gpLayout = [gpLayoutNum isKindOfClass:[NSNumber class]]
+        ? gpLayoutNum.integerValue
+        : [gpApplyDefaults integerForKey:@"GPControllerLayout"];
+    [controllerSupport gpNoteOnScreenControls:onScreenControls
+                                       layout:gpLayout
+                                        level:[onScreenControls getLevel]];
 }
 
 // GameParks v2.60: live touchpad mode switch. The old
@@ -1099,6 +1187,10 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
         touchHandler = absolute
             ? [[AbsoluteTouchHandler alloc] initWithView:self]
             : [[RelativeTouchHandler alloc] initWithView:self];
+        if ([touchHandler respondsToSelector:@selector(gpSetStreamWidth:height:)]) {
+            [(id)touchHandler gpSetStreamWidth:_gpStreamWidth
+                                        height:_gpStreamHeight];
+        }
     }
     [self gpApplyOnScreenControlsFromSettings:controllerSupport];
 #endif
@@ -1826,7 +1918,7 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
             BOOL gpPalm = NO;
 #if !TARGET_OS_TV
             gpPalm = touch.type == UITouchTypeDirect
-                && touch.majorRadius > 45.0;
+                && touch.majorRadius > [StreamView gpPalmRadiusThreshold];
 #endif
             // Review-31: a fourth finger landing while the
             // three-finger gesture fingers are still down
@@ -2016,7 +2108,16 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
     [button addTarget:target action:action forControlEvents:UIControlEventTouchUpInside];
     objc_setAssociatedObject(button, "keyCode", @(keyCode), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(button, "isToggleable", @(isToggleable), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    objc_setAssociatedObject(button, "isOn", @(NO), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    // Audit IN-34: a toggle the gate still holds (keyboard
+    // reopened mid-chord) must look on, not off.
+    BOOL gpHeld = isToggleable && keyCode != 0
+        && [GPInputGate gpKeyHeldForSource:
+                [NSString stringWithFormat:@"toolbar:%p", self]
+                                   keycode:(short)(0x8000 | keyCode)];
+    objc_setAssociatedObject(button, "isOn", @(gpHeld), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (gpHeld) {
+        button.imageView.backgroundColor = [UIColor lightGrayColor];
+    }
     UIBarButtonItem *barButton = [[UIBarButtonItem alloc] initWithCustomView:button];
     return barButton;
 }
@@ -2117,6 +2218,12 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
     [functionRow addObject:[self gpPcKeySpec:@"End" shifted:nil vk:0x23 weight:1 mod:0 extended:YES]];
     [functionRow addObject:[self gpPcKeySpec:@"PgUp" shifted:nil vk:0x21 weight:1 mod:0 extended:YES]];
     [functionRow addObject:[self gpPcKeySpec:@"PgDn" shifted:nil vk:0x22 weight:1 mod:0 extended:YES]];
+    // Audit IN-32: previously missing keys.
+    [functionRow addObject:[self gpPcKeySpec:@"Ins" shifted:nil vk:0x2D weight:1 mod:0 extended:YES]];
+    [functionRow addObject:[self gpPcKeySpec:@"PrtSc" shifted:nil vk:0x2C weight:1 mod:0 extended:YES]];
+    [functionRow addObject:[self gpPcKeySpec:@"ScrLk" shifted:nil vk:0x91 weight:1 mod:0 extended:NO]];
+    [functionRow addObject:[self gpPcKeySpec:@"Pause" shifted:nil vk:0x13 weight:1 mod:0 extended:NO]];
+    [functionRow addObject:[self gpPcKeySpec:@"NumLk" shifted:nil vk:0x90 weight:1 mod:0 extended:NO]];
 
     NSArray* numberRow = @[
         [self gpPcKeySpec:@"`" shifted:@"~" vk:0xC0 weight:1 mod:0 extended:NO],
@@ -2176,6 +2283,7 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
         [self gpPcKeySpec:@"Alt" shifted:nil vk:0xA4 weight:1.25 mod:MODIFIER_ALT extended:NO],
         [self gpPcKeySpec:@"Space" shifted:nil vk:0x20 weight:5 mod:0 extended:NO],
         [self gpPcKeySpec:@"Alt" shifted:nil vk:0xA5 weight:1 mod:MODIFIER_ALT extended:YES],
+        [self gpPcKeySpec:@"Win" shifted:nil vk:0x5C weight:1 mod:MODIFIER_META extended:YES],
         [self gpPcKeySpec:@"Menu" shifted:nil vk:0x5D weight:1 mod:0 extended:YES],
         [self gpPcKeySpec:@"Ctrl" shifted:nil vk:0xA3 weight:1.25 mod:MODIFIER_CTRL extended:YES],
         [self gpPcKeySpec:@"←" shifted:nil vk:0x25 weight:1 mod:0 extended:YES],
@@ -2183,7 +2291,21 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
         [self gpPcKeySpec:@"→" shifted:nil vk:0x27 weight:1 mod:0 extended:YES],
     ];
 
-    return @[functionRow, numberRow, topRow, homeRow, bottomRow, spaceRow];
+    // Audit IN-32: numpad row (VK_NUMPAD0-9, operators).
+    NSMutableArray* numpadRow = [NSMutableArray array];
+    for (int i = 0; i <= 9; i++) {
+        [numpadRow addObject:[self gpPcKeySpec:
+            [NSString stringWithFormat:@"N%d", i]
+            shifted:nil vk:0x60 + i weight:1 mod:0 extended:NO]];
+    }
+    [numpadRow addObject:[self gpPcKeySpec:@"N*" shifted:nil vk:0x6A weight:1 mod:0 extended:NO]];
+    [numpadRow addObject:[self gpPcKeySpec:@"N+" shifted:nil vk:0x6B weight:1 mod:0 extended:NO]];
+    [numpadRow addObject:[self gpPcKeySpec:@"N-" shifted:nil vk:0x6D weight:1 mod:0 extended:NO]];
+    [numpadRow addObject:[self gpPcKeySpec:@"N." shifted:nil vk:0x6E weight:1 mod:0 extended:NO]];
+    [numpadRow addObject:[self gpPcKeySpec:@"N/" shifted:nil vk:0x6F weight:1 mod:0 extended:YES]];
+    [numpadRow addObject:[self gpPcKeySpec:@"NEnter" shifted:nil vk:0x0D weight:1.5 mod:0 extended:YES]];
+
+    return @[functionRow, numberRow, topRow, homeRow, bottomRow, spaceRow, numpadRow];
 }
 
 - (UIView*) gpPcKeyboardView {
@@ -2197,10 +2319,11 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
     _gpPcModTapAction = [NSMutableDictionary dictionary];
     _gpPcModLatchTime = [NSMutableDictionary dictionary];
     _gpPcKeyDownMask = [NSMutableDictionary dictionary];
+    _gpPcKeyRefCounts = [NSMutableDictionary dictionary];
     _gpPcKeyButtons = [NSMutableArray array];
 
     UIView* keyboard = [[UIView alloc] initWithFrame:
-        CGRectMake(0, 0, self.bounds.size.width, 252)];
+        CGRectMake(0, 0, self.bounds.size.width, 288)]; // IN-32 numpad row
     keyboard.backgroundColor =
         [UIColor colorWithRed:5.0/255 green:6.0/255 blue:10.0/255 alpha:1];
     keyboard.autoresizingMask = UIViewAutoresizingFlexibleWidth;
@@ -2220,8 +2343,8 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
     ]];
 
     NSArray<NSArray<NSDictionary*>*>* rows = [self gpPcKeyboardRows];
-    NSArray<NSNumber*>* rowWeights = @[@0.8, @1, @1, @1, @1, @1];
-    float totalRowWeight = 5.8f;
+    NSArray<NSNumber*>* rowWeights = @[@0.8, @1, @1, @1, @1, @1, @0.8];
+    float totalRowWeight = 6.6f;
     for (NSUInteger r = 0; r < rows.count; r++) {
         UIStackView* rowStack = [[UIStackView alloc] init];
         rowStack.axis = UILayoutConstraintAxisHorizontal;
@@ -2354,6 +2477,13 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
 }
 
 - (void) gpPcKeyboardResetState {
+    // Audit IN-31: local Caps assumption resets with the
+    // keyboard (host Caps cannot be read back; labels are
+    // a local assumption, documented in Settings help).
+    _gpPcCapsOn = NO;
+    [_gpPcRepeatTimer invalidate];
+    _gpPcRepeatTimer = nil;
+    [_gpPcKeyRefCounts removeAllObjects];
     [_gpPcLatchedMods removeAllObjects];
     [_gpPcLockedMods removeAllObjects];
     [_gpPcHeldMods removeAllObjects];
@@ -2361,6 +2491,46 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
     [_gpPcModTapAction removeAllObjects];
     [_gpPcKeyDownMask removeAllObjects];
     [self gpPcRefreshKeyVisuals];
+}
+
+// Audit IN-32: auto-repeat for a held normal key (450 ms
+// delay, then ~20/s), re-sending KEY_DOWN through the gate
+// so held state/replay/cleanup are untouched.
+- (void) gpPcStartRepeatForVk:(int)vk {
+    [_gpPcRepeatTimer invalidate];
+    _gpPcRepeatVk = vk;
+    __weak typeof(self) weakSelf = self;
+    _gpPcRepeatTimer = [NSTimer
+        scheduledTimerWithTimeInterval:0.45 repeats:NO
+        block:^(NSTimer *timer) {
+            StreamView *strongSelf = weakSelf;
+            if (strongSelf == nil
+                || strongSelf->_gpPcKeyDownMask[@(vk)] == nil) {
+                return;
+            }
+            strongSelf->_gpPcRepeatTimer = [NSTimer
+                scheduledTimerWithTimeInterval:0.05 repeats:YES
+                block:^(NSTimer *repeatTimer) {
+                    StreamView *innerSelf = weakSelf;
+                    if (innerSelf == nil
+                        || innerSelf->_gpPcKeyDownMask[@(vk)] == nil
+                        || ![GPInputGate gpIsOwner:innerSelf->_gpControllerSupport]) {
+                        [repeatTimer invalidate];
+                        return;
+                    }
+                    [GPInputGate gpRepeatKey:(short)(0x8000 | vk)
+                                      source:[innerSelf gpPcKeySource]];
+                }];
+            strongSelf->_gpPcRepeatTimer.tolerance = 0.01;
+        }];
+    _gpPcRepeatTimer.tolerance = 0.05;
+}
+- (void) gpPcStopRepeatForVk:(int)vk {
+    if (_gpPcRepeatVk == vk) {
+        [_gpPcRepeatTimer invalidate];
+        _gpPcRepeatTimer = nil;
+        _gpPcRepeatVk = 0;
+    }
 }
 
 - (void) gpPcKeyDown:(UIButton*)sender {
@@ -2409,11 +2579,22 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
         return;
     }
     // Normal key: held modifiers chord with it.
+    // Audit IN-32: two fingers on the same key refcount —
+    // the first lift no longer releases under the second.
+    if (_gpPcKeyRefCounts == nil) {
+        _gpPcKeyRefCounts = [NSMutableDictionary dictionary];
+    }
+    _gpPcKeyRefCounts[@(vk)] = @([_gpPcKeyRefCounts[@(vk)] intValue] + 1);
+    if ([_gpPcKeyRefCounts[@(vk)] intValue] > 1) {
+        [self gpPcRefreshKeyVisuals];
+        return;
+    }
     [_gpPcModUsed unionSet:_gpPcHeldMods];
     char mask = [self gpPcModifierMask] | extBit;
     if ([GPInputGate gpIsEstablished]) {
         _gpPcKeyDownMask[@(vk)] = @(mask);
         [self gpPcSendKey:vk down:YES modifier:mask];
+        [self gpPcStartRepeatForVk:vk];
     } else {
         // Pre-establishment tap: on lift, queue the
         // momentary pair like a toolbar tap instead of
@@ -2468,6 +2649,15 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
         [self gpPcRefreshKeyVisuals];
         return;
     }
+    // Audit IN-32: only the last finger lifts the key.
+    int gpRefCount = [_gpPcKeyRefCounts[vkNum] intValue];
+    if (gpRefCount > 1) {
+        _gpPcKeyRefCounts[vkNum] = @(gpRefCount - 1);
+        [self gpPcRefreshKeyVisuals];
+        return;
+    }
+    [_gpPcKeyRefCounts removeObjectForKey:vkNum];
+    [self gpPcStopRepeatForVk:vk];
     NSNumber* downMask = _gpPcKeyDownMask[vkNum];
     [_gpPcKeyDownMask removeObjectForKey:vkNum];
     if (downMask == nil) {
@@ -2716,7 +2906,7 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
         NSMutableSet *gpPalms = [NSMutableSet set];
         for (UITouch *touch in gpRemaining) {
             if (touch.type == UITouchTypeDirect
-                && touch.majorRadius > 45.0) {
+                && touch.majorRadius > [StreamView gpPalmRadiusThreshold]) {
                 [gpPalms addObject:touch];
             }
         }
@@ -3577,10 +3767,29 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
     NSString *normalized = [[[text stringByReplacingOccurrencesOfString:@"\r\n" withString:@"\n"]
                             stringByReplacingOccurrencesOfString:@"\r" withString:@"\n"]
                             stringByReplacingOccurrencesOfString:@"\0" withString:@""];
+    // Audit IN-11: truncation is announced, never silent.
+    // The 4096 cap stays (host text-event practicality);
+    // the user is told exactly how much was dropped.
     if (normalized.length > 4096) {
+        NSUInteger gpOriginalLength = normalized.length;
         NSRange gpLastSeq = [normalized rangeOfComposedCharacterSequenceAtIndex:4095];
         NSUInteger gpCut = NSMaxRange(gpLastSeq) > 4096 ? gpLastSeq.location : 4096;
         normalized = [normalized substringToIndex:gpCut];
+        UIAlertController* gpAlert = [UIAlertController
+            alertControllerWithTitle:@"Paste trimmed"
+            message:[NSString stringWithFormat:
+                @"Only the first %lu of %lu characters were pasted.",
+                (unsigned long)normalized.length,
+                (unsigned long)gpOriginalLength]
+            preferredStyle:UIAlertControllerStyleAlert];
+        [gpAlert addAction:[UIAlertAction actionWithTitle:@"OK"
+            style:UIAlertActionStyleDefault handler:nil]];
+        UIViewController* gpPresenter =
+            self.window.rootViewController;
+        while (gpPresenter.presentedViewController != nil) {
+            gpPresenter = gpPresenter.presentedViewController;
+        }
+        [gpPresenter presentViewController:gpAlert animated:YES completion:nil];
     }
     if (![GPInputGate gpIsEstablished]) {
         [self gpQueuePendingMomentary:
@@ -3600,7 +3809,14 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
             || ![GPInputGate gpIsEstablished]) {
             return;
         }
-        BOOL sendAsKeys = normalized.length <= 64;
+        // Audit IN-11: keystroke paste up to 256 mappable
+        // chars (was 64, then one UTF-8 event many apps
+        // ignore); still cancellable between chars below.
+        // Audit IN-33: GPPreferExactText sends UTF-8 chunks
+        // instead, for non-US host layouts.
+        BOOL gpExactText = [[NSUserDefaults standardUserDefaults]
+            boolForKey:@"GPPreferExactText"];
+        BOOL sendAsKeys = !gpExactText && normalized.length <= 256;
         if (sendAsKeys) {
             for (NSUInteger i = 0; i < normalized.length; i++) {
                 unichar c = [normalized characterAtIndex:i];
@@ -3615,11 +3831,34 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
         }
         [GPInputGate gpBeginTypedTextModifierSuspension];
         if (!sendAsKeys) {
-            if (gpPasteGeneration == atomic_load(&gpPasteGenerationStorage)
-                && gpLiveGeneration == [GPInputGate gpLiveInputGeneration]) {
-                NSData *utf8 = [normalized dataUsingEncoding:NSUTF8StringEncoding];
-                [GPInputGate gpSendUtf8Text:utf8
+            // Audit IN-11: chunked UTF-8 (512 chars per event,
+            // composed-sequence safe), cancellable between
+            // chunks like the keystroke path.
+            NSUInteger gpOffset = 0;
+            while (gpOffset < normalized.length) {
+                if (gpPasteGeneration != atomic_load(&gpPasteGenerationStorage)
+                    || gpLiveGeneration != [GPInputGate gpLiveInputGeneration]
+                    || ![GPInputGate gpIsEstablished]
+                    || [GPInputGate gpIsInputSuspended]) {
+                    break;
+                }
+                NSUInteger gpChunk = MIN((NSUInteger)512,
+                                         normalized.length - gpOffset);
+                if (gpOffset + gpChunk < normalized.length) {
+                    NSRange gpSeq = [normalized
+                        rangeOfComposedCharacterSequenceAtIndex:gpOffset + gpChunk - 1];
+                    if (NSMaxRange(gpSeq) > gpOffset + gpChunk) {
+                        gpChunk = gpSeq.location - gpOffset;
+                        if (gpChunk == 0) gpChunk = NSMaxRange(gpSeq) - gpOffset;
+                    }
+                }
+                NSString* gpPiece = [normalized
+                    substringWithRange:NSMakeRange(gpOffset, gpChunk)];
+                [GPInputGate gpSendUtf8Text:
+                    [gpPiece dataUsingEncoding:NSUTF8StringEncoding]
                          onlyIfGeneration:gpGateGeneration];
+                gpOffset += gpChunk;
+                usleep(10 * 1000);
             }
             [GPInputGate gpEndTypedTextModifierSuspension];
             return;
@@ -3999,10 +4238,11 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
         accumulator = [NSMutableArray arrayWithObjects:@0, @0, nil];
         _gpX1Accumulators[identifier.UUIDString] = accumulator;
     }
+    double gpPointerScale = [ControllerSupport gpPointerSensitivityScale]; // IN-30
     double accX = MAX(-65534.0, MIN(65534.0,
-        accumulator[0].doubleValue + deltaX / X1_MOUSE_SPEED_DIVISOR));
+        accumulator[0].doubleValue + deltaX / X1_MOUSE_SPEED_DIVISOR * gpPointerScale));
     double accY = MAX(-65534.0, MIN(65534.0,
-        accumulator[1].doubleValue + deltaY / X1_MOUSE_SPEED_DIVISOR));
+        accumulator[1].doubleValue + deltaY / X1_MOUSE_SPEED_DIVISOR * gpPointerScale));
     short shortX = (short)MAX(-32767.0, MIN(32767.0, trunc(accX)));
     short shortY = (short)MAX(-32767.0, MIN(32767.0, trunc(accY)));
     // Review-31: drop clamped excess, keep sub-unit only.

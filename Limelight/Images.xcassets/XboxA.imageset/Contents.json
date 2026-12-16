@@ -3,16 +3,17 @@
     {
       "idiom": "universal",
       "scale": "1x",
-      "filename": "xbox_a_80x80@2x.png"
+      "filename": "xbox_a_60x60@1x.png"
     },
     {
       "idiom": "universal",
       "scale": "2x",
-      "filename": "xbox_a_120x120@3x.png"
+      "filename": "xbox_a_120x120@2x.png"
     },
     {
       "idiom": "universal",
-      "scale": "3x"
+      "scale": "3x",
+      "filename": "xbox_a_180x180@3x.png"
     }
   ],
   "info": {
