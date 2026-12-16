@@ -65,8 +65,9 @@ Prebuilt binary libraries are documented separately in
   (Copyright 2021 Joseph Calderon).
 - `X1Kit/LICENSE.md` — MIT (Copyright 2019 Adrian Carpenter).
 
-(Whether these notices travel inside the distributed IPA is audit
-finding B-17, tracked separately.)
+(Copies/notices for distribution live in `Licenses/`, which is
+bundled into both app targets and readable in-app under
+Settings → About → Open-source licences — B-17.)
 
 ## Updating a vendored tree (required procedure)
 

@@ -1,0 +1,13 @@
+FFmpeg (prebuilt static libraries, libs/FFmpeg)
+Snapshot N-112686-g3f890fbfd9 (libavcodec 60.32.102 era).
+
+The FFmpeg source headers in libs/FFmpeg/include carry LGPL
+notices (e.g. libavcodec/avcodec.h: GNU Lesser General Public
+License v2.1 or later). HOWEVER: the configure flags used to
+build these archives were never recorded (see
+libs/PROVENANCE.md), and FFmpeg's effective licence depends on
+those flags (e.g. --enable-gpl makes it GPL). Until the
+libraries are rebuilt from a known recipe with recorded flags,
+FFmpeg's licence in this app must be treated as UNDETERMINED.
+Do not distribute this app beyond personal use until that is
+resolved.

@@ -6,7 +6,11 @@ workflows:
   gameparks-unsigned-ipa:
     name: GameParks unsigned IPA
     instance_type: mac_mini_m2
-    max_build_duration: 60
+    # B-22: 30 (was 60) — one hung build must not burn a large
+    # share of the free 250 macOS min/month. Keep this file in
+    # sync with .github/workflows/build-ipa.yml by hand: same
+    # Xcode 16.4 pin, same checks, same IPA naming/checksum.
+    max_build_duration: 30
     environment:
       # Xcode 16 line only — Xcode 26 SDK could not resolve
       # UIKit/Foundation for this project (GitHub run 45481380299).
@@ -28,6 +32,11 @@ workflows:
       # B-06: same prebuilt-library checksum gate as the GitHub build.
       - name: Verify prebuilt library checksums
         script: BuildScripts/verify-prebuilt-libs.sh
+      # B-20: same structural lint as the GitHub build.
+      - name: Lint plists, storyboards and scheme
+        script: |
+          plutil -lint Limelight/Limelight-Info.plist "Moonlight TV/Info.plist" Limelight/PrivacyInfo.xcprivacy "Moonlight TV/Settings.bundle/Root.plist"
+          xmllint --noout iPhone.storyboard iPad.storyboard "Launch Screen.xib" "Moonlight TV/Base.lproj/Main.storyboard" Moonlight.xcodeproj/xcshareddata/xcschemes/GameParks.xcscheme
       - name: Build GameParks (Release, iphoneos, no signing)
         script: |
           xcodebuild \
@@ -37,6 +46,7 @@ workflows:
             -sdk iphoneos \
             -destination 'generic/platform=iOS' \
             -derivedDataPath build \
+            -onlyUsePackageVersionsFromResolvedFile \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             build
@@ -49,11 +59,20 @@ workflows:
           fi
           echo "Packaging $APP_PATH"
           VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_PATH/Info.plist")
-          IPA_FILE="GameParks-unsigned-v${VERSION}.ipa"
+          # B-09/B-22: same version+commit naming and SHA-256
+          # sidecar as the GitHub build.
+          SHORT_SHA=$(git rev-parse --short=7 HEAD)
+          IPA_FILE="GameParks-unsigned-v${VERSION}-${SHORT_SHA}.ipa"
           rm -rf Payload
           mkdir Payload
           cp -R "$APP_PATH" Payload/
           zip -r -y "$IPA_FILE" Payload
-          ls -lh "$IPA_FILE"
+          shasum -a 256 "$IPA_FILE" > "$IPA_FILE.sha256"
+          # Fail loudly if packaging produced nothing (Codemagic's
+          # artifacts glob has no fail-if-missing equivalent).
+          test -f "$IPA_FILE" && test -f "$IPA_FILE.sha256"
+          ls -lh "$IPA_FILE" "$IPA_FILE.sha256"
+          cat "$IPA_FILE.sha256"
     artifacts:
       - GameParks-unsigned-v*.ipa
+      - GameParks-unsigned-v*.ipa.sha256

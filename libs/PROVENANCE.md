@@ -38,10 +38,11 @@ FFmpeg's effective licence **cannot be determined** from this repo
 today. Recovering the flags requires rebuilding from a known
 moonlight-mobile-deps commit on a Mac (see update procedure).
 
-`libs/Build-OpenSSL.txt` is obsolete: it describes a manual OpenSSL
-XCFramework flow; OpenSSL now comes from SPM, pinned in
-`Package.resolved` (3.6.3000 @ `a3809db22a45e3ff658377a24da252982a306b9b`).
-There is no OpenSSL archive in `libs/`.
+The old `libs/Build-OpenSSL.txt` (manual OpenSSL XCFramework flow)
+was deleted in the B-21 dead-weight cleanup; OpenSSL comes from
+SPM, pinned in `Package.resolved` (3.6.3000 @
+`a3809db22a45e3ff658377a24da252982a306b9b`). There is no OpenSSL
+archive in `libs/`.
 
 ## Versions (evidence in tree) and age flags
 
@@ -51,14 +52,14 @@ There is no OpenSSL archive in `libs/`.
 | SDL2 | 4 (`libSDL2`) | **2.28.5** | `libs/SDL2/include/SDL_version.h` (`SDL_MAJOR/MINOR/PATCHLEVEL` = 2/28/5; copyright line ends 2023) | ⚠️ **Old.** 2.28.5 is a 2023 SDL2 release; SDL has since moved to SDL3 (the header itself carries "TODO: Remove this whole block in SDL 3"). Staying on SDL2 may be correct for compatibility, but it should be a conscious, revisited decision, not an accident. |
 | opus | 4 (`libopus`) | **1.4** | `libopus 1.4` version string embedded in all four archives (headers carry no version) | Newer than the repo's own script suggests — see warning below. Still check upstream for newer/security releases at refresh time. |
 
-### ⚠️ Do not use `BuildScripts/build-libopus.sh` to refresh opus
+### ⚠️ The old `BuildScripts/build-libopus.sh` was deleted (B-07)
 
-That script downloads opus **1.3.1** (over plain HTTP, no checksum),
-targets tvOS only, and writes to `BuildScripts/dependencies/`, not
+It downloaded opus **1.3.1** (over plain HTTP, no checksum),
+targeted tvOS only, and wrote to `BuildScripts/dependencies/`, not
 `libs/opus/lib/<platform>/`. It did not produce the shipped 1.4
-archives and running it would be a downgrade. (Its full removal/
-rewrite is audit finding B-07, tracked separately; this note exists
-so nobody mistakes it for the recipe for what's in `libs/`.)
+archives and running it would have been a downgrade, so the audit
+fix removed it rather than rewriting a recipe nobody uses. Refresh
+opus only via the procedure below.
 
 ## Refresh procedure (requires a Mac; do not shortcut)
 

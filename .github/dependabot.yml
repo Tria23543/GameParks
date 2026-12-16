@@ -1,0 +1,22 @@
+# B-11: dependency-update automation for this repo.
+# - github-actions: keeps the SHA-pinned actions in build-ipa.yml
+#   (B-08) current via reviewed PRs instead of floating tags.
+# - swift: OpenSSL-Package (SPM, pinned in Package.resolved inside
+#   Moonlight.xcodeproj; Dependabot discovers Xcode-managed
+#   Package.resolved files). CI builds with
+#   -onlyUsePackageVersionsFromResolvedFile (B-10), so an update
+#   only lands when one of these PRs is merged.
+# Secret scanning / push protection are repository settings, not
+# files: enable them in GitHub Settings > Code security.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+  - package-ecosystem: "swift"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5

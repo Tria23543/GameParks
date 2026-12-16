@@ -10,7 +10,7 @@ on:
     # (the old list missed the linked libraries and the streaming
     # engine). Deliberately excluded: codemagic.yaml (a Codemagic-only
     # change does not change the GitHub-built IPA; Codemagic itself is
-    # manual-start only), README/docs, Screenshots/, and the tvOS-only
+    # manual-start only), README/docs and the tvOS-only
     # 'Moonlight TV/**' target, which the GameParks scheme does not build.
     paths:
       - 'Limelight/**'            # app source, assets, Info.plist
@@ -24,12 +24,19 @@ on:
       - '.github/workflows/build-ipa.yml'
       - 'BuildScripts/check-no-self-recursion.py'
       - 'BuildScripts/verify-prebuilt-libs.sh'
+      - 'Licenses/**'                 # bundled licence notices (B-17)
 
 # D-28: declare the least-privilege token scope explicitly — the job
 # only reads the checkout and uploads an artifact. Without this block
 # the job runs with the repository-default GITHUB_TOKEN scope.
 permissions:
   contents: read
+
+# B-05: a newer push supersedes queued/running builds for the same
+# ref instead of stacking full duplicate macOS builds.
+concurrency:
+  group: build-ipa-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
@@ -42,6 +49,8 @@ jobs:
       matrix:
         os: [macos-15, macos-15-intel]
     runs-on: ${{ matrix.os }}
+    # B-05: bound a hung build (GitHub default is 360 minutes).
+    timeout-minutes: 60
     steps:
       # B-03: no submodules exist (zero gitlinks; engine/X1Kit are
       # flattened vendored trees — see VENDORED.md), so there is no
@@ -49,29 +58,34 @@ jobs:
       - name: Check out GameParks
         # Review-30: v5 is the first Node-24 major (v4's
         # Node 20 runtime is removed from hosted runners).
-        uses: actions/checkout@v5
+        # B-08: pinned to the v5.0.1 commit SHA (tags are mutable);
+        # Dependabot (B-11) proposes updates. B-23: do not persist
+        # the token into local git config for later steps.
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          persist-credentials: false
 
       # A-108: pin the toolchain explicitly instead of silently inheriting
       # the runner image's default. Constrained to the Xcode 16 line this
       # project builds with (v2.0–v2.4 all built on 16.x / iphoneos18.5):
       # an unconstrained "newest" pick selected Xcode 26.3 in run
       # 45481380299 and its SDK could not resolve even UIKit/Foundation.
-      - name: Select Xcode 16 (project toolchain)
+      - name: Select Xcode 16.4 (pinned project toolchain)
         run: |
-          XCODE_APP=$(ls -d /Applications/Xcode_16*.app 2>/dev/null | sort -V | tail -n 1)
-          if [ -n "$XCODE_APP" ]; then
-            echo "Selecting $XCODE_APP"
-            sudo xcode-select -s "$XCODE_APP/Contents/Developer"
-          else
-            # B-19: fail CLOSED. Falling back to the runner default
-            # is the exact failure mode this step exists to prevent
-            # (Xcode 26.3 could not resolve UIKit in run 45481380299);
-            # if the runner image no longer ships Xcode 16, stop here
-            # with a clear error instead of building on a wrong SDK.
-            echo "::error::No Xcode_16*.app found on this runner; GameParks must build with Xcode 16 — refusing to fall back to the runner default toolchain." >&2
+          # B-08: pin the exact Xcode both pipelines use (Codemagic
+          # pins 16.4 in codemagic.yaml); floating within 16.x let
+          # the two mirror builds use different compilers/SDKs.
+          # Fail CLOSED if 16.4 is absent: falling back to the
+          # runner default is the Xcode 26.3 failure mode above.
+          XCODE_APP=/Applications/Xcode_16.4.app
+          if [ ! -d "$XCODE_APP" ]; then
+            echo "::error::Xcode_16.4.app not found on this runner; GameParks builds with pinned Xcode 16.4 (see codemagic.yaml). Available: $(ls -d /Applications/Xcode_*.app 2>/dev/null | tr '\n' ' ')" >&2
             exit 1
           fi
+          echo "Selecting $XCODE_APP"
+          sudo xcode-select -s "$XCODE_APP/Contents/Developer"
           xcodebuild -version
+          echo "XCODE_VERSION=$(xcodebuild -version | head -n 1)" >> "$GITHUB_ENV"
 
       # Review-15: unconditional self-recursion regression
       # check (gpClaimDpadSlot:/GPMemBIO crash patterns).
@@ -83,6 +97,13 @@ jobs:
       - name: Verify prebuilt library checksums
         run: BuildScripts/verify-prebuilt-libs.sh
 
+      # B-20: cheap structural lint (no test target exists; the
+      # X1Kit test is an empty example and is not wired in).
+      - name: Lint plists, storyboards and scheme
+        run: |
+          plutil -lint Limelight/Limelight-Info.plist "Moonlight TV/Info.plist" Limelight/PrivacyInfo.xcprivacy "Moonlight TV/Settings.bundle/Root.plist"
+          xmllint --noout iPhone.storyboard iPad.storyboard "Launch Screen.xib" "Moonlight TV/Base.lproj/Main.storyboard" Moonlight.xcodeproj/xcshareddata/xcschemes/GameParks.xcscheme
+
       - name: Build GameParks (Release, iphoneos, no signing)
         run: |
           xcodebuild \
@@ -92,6 +113,7 @@ jobs:
             -sdk iphoneos \
             -destination 'generic/platform=iOS' \
             -derivedDataPath build \
+            -onlyUsePackageVersionsFromResolvedFile \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             build
@@ -109,22 +131,38 @@ jobs:
           # A-101: name the IPA from the built app's own version, so
           # versions are distinguishable by filename.
           VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_PATH/Info.plist")
-          IPA_FILE="GameParks-unsigned-v${VERSION}.ipa"
+          # B-09: commit in the filename + a SHA-256 sidecar, so an
+          # unsigned IPA (no signature to verify) is still
+          # identifiable and checkable before sideloading.
+          SHORT_SHA=$(git rev-parse --short=7 HEAD)
+          IPA_FILE="GameParks-unsigned-v${VERSION}-${SHORT_SHA}.ipa"
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
           echo "IPA_FILE=$IPA_FILE" >> "$GITHUB_ENV"
           rm -rf Payload
           mkdir Payload
           cp -R "$APP_PATH" Payload/
           zip -r -y "$IPA_FILE" Payload
-          ls -lh "$IPA_FILE"
+          shasum -a 256 "$IPA_FILE" > "$IPA_FILE.sha256"
+          ls -lh "$IPA_FILE" "$IPA_FILE.sha256"
+          cat "$IPA_FILE.sha256"
+          {
+            echo "### GameParks unsigned IPA"
+            echo "- Version: $VERSION"
+            echo "- Commit: $(git rev-parse HEAD)"
+            echo "- Toolchain: $XCODE_VERSION"
+            echo "- SHA-256: $(cut -d' ' -f1 "$IPA_FILE.sha256")"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload IPA artifact
         # Review-30: v6 is the first upload-artifact major
         # defaulting to Node 24 (v5 still defaulted to 20).
-        uses: actions/upload-artifact@v6
+        # B-08: pinned to the v6.0.0 commit SHA.
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: GameParks-unsigned-ipa-v${{ env.VERSION }}-${{ matrix.os }}
-          path: ${{ env.IPA_FILE }}
+          path: |
+            ${{ env.IPA_FILE }}
+            ${{ env.IPA_FILE }}.sha256
           if-no-files-found: error
           # A-108: don't keep every build forever.
           retention-days: 30
