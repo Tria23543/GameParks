@@ -165,6 +165,16 @@ BOOL isCustomResolution(CGSize res) {
         resolutionTable[6] = CGSizeMake(0, 0);
     }
     
+    // GameParks safe-a: 90 FPS joins 30/60/120 everywhere
+    // a frame rate is selectable. The storyboards still
+    // carry the upstream three segments, so insert 90
+    // between 60 and 120 here (guarded, so a storyboard
+    // that already carries it is not duplicated).
+    if (self.framerateSelector.numberOfSegments == 3) {
+        [self.framerateSelector insertSegmentWithTitle:@"90 FPS"
+                                                atIndex:2 animated:NO];
+    }
+
     NSInteger framerate;
     switch ([currentSettings.framerate integerValue]) {
         case 30:
@@ -174,8 +184,11 @@ BOOL isCustomResolution(CGSize res) {
         case 60:
             framerate = 1;
             break;
-        case 120:
+        case 90:
             framerate = 2;
+            break;
+        case 120:
+            framerate = 3;
             break;
     }
 
@@ -196,7 +209,17 @@ BOOL isCustomResolution(CGSize res) {
         }
     }
     if (!enable120Fps) {
-        [self.framerateSelector removeSegmentAtIndex:2 animated:NO];
+        // 120 first (index 3), then 90 (index 2): a
+        // 60 Hz-class display can show neither.
+        if (self.framerateSelector.numberOfSegments > 3) {
+            [self.framerateSelector removeSegmentAtIndex:3 animated:NO];
+        }
+        if (self.framerateSelector.numberOfSegments > 2) {
+            [self.framerateSelector removeSegmentAtIndex:2 animated:NO];
+        }
+        if (framerate > 1) {
+            framerate = 1;
+        }
     }
 
     // Disable codec selector segments for unsupported codecs
@@ -474,6 +497,8 @@ BOOL isCustomResolution(CGSize res) {
         case 1:
             return 60;
         case 2:
+            return 90;
+        case 3:
             return 120;
         default:
             abort();

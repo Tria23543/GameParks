@@ -322,6 +322,19 @@ import GameController
         reconnectRow.addTarget(self, action: #selector(reconnectTapped), for: .touchUpInside)
         dynamicStack.addArrangedSubview(reconnectRow)
 
+        // Connection diagnostics (safe-a): ping/jitter/
+        // loss to this PC plus a suggested bitrate and
+        // resolution, applied only by an explicit tap on
+        // that screen.
+        let diagnosticsRow = GPRow()
+        diagnosticsRow.titleLabel.text = "Connection diagnostics"
+        diagnosticsRow.subtitle =
+            "Ping, jitter and loss, with a suggested bitrate"
+        diagnosticsRow.addTarget(
+            self, action: #selector(diagnosticsTapped),
+            for: .touchUpInside)
+        dynamicStack.addArrangedSubview(diagnosticsRow)
+
 
         // v2.60 group C: Power — Wake, plus sleep/shutdown/
         // restart through the PC's own Sunshine power
@@ -431,6 +444,11 @@ import GameController
         // Review-3 B3: surface errors, but never start an invisible
         // pairing — an unpaired PC gets the Pair button instead.
         GPSessionController.shared().activateHost(host, userInitiated: true, skipFastPath: true, mayPair: false)
+    }
+
+    @objc private func diagnosticsTapped() {
+        guard resolveMembership() else { return } // Review-16 M1
+        gpPushOnce(GPConnectionDiagnosticsViewController(host: host))
     }
 
     /// v2.60 group C: the Power menu. Wake when offline;

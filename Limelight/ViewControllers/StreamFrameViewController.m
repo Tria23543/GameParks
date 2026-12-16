@@ -646,6 +646,12 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
     _statsLabel.font = [UIFont systemFontOfSize:10];
     _statsLabel.textColor = [UIColor whiteColor];
     _statsLabel.textAlignment = NSTextAlignmentCenter;
+    // GameParks safe-a: the full-stats row (jitter, loss,
+    // live bitrate, Dec/Ren added) is longer than the old
+    // row — shrink to fit one line instead of truncating
+    // the new figures away in portrait/narrow widths.
+    _statsLabel.adjustsFontSizeToFitWidth = YES;
+    _statsLabel.minimumScaleFactor = 0.55;
     _statsLabel.userInteractionEnabled = NO;
     [_statsStrip addSubview:_statsLabel];
     [self.view addSubview:_statsStrip];
@@ -788,6 +794,7 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
     panel.runningWidth = self.streamConfig.width;
     panel.runningHeight = self.streamConfig.height;
     panel.runningBitrateKbps = self.streamConfig.bitRate;
+    panel.runningFps = self.streamConfig.frameRate; // safe-a
     panel.modalPresentationStyle = UIModalPresentationOverFullScreen;
     panel.modalTransitionStyle = UIModalTransitionStyleCrossDissolve;
     // Review-30: input-layer hook (see header).
@@ -875,6 +882,14 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
         _statsStrip.hidden = YES;
         [self.view setNeedsLayout];
     }
+}
+
+// GameParks safe-a: the panel's Live stats card reads the
+// identical overlay text the strip shows — one source, so
+// panel and strip can never disagree. Nil until the first
+// complete stats window exists.
+- (NSString *)streamPanelCurrentStatsText {
+    return [_streamMan getStatsOverlayText];
 }
 
 - (void)streamPanelDidChangeOnScreenControls {

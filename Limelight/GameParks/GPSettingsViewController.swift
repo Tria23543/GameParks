@@ -759,6 +759,23 @@ final class GPSettingsViewController: GPBaseViewController {
             dynamicStack.addArrangedSubview(row)
         }
 
+        // Connection diagnostics (safe-a): test the
+        // current PC and get a suggested bitrate/resolution
+        // — applied only if she taps Apply there.
+        let diagnosticsRow = GPRow()
+        diagnosticsRow.titleLabel.text = "Connection diagnostics"
+        diagnosticsRow.subtitle = host != nil
+            ? "Ping, jitter and loss to \(host!.gpDisplayName(fallback: "your PC")), with a suggested bitrate"
+            : "Ping, jitter and loss to your PC, with a suggested bitrate"
+        if let host = host, session.lastPingMs(for: host) >= 0 {
+            diagnosticsRow.valueLabel.text =
+                "\(session.lastPingMs(for: host)) ms"
+        }
+        diagnosticsRow.addTarget(
+            self, action: #selector(diagnosticsTapped),
+            for: .touchUpInside)
+        dynamicStack.addArrangedSubview(diagnosticsRow)
+
         // Round-30: legacy engine switches that were effective
         // but unreachable — HDR (the stream failure alert says
         // "try disabling HDR" with nowhere to do it) and
@@ -932,7 +949,7 @@ final class GPSettingsViewController: GPBaseViewController {
 
         let statsRow = GPSwitchRow()
         statsRow.titleLabel.text = "Stats overlay"
-        statsRow.subtitle = "Ping · fps · bitrate in-game"
+        statsRow.subtitle = "RTT · fps · jitter · live bitrate in-game"
         statsRow.isOn = cur?.statsOverlay ?? true
         statsRow.onToggle = { isOn in GPSettingsStore.save(statsOverlay: isOn) }
         dynamicStack.addArrangedSubview(statsRow)
@@ -1022,6 +1039,16 @@ final class GPSettingsViewController: GPBaseViewController {
 
     @objc private func streamSettingsTapped() {
         gpPushOnce(GPStreamSettingsViewController()) // Review-13 B-L10
+    }
+
+    @objc private func diagnosticsTapped() {
+        guard let host = gpCurrentHost() else {
+            presentAlert(
+                title: "No PC yet",
+                message: "Add or select a PC first — diagnostics test the connection to your current PC.")
+            return
+        }
+        gpPushOnce(GPConnectionDiagnosticsViewController(host: host))
     }
 
     @objc private func hostRowTapped(_ sender: GPRow) {
@@ -1426,6 +1453,10 @@ func gpSegmented(items: [String]) -> UISegmentedControl {    let segmented = GPG
 @objc protocol GPStreamPanelDelegate: AnyObject {
     func streamPanelDidChangeAspectMode(_ mode: Int)
     func streamPanelDidChangeStatsOverlay(_ on: Bool)
+    /// safe-a: the live stats row exactly as the strip
+    /// shows it (nil until the first stats window), for
+    /// the panel's Live stats card.
+    func streamPanelCurrentStatsText() -> String?
     func streamPanelDidChangeOnScreenControls()
     /// Returns true only when the restart actually happened
     /// (Review-9 B-L4: stats bitrate follows the restart).
@@ -1467,11 +1498,19 @@ final class GPStreamPanelViewController: UIViewController {
     @objc var runningWidth = 0
     @objc var runningHeight = 0
     @objc var runningBitrateKbps = 0
+    @objc var runningFps = 0 // safe-a
 
     private let backdropView = UIView()
     private let panelView = UIView()
     private var bitrateValueLabel: UILabel?
     private var applyButton: UIButton?
+    /// safe-a: Live stats card label + its 1 s refresh
+    /// while the panel is on screen.
+    private var liveStatsLabel: UILabel?
+    private var liveStatsTimer: Timer?
+    /// safe-a: frame-rate segment table (30/60/90/120,
+    /// plus an exotic staged rate as its own segment).
+    private var frameRates: [Int] = [30, 60, 90, 120]
     /// v2.60: kept so the touch-mode toggle can refresh the
     /// controls row it invalidates (absolute hides the pad).
     private var oscRowRef: GPSwitchRow?
@@ -1491,12 +1530,14 @@ final class GPStreamPanelViewController: UIViewController {
     /// left Apply dark with no way to apply the store.
     private var stagedWidth = 0
     private var stagedHeight = 0
+    private var stagedFps = 0 // safe-a
     private var stagedBitrateKbps = 0 // Review-5: exact kbps, not whole Mb/s
     /// The running stream's values (Review-13 B-L17): the
     /// baseline Apply's changed check compares staged
     /// against.
     private var savedWidth = 0
     private var savedHeight = 0
+    private var savedFps = 0 // safe-a
     private var savedBitrateKbps = 0
 
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask { .landscape }
@@ -1563,6 +1604,29 @@ final class GPStreamPanelViewController: UIViewController {
         UIView.animate(withDuration: 0.25, delay: 0, options: [.curveEaseOut]) {
             self.panelView.transform = .identity
         }
+        // safe-a: refresh the Live stats card once a
+        // second while the panel is up (the strip's own
+        // cadence); stopped in viewWillDisappear so the
+        // timer never retains a dismissed panel.
+        refreshLiveStats()
+        if liveStatsTimer == nil {
+            liveStatsTimer = Timer.scheduledTimer(
+                withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+                self?.refreshLiveStats()
+            }
+        }
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        liveStatsTimer?.invalidate()
+        liveStatsTimer = nil
+    }
+
+    private func refreshLiveStats() {
+        guard let label = liveStatsLabel else { return }
+        label.text = delegate?.streamPanelCurrentStatsText()
+            ?? "Waiting for the first stats window…"
     }
 
     private func buildContent(into stack: UIStackView) {
@@ -1669,6 +1733,37 @@ final class GPStreamPanelViewController: UIViewController {
         powerButton.heightAnchor.constraint(equalToConstant: 48).isActive = true
         stack.addArrangedSubview(powerButton)
 
+        // Live stats (safe-a): the full stats row, live,
+        // with the definitions the strip has no room for.
+        // Above the settings-record guard — it is display
+        // only and works without that record.
+        stack.addArrangedSubview(gpSectionHeader("Live stats"))
+        let statsCard = UIView()
+        statsCard.backgroundColor = GPColor.panelRaised
+        statsCard.layer.cornerRadius = 16
+        let statsText = gpLabel("Waiting for the first stats window…",
+                                font: GPFont.body(13, weight: .semibold),
+                                color: GPColor.textPrimary, lines: 0)
+        statsText.font = UIFont.monospacedDigitSystemFont(
+            ofSize: 13, weight: .semibold)
+        liveStatsLabel = statsText
+        statsText.translatesAutoresizingMaskIntoConstraints = false
+        statsCard.addSubview(statsText)
+        NSLayoutConstraint.activate([
+            statsText.topAnchor.constraint(
+                equalTo: statsCard.topAnchor, constant: 14),
+            statsText.bottomAnchor.constraint(
+                equalTo: statsCard.bottomAnchor, constant: -14),
+            statsText.leadingAnchor.constraint(
+                equalTo: statsCard.leadingAnchor, constant: 16),
+            statsText.trailingAnchor.constraint(
+                equalTo: statsCard.trailingAnchor, constant: -16),
+        ])
+        stack.addArrangedSubview(statsCard)
+        stack.addArrangedSubview(gpLabel(
+            "RTT/Jitter are the engine's round-trip estimate and its variance. FD is frames dropped by the network; Loss stays — because the engine doesn't report packet-level loss. The Mb/s figure is the live received video bitrate, not the configured one. Dec is the time to hand each frame to the decoder and Ren the wait before it — the phone's display layer doesn't report its internal decode/display time, so those two are the parts GameParks can measure. Host is the PC's own processing time, — when the PC doesn't report it.",
+            font: GPFont.body(13), color: GPColor.textSecondary, lines: 0))
+
         // A-18, same as the Settings screens: no settings record,
         // no silent no-op saves — say so and offer only what works
         // without the record (the aspect mode above).
@@ -1687,6 +1782,12 @@ final class GPStreamPanelViewController: UIViewController {
         savedHeight = runningHeight > 0 ? runningHeight : (cur.height?.intValue ?? 1080)
         savedBitrateKbps = min(max(runningBitrateKbps > 0
             ? runningBitrateKbps : (cur.bitrate?.intValue ?? 20000), 1000), 200000)
+        // safe-a: frame rate stages exactly like
+        // resolution/bitrate — baseline is the running
+        // stream, staged starts at the store (or the
+        // running values under a per-game override).
+        savedFps = min(max(runningFps > 0
+            ? runningFps : (cur.framerate?.intValue ?? 60), 1), 240)
         // v2.60 group C: with a per-game override running,
         // the store holds the GLOBAL values this game
         // deliberately does not use — staging from the
@@ -1699,12 +1800,15 @@ final class GPStreamPanelViewController: UIViewController {
             : (cur.width?.intValue ?? savedWidth)
         stagedHeight = perGameActive ? savedHeight
             : (cur.height?.intValue ?? savedHeight)
+        stagedFps = min(max(perGameActive ? savedFps
+            : (cur.framerate?.intValue ?? savedFps), 1), 240)
 
-        // Stream: resolution + bitrate, staged behind Apply.
+        // Stream: resolution, frame rate + bitrate, staged
+        // behind Apply.
         stack.addArrangedSubview(gpSectionHeader("Stream"))
         if perGameActive {
             stack.addArrangedSubview(gpLabel(
-                "Per-game settings are active for this game — resolution and bitrate changes here update this game's settings, not the global ones.",
+                "Per-game settings are active for this game — resolution, frame rate and bitrate changes here update this game's settings, not the global ones.",
                 font: GPFont.body(13, weight: .semibold),
                 color: GPColor.accent, lines: 0))
         }
@@ -1726,6 +1830,36 @@ final class GPStreamPanelViewController: UIViewController {
         resolution.selectedSegmentIndex = resolutionSizes.firstIndex(where: { $0.width == stagedWidth && $0.height == stagedHeight }) ?? 1
         resolution.addTarget(self, action: #selector(resolutionChanged(_:)), for: .valueChanged)
         stack.addArrangedSubview(gpStreamPanelCard(title: "Resolution", control: resolution))
+
+        // Frame rate (safe-a): 30/60/90/120, the same
+        // table Settings and per-game settings offer, plus
+        // an exotic staged rate as its own segment so it
+        // round-trips instead of being silently rewritten.
+        frameRates = [30, 60, 90, 120]
+        if !frameRates.contains(stagedFps) {
+            frameRates.append(stagedFps)
+            frameRates.sort()
+        }
+        let frameRate = gpSegmented(items: frameRates.map { "\($0)" })
+        frameRate.selectedSegmentIndex =
+            frameRates.firstIndex(of: stagedFps) ?? 1
+        // Same rule as Stream settings: rates above this
+        // display's maximum are clamped by the engine at
+        // launch — disable them (unless already staged)
+        // instead of offering a silently ineffective choice.
+        for (index, rate) in frameRates.enumerated()
+        where rate > GPSettingsStore.displayMaxFps && rate != stagedFps {
+            frameRate.setEnabled(false, forSegmentAt: index)
+        }
+        frameRate.addTarget(self, action: #selector(frameRateChanged(_:)),
+                            for: .valueChanged)
+        stack.addArrangedSubview(gpStreamPanelCard(
+            title: "Frame rate", control: frameRate))
+        if stagedFps > GPSettingsStore.displayMaxFps {
+            stack.addArrangedSubview(gpLabel(
+                "This display shows at most \(GPSettingsStore.displayMaxFps) fps, so streams run at \(GPSettingsStore.displayMaxFps) fps even though \(stagedFps) is selected.",
+                font: GPFont.body(13), color: GPColor.textSecondary, lines: 0))
+        }
 
         // Bitrate stepper card — the Stream settings screen's shape.
         let bitrateCard = UIView()
@@ -1773,7 +1907,7 @@ final class GPStreamPanelViewController: UIViewController {
         ])
         stack.addArrangedSubview(bitrateCard)
 
-        stack.addArrangedSubview(gpLabel("Resolution and bitrate apply by restarting the stream — your game keeps running on the PC.",
+        stack.addArrangedSubview(gpLabel("Resolution, frame rate and bitrate apply by restarting the stream — your game keeps running on the PC.",
                                          font: GPFont.body(13), color: GPColor.textSecondary, lines: 0))
         let apply = gpPrimaryButton("Apply & restart stream")
         apply.addTarget(self, action: #selector(applyTapped), for: .touchUpInside)
@@ -1787,7 +1921,7 @@ final class GPStreamPanelViewController: UIViewController {
         let statsRow = GPSwitchRow()
         statsRow.backgroundColor = GPColor.panelRaised
         statsRow.titleLabel.text = "Stats overlay"
-        statsRow.subtitle = "FPS · latency · stream info, live in the corner"
+        statsRow.subtitle = "RTT · fps · jitter · live bitrate, live in the corner"
         statsRow.isOn = cur.statsOverlay
         statsRow.onToggle = { [weak self, weak statsRow] isOn in
             GPSettingsStore.save(statsOverlay: isOn)
@@ -1856,6 +1990,7 @@ final class GPStreamPanelViewController: UIViewController {
 
     private func refreshApply() {
         let changed = stagedWidth != savedWidth || stagedHeight != savedHeight
+            || stagedFps != savedFps
             || stagedBitrateKbps != savedBitrateKbps
         applyButton?.isEnabled = changed
         applyButton?.alpha = changed ? 1.0 : 0.45
@@ -1967,6 +2102,13 @@ final class GPStreamPanelViewController: UIViewController {
         refreshApply()
     }
 
+    @objc private func frameRateChanged(_ sender: UISegmentedControl) {
+        guard frameRates.indices.contains(sender.selectedSegmentIndex)
+        else { return }
+        stagedFps = frameRates[sender.selectedSegmentIndex]
+        refreshApply()
+    }
+
     @objc private func bitrateChanged(_ sender: UIStepper) {
         stagedBitrateKbps = Int((sender.value * 1000).rounded())
         bitrateValueLabel?.text = gpFormatBitrate(stagedBitrateKbps)
@@ -1982,6 +2124,7 @@ final class GPStreamPanelViewController: UIViewController {
         // of restarting into the old values as if applied.
         guard !applyInFlight,
               stagedWidth != savedWidth || stagedHeight != savedHeight
+                || stagedFps != savedFps
                 || stagedBitrateKbps != savedBitrateKbps else { return }
         applyInFlight = true
         applyButton?.isEnabled = false
@@ -1990,8 +2133,10 @@ final class GPStreamPanelViewController: UIViewController {
         // game has no override, exactly as before.
         let saved = GPPerGameSettings.updateActiveStreamOverride(
                 width: stagedWidth, height: stagedHeight,
+                fps: stagedFps,
                 bitrateKbps: stagedBitrateKbps)
             || GPSettingsStore.save(width: stagedWidth, height: stagedHeight,
+                                    fps: stagedFps,
                                     bitrateKbps: stagedBitrateKbps)
         guard saved else {
             applyInFlight = false
@@ -2008,6 +2153,7 @@ final class GPStreamPanelViewController: UIViewController {
         }
         savedWidth = stagedWidth
         savedHeight = stagedHeight
+        savedFps = stagedFps
         savedBitrateKbps = stagedBitrateKbps
         refreshApply()
         // The restart swaps the stream screen under this panel, so
@@ -2643,5 +2789,292 @@ final class GPPerGameSettingsViewController: GPBaseViewController {
         GPPerGameSettings.clear(host: host, app: app)
         onChange?()
         performContentRebuild()
+    }
+}
+
+// MARK: - Connection diagnostics (safe-a)
+
+/// Tests the connection to one PC — repeated server-info
+/// round trips via GPSessionController, which owns the
+/// HTTP/identity rules — and shows ping, jitter, failed
+/// replies (loss estimate) and a rough reply-speed
+/// estimate, plus a suggested bitrate/resolution. The
+/// suggestion is tap-to-apply only: nothing is saved
+/// until "Apply suggestion" is tapped, and an offline PC
+/// gets a plain explanation instead of figures.
+final class GPConnectionDiagnosticsViewController: GPBaseViewController {
+    private var host: TemporaryHost
+    private let hostUUID: String
+    private let hostName: String
+    private let hostMAC: String?
+    private let hostAddresses: Set<String>
+    private let dynamicStack = UIStackView()
+
+    private var running = false
+    private var hasRun = false
+    private var results: [String: NSNumber]?
+    private var errorMessage: String?
+    private var appliedSuggestion = false
+
+    init(host: TemporaryHost) {
+        self.host = host
+        self.hostUUID = host.uuid ?? ""
+        self.hostName = (host.name as String?) ?? ""
+        self.hostMAC = host.mac
+        self.hostAddresses = gpKnownAddresses(of: host)
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        contentStack.addArrangedSubview(makeHeader(
+            title: "Connection diagnostics",
+            subtitle: host.gpDisplayName(fallback: "Your PC"),
+            showsBack: true))
+        dynamicStack.axis = .vertical
+        dynamicStack.spacing = 16
+        contentStack.addArrangedSubview(dynamicStack)
+        rebuildContent()
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        // Opening this screen is the request to test.
+        if !hasRun {
+            runTest()
+        }
+    }
+
+    /// Re-resolve against the session's live host list
+    /// before probing (the host page's Review-16 M1 rule):
+    /// never test a PC that has left the session.
+    private func resolveMembership() -> Bool {
+        let hosts = GPSessionController.shared().hosts
+        if let current = gpResolveHost(
+            in: hosts, uuid: hostUUID, name: hostName,
+            mac: hostMAC, addresses: hostAddresses,
+            original: host) {
+            host = current
+            return true
+        }
+        return false
+    }
+
+    @objc private func runTestTapped() {
+        runTest()
+    }
+
+    private func runTest() {
+        guard !running else { return }
+        hasRun = true
+        appliedSuggestion = false
+        guard resolveMembership() else {
+            results = nil
+            errorMessage =
+                "This PC is no longer available — it was removed or is no longer known to GameParks."
+            performContentRebuild()
+            return
+        }
+        running = true
+        results = nil
+        errorMessage = nil
+        performContentRebuild()
+        GPSessionController.shared()
+            .runConnectionDiagnostics(for: host) { [weak self] results, error in
+                guard let self = self else { return }
+                self.running = false
+                self.results = results
+                self.errorMessage = error
+                self.performContentRebuild()
+            }
+    }
+
+    /// The suggestion: conservative tiers from ping,
+    /// jitter and failed replies, capped by the speed
+    /// estimate when one was measurable. Resolution is
+    /// only ever 720p or 1080p — the sizes her presets
+    /// use — and the bitrate stays inside the stepper's
+    /// 1–200 Mb/s range by construction.
+    private func suggestion()
+        -> (width: Int, height: Int, bitrateKbps: Int, verdict: String)? {
+        guard let results = results,
+              let avg = results["avgMs"]?.doubleValue else {
+            return nil
+        }
+        let jitter = results["jitterMs"]?.doubleValue ?? 0
+        let loss = results["lossPercent"]?.doubleValue ?? 0
+        var width = 1920, height = 1080, bitrateKbps = 20000
+        var verdict = "Good connection"
+        if loss >= 25 || avg >= 180 {
+            width = 1280; height = 720; bitrateKbps = 8000
+            verdict = "Poor connection — expect stutter"
+        } else if loss >= 10 || avg >= 120 || jitter >= 30 {
+            width = 1280; height = 720; bitrateKbps = 10000
+            verdict = "Fair connection"
+        } else if loss >= 3 || avg >= 80 || jitter >= 15 {
+            bitrateKbps = 15000
+            verdict = "Good connection, some distance"
+        } else if avg < 40 && jitter < 10 && loss == 0 {
+            bitrateKbps = 25000
+            verdict = "Excellent connection"
+        }
+        // Cap by the measured reply-speed estimate (80%
+        // of it, rounded down to whole Mb/s) when it
+        // sits below the tier's bitrate.
+        if let speed = results["speedMbpsEstimate"]?.doubleValue,
+           speed > 0, speed * 1000 < Double(bitrateKbps) {
+            let capped = Int((speed * 0.8).rounded(.down)) * 1000
+            bitrateKbps = min(max(capped, 3000), bitrateKbps)
+            if bitrateKbps < 10000 {
+                width = 1280; height = 720
+            }
+        }
+        return (width, height, bitrateKbps, verdict)
+    }
+
+    @objc private func applySuggestionTapped() {
+        guard let suggestion = suggestion() else { return }
+        // Tap-to-apply only, and only a confirmed save
+        // counts as applied (the panel Apply rule).
+        if GPSettingsStore.save(width: suggestion.width,
+                                height: suggestion.height,
+                                bitrateKbps: suggestion.bitrateKbps) {
+            appliedSuggestion = true
+            performContentRebuild()
+        } else {
+            presentAlert(
+                title: "Couldn't save",
+                message: "The suggested settings couldn't be saved, so nothing was changed. Try again.")
+        }
+    }
+
+    override func rebuildContent() {
+        dynamicStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+
+        if running {
+            dynamicStack.addArrangedSubview(gpLabel(
+                "Testing the connection to \(host.gpDisplayName(fallback: "your PC"))…",
+                font: GPFont.body(15, weight: .semibold),
+                color: GPColor.textPrimary, lines: 0))
+            dynamicStack.addArrangedSubview(gpLabel(
+                "GameParks sends a few small requests to Sunshine on the PC and times the replies. This takes a few seconds.",
+                font: GPFont.body(13),
+                color: GPColor.textSecondary, lines: 0))
+        } else if let errorMessage = errorMessage {
+            let message = GPMessageView()
+            message.configure(
+                title: "Couldn't test this PC",
+                message: errorMessage,
+                actionTitle: "Run test again")
+            message.actionButton.addTarget(
+                self, action: #selector(runTestTapped),
+                for: .touchUpInside)
+            dynamicStack.addArrangedSubview(message)
+        } else if let results = results {
+            let avg = results["avgMs"]?.doubleValue ?? 0
+            let minMs = results["minMs"]?.doubleValue ?? avg
+            let maxMs = results["maxMs"]?.doubleValue ?? avg
+            let attempts = results["attempts"]?.intValue ?? 0
+            let successes = results["successes"]?.intValue ?? 0
+            let loss = results["lossPercent"]?.doubleValue ?? 0
+
+            dynamicStack.addArrangedSubview(gpSectionHeader("Results"))
+            dynamicStack.addArrangedSubview(resultRow(
+                title: "Ping",
+                subtitle: "\(successes) of \(attempts) replies · fastest \(Int(minMs.rounded())) ms · slowest \(Int(maxMs.rounded())) ms",
+                value: "\(Int(avg.rounded())) ms"))
+            dynamicStack.addArrangedSubview(resultRow(
+                title: "Jitter",
+                subtitle: "How much the reply time jumps around",
+                value: results["jitterMs"].map {
+                    String(format: "%.0f ms", $0.doubleValue)
+                } ?? "—"))
+            dynamicStack.addArrangedSubview(resultRow(
+                title: "Failed replies (loss estimate)",
+                subtitle: "Requests the PC didn't answer — an estimate, not stream packet loss",
+                value: loss == loss.rounded()
+                    ? "\(Int(loss))%"
+                    : String(format: "%.1f%%", loss)))
+            dynamicStack.addArrangedSubview(resultRow(
+                title: "Reply speed (estimate)",
+                subtitle: "Rough estimate from the PC's replies — not a full bandwidth test",
+                value: results["speedMbpsEstimate"].map {
+                    String(format: "≈ %.0f Mb/s", $0.doubleValue)
+                } ?? "—"))
+
+            if let suggestion = suggestion() {
+                dynamicStack.addArrangedSubview(
+                    gpSectionHeader("Suggestion"))
+                let cur = GPSettingsStore.current()
+                let currentText =
+                    "\(cur?.width?.intValue ?? 1920)×\(cur?.height?.intValue ?? 1080) · \(gpFormatBitrate(cur?.bitrate?.intValue ?? 20000))"
+                let suggestedText =
+                    "\(suggestion.width)×\(suggestion.height) · \(gpFormatBitrate(suggestion.bitrateKbps))"
+                dynamicStack.addArrangedSubview(resultRow(
+                    title: suggestion.verdict,
+                    subtitle: "Now: \(currentText)",
+                    value: suggestedText))
+                // Applying writes the current stream
+                // settings (and the active PC's profile);
+                // say so when the tested PC is not the
+                // current one, so the suggestion is not
+                // silently filed under another PC.
+                let currentHost = gpCurrentHost()
+                let isCurrentHost = currentHost === host
+                    || (!(host.uuid?.isEmpty ?? true)
+                        && currentHost?.uuid == host.uuid)
+                if !isCurrentHost {
+                    dynamicStack.addArrangedSubview(gpLabel(
+                        "This isn't your current PC — Apply would save to your current stream settings. Switch computer first if you want these settings kept for \(host.gpDisplayName(fallback: "this PC")).",
+                        font: GPFont.body(13),
+                        color: GPColor.textSecondary, lines: 0))
+                }
+                if appliedSuggestion {
+                    dynamicStack.addArrangedSubview(gpLabel(
+                        "Applied — \(suggestedText) is saved and will be used from the next stream. Frame rate and codec were left as they are.",
+                        font: GPFont.body(13, weight: .semibold),
+                        color: GPColor.accent, lines: 0))
+                } else {
+                    let apply = gpPrimaryButton("Apply suggestion")
+                    apply.addTarget(
+                        self,
+                        action: #selector(applySuggestionTapped),
+                        for: .touchUpInside)
+                    dynamicStack.addArrangedSubview(apply)
+                    dynamicStack.addArrangedSubview(gpLabel(
+                        "Nothing changes until you tap Apply. It saves resolution and bitrate only — frame rate and codec stay as they are.",
+                        font: GPFont.body(13),
+                        color: GPColor.textSecondary, lines: 0))
+                }
+            }
+
+            let again = gpSecondaryButton("Run test again")
+            again.addTarget(self, action: #selector(runTestTapped),
+                            for: .touchUpInside)
+            dynamicStack.addArrangedSubview(again)
+        } else {
+            dynamicStack.addArrangedSubview(gpLabel(
+                "Tap Run test to measure ping, jitter and loss to \(host.gpDisplayName(fallback: "your PC")) and get a suggested bitrate and resolution.",
+                font: GPFont.body(13),
+                color: GPColor.textSecondary, lines: 0))
+            let run = gpPrimaryButton("Run test")
+            run.addTarget(self, action: #selector(runTestTapped),
+                          for: .touchUpInside)
+            dynamicStack.addArrangedSubview(run)
+        }
+    }
+
+    private func resultRow(title: String, subtitle: String,
+                           value: String) -> GPRow {
+        let row = GPRow(showsChevron: false)
+        row.isInfoOnly = true
+        row.titleLabel.text = title
+        row.subtitle = subtitle
+        row.valueLabel.text = value
+        return row
     }
 }

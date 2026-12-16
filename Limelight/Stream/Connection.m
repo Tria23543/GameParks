@@ -167,6 +167,11 @@ void DrStop(void)
 
 int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit)
 {
+    // GameParks safe-a: decode-submit timing starts here;
+    // LiGetMicroseconds shares its epoch with the
+    // DECODE_UNIT receive/enqueue stamps (both are
+    // moonlight-common-c's PltGetMicroseconds).
+    uint64_t gpSubmitStartUs = LiGetMicroseconds();
     int offset = 0;
     int ret;
     unsigned char* data = (unsigned char*) malloc(decodeUnit->fullLength);
@@ -215,6 +220,25 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit)
     currentVideoStats.receivedFrames++;
     currentVideoStats.totalFrames++;
 
+    // GameParks safe-a: live-bitrate bytes and the
+    // render-queue wait for this frame, counted after the
+    // window flip above so they land in the same window as
+    // receivedFrames. Implausible queue waits (clock/epoch
+    // mismatch, a stalled pull loop) are dropped rather
+    // than averaged in — no sample shows as —, never a
+    // fabricated figure.
+    if (decodeUnit->fullLength > 0) {
+        currentVideoStats.totalReceivedBytes += decodeUnit->fullLength;
+    }
+    if (decodeUnit->enqueueTimeUs != 0
+        && gpSubmitStartUs >= decodeUnit->enqueueTimeUs) {
+        uint64_t queueUs = gpSubmitStartUs - decodeUnit->enqueueTimeUs;
+        if (queueUs <= 5000000) {
+            currentVideoStats.totalRenderQueueUs += (int64_t)queueUs;
+            currentVideoStats.framesWithRenderQueue++;
+        }
+    }
+
     PLENTRY entry = decodeUnit->bufferList;
     while (entry != NULL) {
         // Submit parameter set NALUs directly since no copy is required by the decoder
@@ -237,10 +261,26 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit)
     }
 
     // This function will take our picture data buffer
-    return [renderer submitDecodeBuffer:data
-                                 length:offset
-                             bufferType:BUFFER_TYPE_PICDATA
-                             decodeUnit:decodeUnit];
+    ret = [renderer submitDecodeBuffer:data
+                                length:offset
+                            bufferType:BUFFER_TYPE_PICDATA
+                            decodeUnit:decodeUnit];
+
+    // GameParks safe-a: decode-submit sample — entry to
+    // the display layer accepting the frame. The hardware
+    // decode inside AVSampleBufferDisplayLayer is not
+    // reported to us and is not claimed here. Outliers
+    // (a main-thread stall, layer recreation on an IDR
+    // error) are dropped, not averaged in.
+    uint64_t gpSubmitEndUs = LiGetMicroseconds();
+    if (gpSubmitEndUs >= gpSubmitStartUs) {
+        uint64_t submitUs = gpSubmitEndUs - gpSubmitStartUs;
+        if (submitUs <= 1000000) {
+            currentVideoStats.totalDecodeSubmitUs += (int64_t)submitUs;
+            currentVideoStats.framesWithDecodeSubmit++;
+        }
+    }
+    return ret;
 }
 
 int ArInit(int audioConfiguration, POPUS_MULTISTREAM_CONFIGURATION opusConfig, void* context, int flags)

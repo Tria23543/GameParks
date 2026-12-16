@@ -304,10 +304,22 @@
     // GameParks v2.12: this text is now the single-line stats row
     // in XStreaming's PerfPanel horizontal style — items joined by
     // " | ", in its order, from the same engine sources this method
-    // has always used. Items the engine does not expose (jitter,
-    // packet loss, a measured bitrate) are omitted, never estimated;
-    // the host's average processing latency takes the decode-time
-    // slot under its own label. See gameparks-feature-v2.12.
+    // has always used. See gameparks-feature-v2.12.
+    // GameParks safe-a: the row also carries jitter, packet
+    // loss, live bitrate and decode/render latency, every
+    // one engine-measured or shown as — when the engine
+    // does not expose it (never estimated or faked):
+    // jitter is LiGetEstimatedRttInfo's RTT variance;
+    // packet loss is — because moonlight-common-c exposes
+    // no received/lost packet counts for video (its RTP
+    // stats count expected packets only; FD above is the
+    // dropped-FRAME share and is not relabelled as packet
+    // loss); live bitrate is received encoded bytes over
+    // the window; Dec/Ren are the decode-submit and
+    // render-queue segments Connection measures, the only
+    // decode/render time AVSampleBufferDisplayLayer lets
+    // this client observe (the stream menu's Live stats
+    // card spells the definitions out).
     float interval = stats.endTime - stats.startTime;
     if (interval <= 0) {
         return nil;
@@ -319,9 +331,11 @@
     [items addObject:[NSString stringWithFormat:@"%d X %d", _config.width, _config.height]];
     
     // RTT — the engine's estimated round trip. XStreaming renders
-    // an unavailable value as -1; do the same.
+    // an unavailable value as -1; do the same. The variance
+    // half of the same answer is the jitter figure below.
     uint32_t rtt, variance;
-    if (LiGetEstimatedRttInfo(&rtt, &variance)) {
+    BOOL haveRtt = LiGetEstimatedRttInfo(&rtt, &variance);
+    if (haveRtt) {
         [items addObject:[NSString stringWithFormat:@"RTT: %ums", rtt]];
     }
     else {
@@ -347,13 +361,65 @@
         : 0.f;
     [items addObject:[NSString stringWithFormat:@"FD: %d (%.2f%%)", stats.networkDroppedFrames, droppedPercent]];
     
-    // Host — average host processing latency, only when the host
-    // reports per-frame latency (as before).
+    // Host — average host processing latency when the host
+    // reports per-frame latency; — when it does not, so
+    // the row's shape never changes under the reader.
     if (stats.framesWithHostProcessingLatency != 0) {
         float avgHostLatency = (float)stats.totalHostProcessingLatency / stats.framesWithHostProcessingLatency / 10.f;
         [items addObject:[NSString stringWithFormat:@"Host: %.1fms", avgHostLatency]];
     }
-    
+    else {
+        [items addObject:@"Host: —"];
+    }
+
+    // Jitter — the RTT variance from the same engine answer
+    // as RTT above; — when that answer is unavailable.
+    if (haveRtt) {
+        [items addObject:[NSString stringWithFormat:@"Jitter: %ums", variance]];
+    }
+    else {
+        [items addObject:@"Jitter: —"];
+    }
+
+    // Packet loss — not exposed by the engine (see the
+    // note at the top of this method). FD above is the
+    // dropped-frame share; this stays — rather than
+    // dressing that figure up as packet loss.
+    [items addObject:@"Loss: —"];
+
+    // Live bitrate — received encoded video bytes over
+    // this window (payload only; RTP/FEC/audio overhead
+    // excluded), not the configured rate. — until a
+    // window actually received frames.
+    if (stats.totalReceivedBytes > 0) {
+        double mbps = (double)stats.totalReceivedBytes * 8.0
+            / (double)interval / 1000000.0;
+        [items addObject:[NSString stringWithFormat:@"%.1f Mb/s", mbps]];
+    }
+    else {
+        [items addObject:@"— Mb/s"];
+    }
+
+    // Dec / Ren — average decode-submit and render-queue
+    // time over this window (definitions at the top of
+    // this method); — when no frame produced a sample.
+    if (stats.framesWithDecodeSubmit > 0) {
+        double avgMs = (double)stats.totalDecodeSubmitUs
+            / stats.framesWithDecodeSubmit / 1000.0;
+        [items addObject:[NSString stringWithFormat:@"Dec: %.1fms", avgMs]];
+    }
+    else {
+        [items addObject:@"Dec: —"];
+    }
+    if (stats.framesWithRenderQueue > 0) {
+        double avgMs = (double)stats.totalRenderQueueUs
+            / stats.framesWithRenderQueue / 1000.0;
+        [items addObject:[NSString stringWithFormat:@"Ren: %.1fms", avgMs]];
+    }
+    else {
+        [items addObject:@"Ren: —"];
+    }
+
     return [items componentsJoinedByString:@" | "];
 }
 

@@ -3646,6 +3646,169 @@ launchGeneration:(NSNumber *)launchGeneration
     return total / (NSInteger)samples.count;
 }
 
+#pragma mark - Connection diagnostics (safe-a)
+
+- (void)runConnectionDiagnosticsForHost:(TemporaryHost *)host
+                             completion:(void (^)(NSDictionary<NSString *, NSNumber *> * _Nullable,
+                                                  NSString * _Nullable))completion {
+    if (completion == nil) {
+        return;
+    }
+    if (host == nil) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            completion(nil, @"No PC is selected yet. Add or select a PC first, then run the test again.");
+        });
+        return;
+    }
+    // Snapshot identity/pairing facts up front: the host
+    // object may be replaced or repopulated while the
+    // probe runs, and the answers must be judged against
+    // the PC the user tapped Test for.
+    NSString *hostUUID = [host.uuid copy];
+    BOOL protectedHost = host.serverCert.length > 0
+        || host.pairState == PairStatePaired;
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        HttpManager *hMan = [[HttpManager alloc] initWithHost:host];
+        // Exempt this host from discovery while probing,
+        // exactly as activation does; resumed on the one
+        // exit path below.
+        [self->_discMan pauseDiscoveryForHost:host];
+
+        NSMutableArray<NSNumber *> *samplesMs = [NSMutableArray array];
+        NSInteger attempts = 0;
+        NSInteger failures = 0;
+        BOOL identityMismatch = NO;
+        BOOL refusedPairing = NO;
+        NSString *lastStatusMessage = nil;
+        const NSInteger maxAttempts = 8;
+        for (NSInteger i = 0; i < maxAttempts; i++) {
+            if (i > 0) {
+                [NSThread sleepForTimeInterval:0.1];
+            }
+            attempts++;
+            // Request creation can itself do network work
+            // (the HTTPS-port lookup), so it happens
+            // BEFORE the timer starts; only the round
+            // trip is measured. fastFail bounds each
+            // attempt at the short timeout so an offline
+            // PC fails the test in seconds, not minutes.
+            NSURLRequest *request = [hMan newServerInfoRequest:true];
+            if (request == nil) {
+                failures++;
+            } else {
+                ServerInfoResponse *resp = [[ServerInfoResponse alloc] init];
+                NSDate *start = [NSDate date];
+                [hMan executeRequestSynchronously:
+                    [HttpRequest requestForResponse:resp
+                                     withUrlRequest:request]];
+                NSTimeInterval elapsed = -[start timeIntervalSinceNow];
+                if ([resp isStatusOk]
+                    && [resp gpIsForHostUUID:hostUUID]) {
+                    [samplesMs addObject:@(MAX(elapsed * 1000.0, 1.0))];
+                } else {
+                    failures++;
+                    if ([resp isStatusOk]) {
+                        identityMismatch = YES;
+                    } else if (resp.statusCode == 401
+                               || resp.statusCode
+                                   == NSURLErrorServerCertificateUntrusted) {
+                        refusedPairing = YES;
+                    }
+                    if (resp.statusMessage.length > 0) {
+                        lastStatusMessage = resp.statusMessage;
+                    }
+                }
+            }
+            // A PC that has not answered three times in a
+            // row is offline for this test's purposes —
+            // stop instead of stacking up timeouts. (With
+            // at least one success, all attempts run so
+            // the loss share means something.)
+            if (samplesMs.count == 0 && failures >= 3) {
+                break;
+            }
+        }
+
+        NSDictionary<NSString *, NSNumber *> *results = nil;
+        NSString *errorMessage = nil;
+        if (samplesMs.count == 0) {
+            if (identityMismatch) {
+                errorMessage = @"That address now answers as a different PC. Remove this PC and add it again at its current address.";
+            } else if (protectedHost && refusedPairing) {
+                errorMessage = @"This PC refused the paired connection — it may have been unpaired or its certificate changed. Open the PC page and pair again, then run the test.";
+            } else {
+                errorMessage = @"This PC didn't answer. Check it's on, Sunshine is running, and this phone can reach it, then run the test again.";
+                if (lastStatusMessage.length > 0) {
+                    Log(LOG_W, @"Diagnostics probe failed: %@", lastStatusMessage);
+                }
+            }
+        } else {
+            double total = 0;
+            double minMs = samplesMs.firstObject.doubleValue;
+            double maxMs = 0;
+            for (NSNumber *sample in samplesMs) {
+                double value = sample.doubleValue;
+                total += value;
+                minMs = MIN(minMs, value);
+                maxMs = MAX(maxMs, value);
+            }
+            NSMutableDictionary<NSString *, NSNumber *> *mutable =
+                [NSMutableDictionary dictionary];
+            mutable[@"attempts"] = @(attempts);
+            mutable[@"successes"] = @((NSInteger)samplesMs.count);
+            mutable[@"avgMs"] = @(total / samplesMs.count);
+            mutable[@"minMs"] = @(minMs);
+            mutable[@"maxMs"] = @(maxMs);
+            mutable[@"lossPercent"] =
+                @(attempts > 0 ? (double)failures / attempts * 100.0 : 0);
+            if (samplesMs.count >= 2) {
+                double jitterTotal = 0;
+                for (NSUInteger i = 1; i < samplesMs.count; i++) {
+                    jitterTotal += fabs(samplesMs[i].doubleValue
+                                        - samplesMs[i - 1].doubleValue);
+                }
+                mutable[@"jitterMs"] =
+                    @(jitterTotal / (samplesMs.count - 1));
+            }
+            // Rough reply-speed estimate: one app-list
+            // fetch (paired HTTPS only — the request is
+            // nil without it), with the fastest server-info
+            // round trip subtracted as the latency part.
+            // What remains is mostly transfer time for a
+            // small body, so this is an estimate with wide
+            // error bars, labelled as such on screen; when
+            // the transfer part is too small to measure,
+            // the key is absent and the screen shows —.
+            if (protectedHost) {
+                NSURLRequest *appListRequest = [hMan newAppListRequest];
+                if (appListRequest != nil) {
+                    HttpResponse *appListResp = [[HttpResponse alloc] init];
+                    NSDate *start = [NSDate date];
+                    [hMan executeRequestSynchronously:
+                        [HttpRequest requestForResponse:appListResp
+                                         withUrlRequest:appListRequest]];
+                    double elapsedMs = -[start timeIntervalSinceNow] * 1000.0;
+                    double transferMs = elapsedMs - minMs;
+                    NSUInteger bytes = appListResp.data.length;
+                    if ([appListResp isStatusOk] && bytes > 0
+                        && transferMs >= 2.0) {
+                        double mbps = (double)bytes * 8.0
+                            / (transferMs / 1000.0) / 1000000.0;
+                        mutable[@"speedMbpsEstimate"] =
+                            @(MIN(mbps, 1000.0));
+                    }
+                }
+            }
+            results = [mutable copy];
+        }
+
+        [self->_discMan resumeDiscoveryForHost:host];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            completion(results, errorMessage);
+        });
+    });
+}
+
 #pragma mark - Helpers
 
 - (NSArray<TemporaryHost *> *)sortedHosts:(NSArray<TemporaryHost *> *)hosts {

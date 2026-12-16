@@ -2238,6 +2238,7 @@ enum GPPerGameSettings {
     /// global save it has always done.
     static func updateActiveStreamOverride(
         width: Int? = nil, height: Int? = nil,
+        fps: Int? = nil,
         bitrateKbps: Int? = nil, layout: Int? = nil) -> Bool {
         guard let key = UserDefaults.standard
                 .string(forKey: activeAppKeyKey), !key.isEmpty
@@ -2249,6 +2250,13 @@ enum GPPerGameSettings {
         if let width = width, let height = height {
             value.width = width
             value.height = height
+        }
+        // safe-a: the stream menu's frame-rate staging
+        // edits the override like resolution/bitrate do.
+        // Only a plausible rate is absorbed; anything else
+        // leaves the stored override's fps untouched.
+        if let fps = fps, (1...240).contains(fps) {
+            value.fps = fps
         }
         if let bitrateKbps = bitrateKbps {
             value.bitrateKbps = bitrateKbps

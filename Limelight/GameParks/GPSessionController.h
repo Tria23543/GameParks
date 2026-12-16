@@ -224,6 +224,27 @@ typedef NS_ENUM(NSInteger, GPClipboardResult) {
 /// measured within the last 120 seconds — pings expire.
 - (NSInteger)lastPingMsForHost:(TemporaryHost *)host;
 
+/// GameParks safe-a: connection diagnostics for one host.
+/// Repeated server-info round trips (the same request
+/// activation/ping use, identity-checked, no unauthenticated
+/// fallback for a protected host) measure reply time,
+/// jitter (mean absolute change between consecutive
+/// replies) and failed-reply share; one app-list fetch on
+/// a paired host gives a rough reply-speed estimate.
+/// Nothing is populated or persisted from the answers and
+/// no setting is changed — the screen shows the figures
+/// and any suggestion is applied only by an explicit tap
+/// there. Completion runs on the main queue exactly once:
+/// results (NSNumber values) with keys attempts,
+/// successes, avgMs, minMs, maxMs, jitterMs (absent with
+/// fewer than two replies), lossPercent and
+/// speedMbpsEstimate (absent when not measurable), or nil
+/// results with a plain-language error when the host did
+/// not answer at all.
+- (void)runConnectionDiagnosticsForHost:(TemporaryHost *)host
+                             completion:(void (^)(NSDictionary<NSString *, NSNumber *> * _Nullable results,
+                                                  NSString * _Nullable errorMessage))completion;
+
 @end
 
 NS_ASSUME_NONNULL_END

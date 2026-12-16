@@ -21,6 +21,25 @@ typedef struct {
     int framesWithHostProcessingLatency;
     int maxHostProcessingLatency;
     int minHostProcessingLatency;
+    // GameParks safe-a: full-stats window measurements, all
+    // accumulated in DrSubmitDecodeUnit over the same ~1 s
+    // window as the fields above. totalReceivedBytes sums
+    // DECODE_UNIT.fullLength for received frames (encoded
+    // video payload; RTP/FEC/audio overhead excluded), so
+    // the overlay's live bitrate is measured, not the
+    // configured rate. The two latency pairs are the only
+    // decode/render segments this client can measure:
+    // AVSampleBufferDisplayLayer decodes and presents
+    // internally and reports neither, so decode-submit is
+    // the time to hand a frame to that layer and
+    // render-queue is DECODE_UNIT.enqueueTimeUs -> submit
+    // (the pull/frame-pacing wait). A zero count means the
+    // metric is unavailable and the overlay shows —.
+    int64_t totalReceivedBytes;
+    int64_t totalDecodeSubmitUs;
+    int framesWithDecodeSubmit;
+    int64_t totalRenderQueueUs;
+    int framesWithRenderQueue;
 } video_stats_t;
 
 @interface Connection : NSOperation <NSStreamDelegate>
