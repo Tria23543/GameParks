@@ -658,9 +658,11 @@ func gpPresentHostSwitcher(from presenter: GPBaseViewController,
 }
 
 /// The switcher: every known computer with its live status,
-/// the current one marked; tap another to make it current.
-/// Manage (pairing/Wake) and Add-by-address ride along so
-/// Home needs no machine card to reach them.
+/// the current one marked; tap another to make it current,
+/// tap the current one (›) to manage it (pairing/Wake) —
+/// merged into its row in v2.61 so the current computer
+/// never appears twice. Add-by-address rides along so
+/// Home needs no machine card to reach it.
 final class GPHostSwitcherViewController: GPBaseViewController {
     var onSwitched: (() -> Void)?
     var onManageHost: ((TemporaryHost) -> Void)?
@@ -704,7 +706,9 @@ final class GPHostSwitcherViewController: GPBaseViewController {
             let isCurrent = current != nil
                 && (host === current
                     || (!(host.uuid?.isEmpty ?? true) && host.uuid == current?.uuid))
-            let row = GPRow(showsChevron: false)
+            // v2.61: the current row carries the › manage
+            // affordance itself; other rows switch.
+            let row = GPRow(showsChevron: isCurrent)
             row.titleLabel.text = host.gpDisplayName()
             var subtitle = gpHostStatusText(host)
             // Age-/offline-gated in the session; local-only
@@ -714,26 +718,23 @@ final class GPHostSwitcherViewController: GPBaseViewController {
                 subtitle += host.gpIsLocalConnection
                     ? " · Home ping \(ping) ms" : " · Ping \(ping) ms"
             }
+            if isCurrent {
+                subtitle += "\nPairing, Wake PC and more"
+            }
             row.subtitle = subtitle
             row.valueLabel.text = isCurrent ? "Current" : "Switch"
             if isCurrent { row.valueLabel.textColor = GPColor.accent }
             row.hostUUID = host.uuid
             row.host = host // Review-11 B-L2: carry the object
             row.accessibilityHint = isCurrent
-                ? "This is the current computer"
+                ? "Current computer. Double tap to manage pairing and Wake PC"
                 : "Double tap to switch to this computer"
-            row.addTarget(self, action: #selector(hostRowTapped(_:)), for: .touchUpInside)
+            row.addTarget(self,
+                          action: isCurrent
+                            ? #selector(manageRowTapped(_:))
+                            : #selector(hostRowTapped(_:)),
+                          for: .touchUpInside)
             dynamicStack.addArrangedSubview(row)
-        }
-
-        if let current = current {
-            let manageRow = GPRow()
-            manageRow.titleLabel.text = "Manage \(current.gpDisplayName())"
-            manageRow.subtitle = "Pairing, Wake PC and more"
-            manageRow.hostUUID = current.uuid
-            manageRow.host = current
-            manageRow.addTarget(self, action: #selector(manageRowTapped(_:)), for: .touchUpInside)
-            dynamicStack.addArrangedSubview(manageRow)
         }
 
         let addRow = GPRow()
