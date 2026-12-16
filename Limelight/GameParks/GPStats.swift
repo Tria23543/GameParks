@@ -803,13 +803,13 @@ struct GPSessionRecord {
     /// Lifetime playtime (A-46): never reduced by pruning.
     var totalSeconds: TimeInterval {
         lock.lock(); defer { lock.unlock() }
-        lifetimeSeconds
+        return lifetimeSeconds
     }
 
     /// Lifetime session count (A-46): never reduced by pruning.
     var sessionCount: Int {
         lock.lock(); defer { lock.unlock() }
-        lifetimeSessions
+        return lifetimeSessions
     }
 
     /// Estimated from each session's duration × its bitrate,
