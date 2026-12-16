@@ -33,12 +33,37 @@ ALLOWLIST = {
 
 
 def strip_comments_and_strings(src: str) -> str:
-    src = re.sub(r"//[^\n]*", "", src)
-    src = re.sub(r"/\*.*?\*/", "", src, flags=re.S)
-    src = re.sub(r'@"(?:\\.|[^"\\])*"', '@""', src)
-    src = re.sub(r'"(?:\\.|[^"\\])*"', '""', src)
-    src = re.sub(r"'(?:\\.|[^'\\])'", "' '", src)
-    return src
+    # Single pass, so a "//" inside a string literal (e.g.
+    # @"://") is not mistaken for a comment: the old
+    # regex order ate the rest of that line including its
+    # opening brace, unbalancing brace counting and making
+    # a method body overrun into the next method (v2.64
+    # false positive on gpValidatedRtspSessionUrl:failed:,
+    # whose only call site is in gpMain). Newlines are
+    # preserved so reported line numbers stay exact.
+    out, i, n = [], 0, len(src)
+    while i < n:
+        two = src[i:i + 2]
+        if two == "//":
+            j = src.find("\n", i)
+            i = n if j == -1 else j
+        elif two == "/*":
+            j = src.find("*/", i + 2)
+            j = n if j == -1 else j + 2
+            out.append("\n" * src.count("\n", i, j))
+            i = j
+        elif src[i] in "\"'":
+            quote = src[i]
+            j = i + 1
+            while j < n and src[j] != quote and src[j] != "\n":
+                j += 2 if src[j] == "\\" else 1
+            j = min(j + 1, n)
+            out.append(quote + (" " if quote == "'" else "") + quote)
+            i = j
+        else:
+            out.append(src[i])
+            i += 1
+    return "".join(out)
 
 
 def body_span(src: str, open_brace: int):
