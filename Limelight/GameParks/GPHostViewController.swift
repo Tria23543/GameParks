@@ -322,11 +322,6 @@ import GameController
         reconnectRow.addTarget(self, action: #selector(reconnectTapped), for: .touchUpInside)
         dynamicStack.addArrangedSubview(reconnectRow)
 
-        let addGameRow = GPRow(showsChevron: false)
-        addGameRow.titleLabel.text = "Add a game"
-        addGameRow.subtitle = "Games are added on the PC, in Sunshine"
-        addGameRow.addTarget(self, action: #selector(addGameTapped), for: .touchUpInside)
-        dynamicStack.addArrangedSubview(addGameRow)
 
         // v2.60 group C: Power — Wake, plus sleep/shutdown/
         // restart through the PC's own Sunshine power
@@ -540,11 +535,6 @@ import GameController
         gpPresentOnce(alert)
     }
 
-    @objc private func addGameTapped() {
-        guard resolveMembership() else { return } // Review-16 M1
-        presentAlert(title: "Add a game",
-                     message: "Games are added on the PC, in Sunshine: open the Sunshine web UI, go to Applications, and add any .exe — Steam is not required. It appears here and in your Library automatically.")
-    }
 
     @objc private func removeTapped() {
         guard resolveMembership() else { return } // Review-16 M1
