@@ -185,6 +185,12 @@
 
 -(void) rumble:(unsigned short)controllerNumber lowFreqMotor:(unsigned short)lowFreqMotor highFreqMotor:(unsigned short)highFreqMotor;
 -(void) rumbleTriggers:(uint16_t)controllerNumber leftTrigger:(uint16_t)leftTrigger rightTrigger:(uint16_t)rightTrigger;
+// Safe-B: the vibration slider moved mid-stream; re-apply
+// the last host rumble at the new intensity (a host
+// holding a steady rumble may never resend it), stopping
+// the phone rumble at 0%. Pad motors follow on the next
+// host callback, as before.
+-(void) gpRefreshVibrationIntensity;
 -(void) setMotionEventState:(uint16_t)controllerNumber motionType:(uint8_t)motionType reportRateHz:(uint16_t)reportRateHz;
 -(void) setControllerLed:(uint16_t)controllerNumber r:(uint8_t)r g:(uint8_t)g b:(uint8_t)b;
 

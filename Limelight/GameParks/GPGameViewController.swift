@@ -345,7 +345,7 @@ final class GPGameViewController: GPBaseViewController {
             perGameRow.valueLabel.text = "On"
             perGameRow.valueLabel.textColor = GPColor.accent
         } else {
-            perGameRow.subtitle = "Bitrate, resolution, frame rate and layout for this game only"
+            perGameRow.subtitle = "Bitrate, resolution, frame rate, layout and touch controls for this game only"
             perGameRow.valueLabel.text = "Off"
         }
         perGameRow.addTarget(self, action: #selector(perGameSettingsTapped), for: .touchUpInside)

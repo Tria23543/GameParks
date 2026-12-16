@@ -1048,6 +1048,17 @@ static BOOL gpIsTypedSource(NSString *source) {
     // UIPress carries no device identity, so releasing on any
     // disconnect dropped keys still held on another keyboard.
     NSMutableSet *_gpConnectedKeyboards;
+    // Safe-B: phone rumble for on-screen play (opt-in via
+    // the vibration slider; see gpUpdatePhoneRumble).
+    // id-typed: CHHapticEngine is iOS 13+ and this file
+    // also builds for tvOS, where phone rumble is off.
+    id _gpPhoneHapticEngine;
+    id _gpPhoneHapticPlayer;
+    BOOL _gpPhoneRumblePlaying;
+    unsigned short _gpPhoneRumbleLow;
+    unsigned short _gpPhoneRumbleHigh;
+    unsigned short _gpPhoneRumbleLeftTrigger;
+    unsigned short _gpPhoneRumbleRightTrigger;
 }
 
 // UPDATE_BUTTON_FLAG(controller, flag, pressed)
@@ -1055,6 +1066,197 @@ static BOOL gpIsTypedSource(NSString *source) {
 ((y) ? [self setButtonFlag:controller flags:x] : [self clearButtonFlag:controller flags:x])
 
 #define MAX_MAGNITUDE(x, y) (abs(x) > abs(y) ? (x) : (y))
+
+// Safe-B: vibration intensity (Settings / stream menu
+// slider, "GPVibrationIntensity", percent 0-100). Unset
+// is the shipped behaviour exactly: pad rumble at full
+// strength and no phone vibration. Moving the slider
+// scales pad rumble and opts the phone into rumble for
+// on-screen play at the same strength; 0% is off.
+- (float) gpVibrationScale {
+    NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
+    if ([defaults objectForKey:@"GPVibrationIntensity"] == nil) {
+        return 1.0f;
+    }
+    double percent = [defaults doubleForKey:@"GPVibrationIntensity"];
+    if (!isfinite(percent)) {
+        return 1.0f;
+    }
+    return (float)(MIN(MAX(percent, 0.0), 100.0) / 100.0);
+}
+
+- (BOOL) gpPhoneRumbleOptedIn {
+    return [[NSUserDefaults standardUserDefaults]
+        objectForKey:@"GPVibrationIntensity"] != nil;
+}
+
+- (unsigned short) gpScaledRumbleAmplitude:(unsigned short)amplitude {
+    float scale = [self gpVibrationScale];
+    if (scale >= 1.0f) {
+        return amplitude; // shipped strength, untouched
+    }
+    if (scale <= 0.0f || amplitude == 0) {
+        return 0;
+    }
+    long scaled = lround((double)amplitude * (double)scale);
+    return (unsigned short)MIN(MAX(scaled, 0L), 65535L);
+}
+
+// Safe-B: phone rumble for the on-screen controller.
+// The host's player-0 rumble (main + trigger motors)
+// drives one continuous CoreHaptics event at the
+// strongest motor's scaled intensity. Main thread only
+// (rumble: hops here; the panel and cleanup are main).
+- (void) gpStopPhoneRumblePlayer {
+    if (_gpPhoneHapticPlayer != nil && _gpPhoneRumblePlaying) {
+#if !TARGET_OS_TV
+        if (@available(iOS 13.0, *)) {
+            [(id<CHHapticPatternPlayer>)_gpPhoneHapticPlayer
+                stopAtTime:0 error:nil];
+        }
+#endif
+    }
+    _gpPhoneRumblePlaying = NO;
+}
+
+- (void) gpStopPhoneRumble {
+    _gpPhoneRumbleLow = 0;
+    _gpPhoneRumbleHigh = 0;
+    _gpPhoneRumbleLeftTrigger = 0;
+    _gpPhoneRumbleRightTrigger = 0;
+    [self gpStopPhoneRumblePlayer];
+#if !TARGET_OS_TV
+    if (@available(iOS 13.0, *)) {
+        [(CHHapticEngine*)_gpPhoneHapticEngine
+            stopWithCompletionHandler:nil];
+    }
+#endif
+    _gpPhoneHapticPlayer = nil;
+    _gpPhoneHapticEngine = nil;
+}
+
+- (void) gpUpdatePhoneRumble {
+#if TARGET_OS_TV
+    return;
+#else
+    unsigned short raw = MAX(MAX(_gpPhoneRumbleLow, _gpPhoneRumbleHigh),
+                             MAX(_gpPhoneRumbleLeftTrigger,
+                                 _gpPhoneRumbleRightTrigger));
+    float intensity = [self gpPhoneRumbleOptedIn]
+        ? (raw / 65535.0f) * [self gpVibrationScale] : 0.0f;
+    if (intensity <= 0.0f) {
+        [self gpStopPhoneRumblePlayer];
+        return;
+    }
+    if (@available(iOS 13.0, *)) {
+        if (![CHHapticEngine capabilitiesForHardware].supportsHaptics) {
+            return;
+        }
+        NSError* error = nil;
+        if (_gpPhoneHapticEngine == nil) {
+            CHHapticEngine* engine =
+                [[CHHapticEngine alloc] initAndReturnError:&error];
+            if (engine == nil) {
+                return;
+            }
+            __weak ControllerSupport* weakSelf = self;
+            __weak CHHapticEngine* weakEngine = engine;
+            // Handlers are not documented as main-queue;
+            // all phone-rumble state is main-thread state.
+            // Identity-guarded: a late handler for a
+            // retired engine must not nil its successor.
+            engine.stoppedHandler =
+                ^(CHHapticEngineStoppedReason stoppedReason) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    ControllerSupport* strongSelf = weakSelf;
+                    if (strongSelf != nil
+                        && strongSelf->_gpPhoneHapticEngine == weakEngine) {
+                        strongSelf->_gpPhoneHapticPlayer = nil;
+                        strongSelf->_gpPhoneHapticEngine = nil;
+                        strongSelf->_gpPhoneRumblePlaying = NO;
+                    }
+                });
+            };
+            engine.resetHandler = ^{
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    ControllerSupport* strongSelf = weakSelf;
+                    if (strongSelf != nil
+                        && strongSelf->_gpPhoneHapticEngine == weakEngine) {
+                        strongSelf->_gpPhoneHapticPlayer = nil;
+                        strongSelf->_gpPhoneHapticEngine = nil;
+                        strongSelf->_gpPhoneRumblePlaying = NO;
+                        // Recreate for the rumble still held.
+                        [strongSelf gpUpdatePhoneRumble];
+                    }
+                });
+            };
+            if (![engine startAndReturnError:&error]) {
+                return;
+            }
+            _gpPhoneHapticEngine = engine;
+        }
+        if (_gpPhoneHapticPlayer == nil) {
+            // Intensity 1.0 here; the dynamic parameter
+            // below carries the real (scaled) value, as
+            // HapticContext does for pad motors.
+            CHHapticEventParameter* intensityParameter =
+                [[CHHapticEventParameter alloc]
+                    initWithParameterID:CHHapticEventParameterIDHapticIntensity
+                                  value:1.0f];
+            CHHapticEvent* event = [[CHHapticEvent alloc]
+                initWithEventType:CHHapticEventTypeHapticContinuous
+                       parameters:@[intensityParameter]
+                     relativeTime:0
+                         duration:3600];
+            CHHapticPattern* pattern = [[CHHapticPattern alloc]
+                initWithEvents:@[event] parameters:@[] error:&error];
+            if (pattern == nil) {
+                return;
+            }
+            _gpPhoneHapticPlayer = [(CHHapticEngine*)_gpPhoneHapticEngine
+                createPlayerWithPattern:pattern error:&error];
+            if (_gpPhoneHapticPlayer == nil) {
+                return;
+            }
+        }
+        CHHapticDynamicParameter* intensityParameter =
+            [[CHHapticDynamicParameter alloc]
+                initWithParameterID:CHHapticDynamicParameterIDHapticIntensityControl
+                              value:intensity
+                       relativeTime:0];
+        [(id<CHHapticPatternPlayer>)_gpPhoneHapticPlayer
+            sendParameters:@[intensityParameter]
+                    atTime:CHHapticTimeImmediate
+                     error:&error];
+        if (error != nil) {
+            [(id<CHHapticPatternPlayer>)_gpPhoneHapticPlayer
+                cancelAndReturnError:nil];
+            _gpPhoneHapticPlayer = nil;
+            _gpPhoneRumblePlaying = NO;
+            return;
+        }
+        if (!_gpPhoneRumblePlaying) {
+            [(id<CHHapticPatternPlayer>)_gpPhoneHapticPlayer
+                startAtTime:0 error:&error];
+            if (error != nil) {
+                _gpPhoneHapticPlayer = nil;
+                return;
+            }
+            _gpPhoneRumblePlaying = YES;
+        }
+    }
+#endif
+}
+
+-(void) gpRefreshVibrationIntensity {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self gpRefreshVibrationIntensity];
+        });
+        return;
+    }
+    [self gpUpdatePhoneRumble];
+}
 
 -(void) rumble:(unsigned short)controllerNumber lowFreqMotor:(unsigned short)lowFreqMotor highFreqMotor:(unsigned short)highFreqMotor
 {
@@ -1075,15 +1277,26 @@ static BOOL gpIsTypedSource(NSString *source) {
     }
     Controller* controller = [_controllers objectForKey:[NSNumber numberWithInteger:controllerNumber]];
     if (controller == nil && controllerNumber == 0 && _oscEnabled) {
-        // TODO: Rumble emulation for OSC
+        // Safe-B: rumble emulation for OSC — the phone
+        // itself, scaled by the vibration slider and
+        // only once the user has moved it (opt-in; the
+        // shipped default is no phone vibration).
+        _gpPhoneRumbleLow = lowFreqMotor;
+        _gpPhoneRumbleHigh = highFreqMotor;
+        [self gpUpdatePhoneRumble];
     }
     if (controller == nil) {
         // No connected controller for this player
         return;
     }
-    
-    [controller.lowFreqMotor setMotorAmplitude:lowFreqMotor];
-    [controller.highFreqMotor setMotorAmplitude:highFreqMotor];
+    if (controllerNumber == 0) {
+        // A pad owns player 0 now; the phone stands down.
+        [self gpStopPhoneRumble];
+    }
+    [controller.lowFreqMotor setMotorAmplitude:
+        [self gpScaledRumbleAmplitude:lowFreqMotor]];
+    [controller.highFreqMotor setMotorAmplitude:
+        [self gpScaledRumbleAmplitude:highFreqMotor]];
 }
 
 -(void) rumbleTriggers:(uint16_t)controllerNumber leftTrigger:(uint16_t)leftTrigger rightTrigger:(uint16_t)rightTrigger
@@ -1099,15 +1312,23 @@ static BOOL gpIsTypedSource(NSString *source) {
     }
     Controller* controller = [_controllers objectForKey:[NSNumber numberWithInteger:controllerNumber]];
     if (controller == nil && controllerNumber == 0 && _oscEnabled) {
-        // TODO: Trigger rumble emulation for OSC
+        // Safe-B: trigger rumble joins the phone rumble
+        // (strongest motor wins; see gpUpdatePhoneRumble).
+        _gpPhoneRumbleLeftTrigger = leftTrigger;
+        _gpPhoneRumbleRightTrigger = rightTrigger;
+        [self gpUpdatePhoneRumble];
     }
     if (controller == nil) {
         // No connected controller for this player
         return;
     }
-    
-    [controller.leftTriggerMotor setMotorAmplitude:leftTrigger];
-    [controller.rightTriggerMotor setMotorAmplitude:rightTrigger];
+    if (controllerNumber == 0) {
+        [self gpStopPhoneRumble]; // pad owns player 0
+    }
+    [controller.leftTriggerMotor setMotorAmplitude:
+        [self gpScaledRumbleAmplitude:leftTrigger]];
+    [controller.rightTriggerMotor setMotorAmplitude:
+        [self gpScaledRumbleAmplitude:rightTrigger]];
 }
 
 - (void) setMotionEventState:(uint16_t)controllerNumber motionType:(uint8_t)motionType reportRateHz:(uint16_t)reportRateHz
@@ -1263,8 +1484,49 @@ static BOOL gpIsTypedSource(NSString *source) {
     }
 }
 
+// Safe-B: dead zone + sensitivity for physical pads.
+// The on-screen sticks apply the same sliders in
+// OnScreenControls (float domain, shipped 10% dead
+// zone), so the OSC controller passes through here
+// untouched — applying it twice would double the
+// effect. Physical pads shipped with NO dead zone, so
+// theirs stays 0 until the user moves the slider (the
+// key's presence is the opt-in); sensitivity 100% is
+// the shipped response. Both unset/neutral returns the
+// values exactly as shipped.
+-(void) gpTransformPhysicalStickX:(short*)x y:(short*)y
+{
+    NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
+    double deadZonePercent = 0.0;
+    if ([defaults objectForKey:@"GPControllerDeadZone"] != nil) {
+        double stored = [defaults doubleForKey:@"GPControllerDeadZone"];
+        if (isfinite(stored)) {
+            deadZonePercent = MIN(MAX(stored, 0.0), 30.0);
+        }
+    }
+    double sensitivityPercent = 100.0;
+    if ([defaults objectForKey:@"GPControllerSensitivity"] != nil) {
+        double stored = [defaults doubleForKey:@"GPControllerSensitivity"];
+        if (isfinite(stored)) {
+            sensitivityPercent = MIN(MAX(stored, 50.0), 150.0);
+        }
+    }
+    if (deadZonePercent == 0.0 && sensitivityPercent == 100.0) {
+        return; // shipped behaviour, bit for bit
+    }
+    double threshold = deadZonePercent / 100.0 * 0x7FFE;
+    double scale = sensitivityPercent / 100.0;
+    double newX = fabs((double)*x) < threshold ? 0.0 : *x * scale;
+    double newY = fabs((double)*y) < threshold ? 0.0 : *y * scale;
+    *x = (short)MIN(MAX(newX, -0x7FFE), 0x7FFE);
+    *y = (short)MIN(MAX(newY, -0x7FFE), 0x7FFE);
+}
+
 -(void) updateLeftStick:(Controller*)controller x:(short)x y:(short)y
 {
+    if (controller != _oscController) {
+        [self gpTransformPhysicalStickX:&x y:&y];
+    }
     @synchronized(controller) {
         controller.lastLeftStickX = x;
         controller.lastLeftStickY = y;
@@ -1273,6 +1535,9 @@ static BOOL gpIsTypedSource(NSString *source) {
 
 -(void) updateRightStick:(Controller*)controller x:(short)x y:(short)y
 {
+    if (controller != _oscController) {
+        [self gpTransformPhysicalStickX:&x y:&y];
+    }
     @synchronized(controller) {
         controller.lastRightStickX = x;
         controller.lastRightStickY = y;
@@ -3033,6 +3298,7 @@ static BOOL gpIsTypedSource(NSString *source) {
     _oscEnabled = level != OnScreenControlsLevelOff;
     if (gpOscWasEnabled && !_oscEnabled) {
         _oscController.reportedArrival = NO;
+        [self gpStopPhoneRumble]; // Safe-B: OSC hidden, phone stands down
     }
     if (_oscEnabled && [_controllers objectForKey:@0] == nil) {
         // Review-11 A-L2: held OSC state after arrival.
@@ -3677,6 +3943,7 @@ static BOOL gpIsTypedSource(NSString *source) {
     }
     else if (_oscEnabled) {
         _oscEnabled = NO;
+        [self gpStopPhoneRumble]; // Safe-B
         // Review-24: as in updateAutoOnScreenControlMode —
         // re-enabling must re-announce, not early-return on
         // a latched reportedArrival.
@@ -3746,6 +4013,7 @@ static BOOL gpIsTypedSource(NSString *source) {
         controller.mergedWithController = nil;
     }
     _oscController.mergedWithController = nil;
+    [self gpStopPhoneRumble]; // Safe-B: no vibration past teardown
     // Review-7: unregister only the pads/mice THIS instance
     // registered. The old cleanup walked every GCController and
     // GCMouse in the system; during a stream-restart swap the old

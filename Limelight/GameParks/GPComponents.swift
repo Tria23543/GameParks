@@ -2098,10 +2098,28 @@ struct GPPerGameOverride: Equatable {
     var bitrateKbps: Int?
     /// 0 = PS5, 1 = Xbox (GPSettingsStore.controllerLayout).
     var layout: Int?
+    /// Safe-B: per-game touch controls. Percent fields are
+    /// whole percents (the store below is [String: Int], so
+    /// they ride it without a format change); nil follows
+    /// the global opacity/size exactly as before.
+    var opacityPercent: Int?
+    var sizePercent: Int?
+    /// Moved-control positions for this game, bucket
+    /// ("full.xbox" etc.) -> group -> [dx, dy] fractions,
+    /// the position editor's own shape. Stored apart from
+    /// the Int store (GPPerGameSettings.positionsStoreKey);
+    /// nil/empty follows the global positions per bucket.
+    var positions: [String: [String: [Double]]]?
+
+    var hasPositions: Bool {
+        positions?.values.contains { !$0.isEmpty } ?? false
+    }
 
     var isEmpty: Bool {
         width == nil && height == nil && fps == nil
             && bitrateKbps == nil && layout == nil
+            && opacityPercent == nil && sizePercent == nil
+            && !hasPositions
     }
 
     /// Short badge text, e.g. "1080p60 · 10 Mb/s · Xbox".
@@ -2121,12 +2139,28 @@ struct GPPerGameOverride: Equatable {
         if let layout = layout {
             parts.append(layout == 1 ? "Xbox pad" : "PS5 pad")
         }
+        if let opacityPercent = opacityPercent {
+            parts.append("Opacity \(opacityPercent)%")
+        }
+        if let sizePercent = sizePercent {
+            parts.append("Size \(sizePercent)%")
+        }
+        if hasPositions {
+            parts.append("Moved controls")
+        }
         return parts.joined(separator: " · ")
     }
 }
 
 enum GPPerGameSettings {
     private static let storeKey = "GPPerGameSettingsV1"
+    /// Safe-B: per-game moved-control positions, app key ->
+    /// bucket -> group -> [dx, dy]. A separate store: the
+    /// Int store above cannot hold fraction pairs, and
+    /// changing its type would risk every existing entry.
+    /// OnScreenControls reads/writes the same key (its
+    /// position editor is the writer in-stream).
+    static let positionsStoreKey = "GPPerGameTouchPositionsV1"
     /// Transient launch keys (written by GPSessionController
     /// for every stream build, cleared when no override):
     /// the layout the stream view should start with, and
@@ -2134,10 +2168,79 @@ enum GPPerGameSettings {
     /// controls edit instead of the globals.
     static let activeLayoutKey = "GPActiveStreamLayout"
     static let activeAppKeyKey = "GPActiveStreamAppKey"
+    /// Safe-B transient touch keys, same lifecycle as the
+    /// layout key: the stream view / on-screen controls
+    /// read these ahead of the globals for this stream
+    /// only, so a per-game opacity/size/positions never
+    /// rewrites the global choice.
+    static let activeOpacityKey = "GPActiveStreamOpacity"
+    static let activeSizeKey = "GPActiveStreamSize"
+    static let activePositionsKey = "GPActiveStreamPositions"
+
+    /// The position editor's buckets and groups — the only
+    /// names a stored/imported position may use.
+    static let positionBuckets = ["full.ps5", "full.xbox",
+                                  "simple.ps5", "simple.xbox"]
+    static let positionGroups = ["abxy", "dpad", "ls", "rs",
+                                 "lb", "lt", "rb", "rt",
+                                 "back", "start", "l3", "r3"]
 
     private static func store() -> [String: [String: Int]] {
         UserDefaults.standard.dictionary(forKey: storeKey)
             as? [String: [String: Int]] ?? [:]
+    }
+
+    private static func positionsStore() -> [String: Any] {
+        UserDefaults.standard.dictionary(forKey: positionsStoreKey)
+            ?? [:]
+    }
+
+    /// Validate one game's stored positions (bucket ->
+    /// group -> [dx, dy]): known names only, finite
+    /// numbers, clamped to the editor's own ±0.6 reach.
+    /// Anything else is dropped, never trusted — the
+    /// store is user defaults, not a trusted source.
+    static func validatedPositions(
+        _ raw: Any?) -> [String: [String: [Double]]]? {
+        guard let buckets = raw as? [String: Any] else { return nil }
+        var result: [String: [String: [Double]]] = [:]
+        for (bucket, rawGroups) in buckets
+        where positionBuckets.contains(bucket) {
+            guard let groups = rawGroups as? [String: Any]
+            else { continue }
+            var cleaned: [String: [Double]] = [:]
+            for (group, rawPair) in groups
+            where positionGroups.contains(group) {
+                guard let pair = rawPair as? [Any], pair.count == 2,
+                      let dx = (pair[0] as? NSNumber)?.doubleValue,
+                      let dy = (pair[1] as? NSNumber)?.doubleValue,
+                      dx.isFinite, dy.isFinite
+                else { continue }
+                let clampedX = min(max(dx, -0.6), 0.6)
+                let clampedY = min(max(dy, -0.6), 0.6)
+                if abs(clampedX) > 0.0005 || abs(clampedY) > 0.0005 {
+                    cleaned[group] = [clampedX, clampedY]
+                }
+            }
+            if !cleaned.isEmpty { result[bucket] = cleaned }
+        }
+        return result.isEmpty ? nil : result
+    }
+
+    private static func storedPositions(
+        forKeys keys: [String]) -> [String: [String: [Double]]]? {
+        let all = positionsStore()
+        guard !all.isEmpty else { return nil }
+        for key in keys {
+            if let positions = validatedPositions(all[key]) {
+                return positions
+            }
+            if let positions = validatedPositions(
+                all[GPAppPrefs.canonicalAppKey(key)]) {
+                return positions
+            }
+        }
+        return nil
     }
 
     private static func validated(_ raw: [String: Int]) -> GPPerGameOverride {
@@ -2160,6 +2263,9 @@ enum GPPerGameSettings {
         result.fps = field("fps", 1...240)
         result.bitrateKbps = field("bitrateKbps", 1000...200000)
         result.layout = field("layout", 0...1)
+        // Safe-B: same ranges the global sliders offer.
+        result.opacityPercent = field("opacityPercent", 20...100)
+        result.sizePercent = field("sizePercent", 70...130)
         return result
     }
 
@@ -2169,19 +2275,26 @@ enum GPPerGameSettings {
     /// game has no override — the common case.
     static func override(host: TemporaryHost,
                          app: TemporaryApp) -> GPPerGameOverride? {
+        let aliases = GPAppPrefs.keyAliases(host: host, app: app)
+        // Safe-B: positions live in their own store; a game
+        // with only moved controls still has an override.
+        let positions = storedPositions(forKeys: aliases)
         let all = store()
-        guard !all.isEmpty else { return nil }
-        for alias in GPAppPrefs.keyAliases(host: host, app: app) {
-            if let raw = all[alias] {
-                let value = validated(raw)
-                return value.isEmpty ? nil : value
-            }
-            if let raw = all[GPAppPrefs.canonicalAppKey(alias)] {
-                let value = validated(raw)
-                return value.isEmpty ? nil : value
+        var value = GPPerGameOverride()
+        if !all.isEmpty {
+            for alias in aliases {
+                if let raw = all[alias] {
+                    value = validated(raw)
+                    break
+                }
+                if let raw = all[GPAppPrefs.canonicalAppKey(alias)] {
+                    value = validated(raw)
+                    break
+                }
             }
         }
-        return nil
+        value.positions = positions
+        return value.isEmpty ? nil : value
     }
 
     static func hasOverride(host: TemporaryHost, app: TemporaryApp) -> Bool {
@@ -2211,8 +2324,38 @@ enum GPPerGameSettings {
                 raw["bitrateKbps"] = bitrate
             }
             if let layout = override.layout { raw["layout"] = layout }
-            all[key] = raw
+            if let opacity = override.opacityPercent {
+                raw["opacityPercent"] = min(max(opacity, 20), 100)
+            }
+            if let size = override.sizePercent {
+                raw["sizePercent"] = min(max(size, 70), 130)
+            }
+            // A positions-only override writes no Int entry:
+            // an empty raw dict would read back as "entry
+            // found, nothing set" and shadow alias forms.
+            if !raw.isEmpty { all[key] = raw }
         }
+        // Safe-B: positions mirror the same alias dropping,
+        // so Reset/clear removes them with everything else.
+        var allPositions = positionsStore()
+        allPositions = allPositions.filter { storedKey, _ in
+            !aliases.contains(storedKey)
+                && !aliases.contains(GPAppPrefs.canonicalAppKey(storedKey))
+        }
+        if let positions = validatedPositions(override.positions) {
+            allPositions[key] = positions
+            if allPositions.count > 500 {
+                var kept: [String: Any] = [key: positions]
+                for (otherKey, value) in allPositions
+                where otherKey != key {
+                    if kept.count >= 500 { break }
+                    kept[otherKey] = value
+                }
+                allPositions = kept
+            }
+        }
+        UserDefaults.standard.set(allPositions,
+                                  forKey: positionsStoreKey)
         // Bounded like the other per-app stores, pinning
         // the entry just written.
         if all.count > 500 {
@@ -2238,13 +2381,19 @@ enum GPPerGameSettings {
     /// global save it has always done.
     static func updateActiveStreamOverride(
         width: Int? = nil, height: Int? = nil,
-        bitrateKbps: Int? = nil, layout: Int? = nil) -> Bool {
+        bitrateKbps: Int? = nil, layout: Int? = nil,
+        opacityPercent: Int? = nil,
+        sizePercent: Int? = nil) -> Bool {
         guard let key = UserDefaults.standard
                 .string(forKey: activeAppKeyKey), !key.isEmpty
         else { return false }
         var all = store()
-        guard let raw = all[key] else { return false }
-        var value = validated(raw)
+        var value = all[key].map { validated($0) }
+            ?? GPPerGameOverride()
+        // Safe-B: a positions-only game is still a per-game
+        // override, so panel edits belong to it too (the
+        // layout precedent), creating the Int entry here.
+        value.positions = storedPositions(forKeys: [key])
         guard !value.isEmpty else { return false }
         if let width = width, let height = height {
             value.width = width
@@ -2254,6 +2403,12 @@ enum GPPerGameSettings {
             value.bitrateKbps = bitrateKbps
         }
         if let layout = layout { value.layout = layout }
+        if let opacityPercent = opacityPercent {
+            value.opacityPercent = min(max(opacityPercent, 20), 100)
+        }
+        if let sizePercent = sizePercent {
+            value.sizePercent = min(max(sizePercent, 70), 130)
+        }
         var updated: [String: Int] = [:]
         if let w = value.width, let h = value.height {
             updated["width"] = w
@@ -2264,7 +2419,17 @@ enum GPPerGameSettings {
             updated["bitrateKbps"] = bitrate
         }
         if let layout = value.layout { updated["layout"] = layout }
-        all[key] = updated
+        if let opacity = value.opacityPercent {
+            updated["opacityPercent"] = opacity
+        }
+        if let size = value.sizePercent {
+            updated["sizePercent"] = size
+        }
+        if updated.isEmpty {
+            all.removeValue(forKey: key)
+        } else {
+            all[key] = updated
+        }
         UserDefaults.standard.set(all, forKey: storeKey)
         return true
     }
@@ -2273,9 +2438,12 @@ enum GPPerGameSettings {
     /// (the panel stages/labels against it).
     static var activeStreamHasOverride: Bool {
         guard let key = UserDefaults.standard
-                .string(forKey: activeAppKeyKey), !key.isEmpty,
-              let raw = store()[key] else { return false }
-        return !validated(raw).isEmpty
+                .string(forKey: activeAppKeyKey), !key.isEmpty
+        else { return false }
+        if let raw = store()[key], !validated(raw).isEmpty {
+            return true
+        }
+        return storedPositions(forKeys: [key]) != nil
     }
 }
 

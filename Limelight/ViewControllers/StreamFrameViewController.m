@@ -899,6 +899,12 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
     [_streamView setOnScreenControlsSizePercent:percent];
 }
 
+- (void)streamPanelDidChangeVibrationIntensity:(double)percent {
+    // Safe-B: already persisted by the panel; re-apply
+    // any held rumble at the new intensity.
+    [_controllerSupport gpRefreshVibrationIntensity];
+}
+
 - (void)streamPanelRequestsKeyboard {
     // The panel has dismissed itself; open the keyboard over the
     // stream — the same one the ⌨ pill and the three-finger tap

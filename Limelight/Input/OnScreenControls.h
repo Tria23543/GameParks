@@ -71,6 +71,17 @@ typedef NS_ENUM(NSInteger, OnScreenControlsLevel) {
 // copy: Save persists every bucket touched, Cancel drops
 // it and the caller reloads (gpReloadPositions) to restore.
 + (nonnull instancetype) gpPreviewControlsWithView:(nonnull UIView*)view swapABXY:(BOOL)swapABXY NS_SWIFT_NAME(gpPreviewControls(view:swapABXY:));
+// Safe-B: per-game touch controls. When set (the per-game
+// sheet's position editor), position offsets read/write
+// that game's entry in "GPPerGameTouchPositionsV1"
+// instead of the global buckets. In-stream (nil here),
+// the transient "GPActiveStreamPositions" the launch
+// published wins per bucket over the global positions,
+// and an editor Save with a per-game override running
+// ("GPActiveStreamAppKey") writes that game's positions
+// — never the globals. Absent all of that, positions
+// behave exactly as v2.60/v2.62 shipped.
+- (void) gpSetPositionsAppKey:(NSString* _Nullable)appKey;
 - (void) gpSetLevelRaw:(NSInteger)level;
 - (NSInteger) gpLevelRaw;
 - (void) gpBeginPositionEditing;
