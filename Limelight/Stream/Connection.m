@@ -88,6 +88,12 @@ static void GPEnsureConnectionLocks(void)
     });
 }
 
+// Defined after @end (it needs GPArDecodeAndPlaySampleLocked
+// above and the audio lock); declared here so the callback
+// assignment in initWithConfig: sees it — an undeclared
+// identifier is a hard compile error, not a warning.
+void ArDecodeAndPlaySample(char* sampleData, int sampleLength);
+
 int DrDecoderSetup(int videoFormat, int width, int height, int redrawRate, void* context, int drFlags)
 {
     [renderer setupWithVideoFormat:videoFormat width:width height:height frameRate:redrawRate];
