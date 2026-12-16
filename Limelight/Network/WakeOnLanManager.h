@@ -42,8 +42,5 @@ BOOL GPBoundedGetAddrInfo(NSString *host, NSString *service,
 /// limited broadcast (255.255.255.255) is also tried but a
 /// send to it alone does not count as success.
 + (BOOL) wakeHost:(TemporaryHost*)host;
-/// v2.62: wake with an explicit MAC (manual Ethernet-MAC
-/// override) instead of host.mac.
-+ (BOOL) wakeHost:(TemporaryHost*)host withMacAddress:(NSString*)mac;
 
 @end

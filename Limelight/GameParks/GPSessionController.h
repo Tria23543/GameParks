@@ -119,16 +119,6 @@ typedef NS_ENUM(NSInteger, GPClipboardResult) {
 - (BOOL)wakeHost:(TemporaryHost *)host;
 /// Review-11 B-L5: whether Wake can be offered for this host.
 - (BOOL)canWakeHost:(TemporaryHost *)host;
-/// v2.62: effective wake MAC — manual override (e.g. the
-/// Ethernet adapter's MAC, when Sunshine reported the
-/// Wi-Fi one) wins over the serverinfo-reported host.mac.
-/// Serverinfo keeps refreshing host.mac; the override is
-/// stored separately so a refresh never clobbers it.
-- (nullable NSString *)wakeMACForHost:(TemporaryHost *)host;
-- (nullable NSString *)wakeMACOverrideForHost:(TemporaryHost *)host;
-/// Validates (WakeOnLanManager rules); empty/nil clears.
-/// Returns NO and stores nothing for an invalid MAC.
-- (BOOL)setWakeMACOverride:(nullable NSString *)mac forHost:(TemporaryHost *)host;
 
 /// Upstream's Remove Host action: stops discovery for the host and
 /// deletes it from the database.

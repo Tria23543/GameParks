@@ -282,21 +282,6 @@ import GameController
             ? "\(session.lastPingMs(for: host)) ms" : "—"
         dynamicStack.addArrangedSubview(connectionRow)
 
-        // v2.62: wake MAC — Sunshine reports one adapter's
-        // MAC (often Wi-Fi); Wake-on-LAN usually needs the
-        // Ethernet adapter's. Show the effective MAC and
-        // let her edit it; the manual value is stored
-        // separately and wins over serverinfo refreshes.
-        let wakeMACRow = GPRow()
-        wakeMACRow.titleLabel.text = "Wake MAC address"
-        let wakeOverride = session.wakeMACOverride(for: host)
-        wakeMACRow.valueLabel.text = session.wakeMAC(for: host) ?? "Not reported"
-        wakeMACRow.subtitle = wakeOverride != nil
-            ? "Set by you · PC reported \(host.mac ?? "none") · tap to edit"
-            : "Reported by the PC · tap to edit if Wake doesn't work"
-        wakeMACRow.addTarget(self, action: #selector(wakeMACRowTapped), for: .touchUpInside)
-        dynamicStack.addArrangedSubview(wakeMACRow)
-
         let controllerRow = GPRow(showsChevron: false)
         controllerRow.isInfoOnly = true // Round-30
         controllerRow.titleLabel.text = "Controller"
@@ -423,39 +408,6 @@ import GameController
             presentAlert(title: "Wake isn't available",
                          message: "This PC never reported a usable MAC address, so a wake-up packet can't be addressed to it.")
         }
-    }
-
-
-    @objc private func wakeMACRowTapped() {
-        guard resolveMembership() else { return }
-        let session = GPSessionController.shared()
-        let alert = UIAlertController(
-            title: "Wake MAC address",
-            message: "Wake-on-LAN needs the Ethernet (cable) adapter's MAC address. If the PC reported its Wi-Fi MAC, Wake won't work — enter the Ethernet MAC here (on the PC: Settings, Network, Ethernet, Physical address). Leave empty to use the PC-reported address (\(host.mac ?? "none reported")).",
-            preferredStyle: .alert)
-        alert.addTextField { field in
-            field.text = session.wakeMACOverride(for: self.host)
-                ?? session.wakeMAC(for: self.host)
-            field.placeholder = "AA:BB:CC:DD:EE:FF"
-            field.autocapitalizationType = .allCharacters
-            field.autocorrectionType = .no
-            field.keyboardType = .asciiCapable
-        }
-        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
-        alert.addAction(UIAlertAction(title: "Save", style: .default) { [weak self] _ in
-            guard let self = self, self.resolveMembership() else { return }
-            let entered = alert.textFields?.first?.text ?? ""
-            // Saving the reported value unchanged = no override.
-            let value = entered.trimmingCharacters(in: .whitespaces)
-                == (self.host.mac ?? "") ? "" : entered
-            if GPSessionController.shared().setWakeMACOverride(value, for: self.host) {
-                self.requestContentRebuild()
-            } else {
-                self.presentAlert(title: "That MAC address isn't valid",
-                                  message: "Enter 12 hex digits, like AA:BB:CC:DD:EE:FF. Nothing was changed.")
-            }
-        })
-        gpPresentOnce(alert)
     }
 
     @objc private func reconnectTapped() {

@@ -218,17 +218,13 @@ static const int dynamicPorts[numDynamicPorts] = {
 }
 
 + (BOOL) wakeHost:(TemporaryHost*)host {
-    return [self wakeHost:host withMacAddress:host.mac];
-}
-
-+ (BOOL) wakeHost:(TemporaryHost*)host withMacAddress:(NSString*)mac {
     // Review-11 B-L5: validate first; success is only
     // reported for a packet that could actually wake.
-    if (![WakeOnLanManager isValidMacAddress:mac]) {
-        Log(LOG_W, @"WOL: unusable MAC address: %@", mac);
+    if (![WakeOnLanManager isValidMacAddress:host.mac]) {
+        Log(LOG_W, @"WOL: unusable MAC address: %@", host.mac);
         return NO;
     }
-    NSData* wolPayload = [WakeOnLanManager createPayloadForMac:mac];
+    NSData* wolPayload = [WakeOnLanManager createPayload:host];
     if (wolPayload.length != 102) {
         return NO;
     }
@@ -399,7 +395,7 @@ static const int dynamicPorts[numDynamicPorts] = {
     return sentAny; // Review-12 B-L5
 }
 
-+ (NSData*) createPayloadForMac:(NSString*)mac {
++ (NSData*) createPayload:(TemporaryHost*)host {
     NSMutableData* payload = [[NSMutableData alloc] initWithCapacity:102];
     
     // 6 bytes of FF
@@ -409,7 +405,7 @@ static const int dynamicPorts[numDynamicPorts] = {
     }
     
     // 16 repitiions of MAC address
-    NSData* macAddress = [self macStringToBytes:mac];
+    NSData* macAddress = [self macStringToBytes:host.mac];
     for (int j = 0; j < 16; j++) {
         [payload appendData:macAddress];
     }
