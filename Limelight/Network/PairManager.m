@@ -180,6 +180,17 @@
                 [_callback pairFailed:@"Your PC sent an unexpected reply. Make sure Sunshine is running and up to date on the PC, then try pairing again."];
                 return;
             }
+            // Audit-net V3: the version claim is
+            // unauthenticated and selects SHA-1 vs SHA-256
+            // pairing. A host previously authenticated as
+            // gen-7+ must never be downgraded to SHA-1 by
+            // whoever answered this time.
+            NSInteger knownMajor = [_httpManager gpHostKnownServerMajorVersion];
+            if (knownMajor >= 7 && majorVersion < 7) {
+                Log(LOG_W, @"Pairing refused: server version downgrade claim");
+                [_callback pairFailed:@"This PC previously paired as a modern Sunshine server, but now claims to be an old version. Pairing was stopped to protect your saved pairing. Check Sunshine on the PC, then try again."];
+                return;
+            }
             if (serverClaimsPaired && !authenticated) {
                 // Clear the stale server-side pairing, then
                 // pair fresh with the PIN. Version was
@@ -256,6 +267,10 @@
     }
     
     NSData* salt = [Utils randomBytes:16];
+    if (salt.length != 16) {
+        [self finishPairing:bgId forResponse:[[HttpResponse alloc] init] withFallbackError:@"Pairing didn't finish — try again."];
+        return;
+    }
     NSData* saltedPIN = [self concatData:salt with:[PIN dataUsingEncoding:NSUTF8StringEncoding]];
 
     // Review-12 B-L9: never log the PIN or salt.
@@ -296,6 +311,7 @@
     // compared against NULL) and crashing later on a nil
     // signature concat.
     if (derCertBytes.length == 0
+        || ![CryptoManager gpServerCertIsAcceptable:[Utils hexToBytes:plainCert]]
         || [CryptoManager getSignatureFromCert:[Utils hexToBytes:plainCert]] == nil
         || [CryptoManager getSignatureFromCert:_clientCert] == nil) {
         [self finishPairing:bgId forResponse:pairResp withFallbackError:@"The PC's certificate couldn't be verified. If you reinstalled Sunshine, remove this PC in GameParks and pair again."];
@@ -318,6 +334,10 @@
     }
     
     NSData* randomChallenge = [Utils randomBytes:16];
+    if (randomChallenge.length != 16) {
+        [self finishPairing:bgId forResponse:pairResp withFallbackError:@"Pairing didn't finish — try again."];
+        return;
+    }
     NSData* encryptedChallenge = [cryptoMan aesEncrypt:randomChallenge withKey:aesKey];
     
     HttpResponse* challengeResp = [[HttpResponse alloc] init];
@@ -350,6 +370,10 @@
     NSData* serverChallenge = [decServerChallengeResp subdataWithRange:NSMakeRange(hashLength, 16)];
     
     NSData* clientSecret = [Utils randomBytes:16];
+    if (clientSecret.length != 16) {
+        [self finishPairing:bgId forResponse:challengeResp withFallbackError:@"Pairing didn't finish — try again."];
+        return;
+    }
     NSData* challengeRespHashInput = [self concatData:[self concatData:serverChallenge with:[CryptoManager getSignatureFromCert:_clientCert]] with:clientSecret];
     NSData* challengeRespHash;
     if (serverMajorVersion >= 7) {
@@ -405,7 +429,8 @@
     else {
         serverChallengeRespHash = [cryptoMan SHA1HashData: serverChallengeRespHashInput];
     }
-    if (![serverChallengeRespHash isEqual:serverResponse]) {
+    // Audit-net P10: constant-time hash comparison.
+    if (![Utils gpConstantTimeEqualData:serverChallengeRespHash toData:serverResponse]) {
         [self finishPairing:bgId forResponse:secretResp withFallbackError:@"The PIN entered on the PC didn't match. Tap Pair and enter the new PIN exactly as shown."];
         return;
     }

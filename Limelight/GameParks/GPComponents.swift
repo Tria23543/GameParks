@@ -11,6 +11,7 @@
 
 import UIKit
 import Darwin // Review-14 B-F8 inet_pton
+import CryptoKit // Audit-net V2/V8 cert fingerprints
 
 // MARK: - Display names (Round-31)
 
@@ -30,6 +31,17 @@ extension TemporaryHost {
     /// Round-31: "Home" may only be claimed when the address
     /// actually in use is the host's local address (the A-48
     /// rule, shared by the ping labels).
+    /// Audit-net V2/V8: SHA-256 fingerprint of the pinned
+    /// server certificate, grouped for comparison, or nil
+    /// when no cert is pinned.
+    var gpCertFingerprint: String? {
+        guard let cert = serverCert, !cert.isEmpty else { return nil }
+        let hex = SHA256.hash(data: cert).map { String(format: "%02X", $0) }
+        return stride(from: 0, to: hex.count, by: 2).map {
+            hex[$0] + (hex.indices.contains($0 + 1) ? hex[$0 + 1] : "")
+        }.joined(separator: ":")
+    }
+
     var gpIsLocalConnection: Bool {
         // Canonical comparison: the same local address
         // reported with a port, brackets or another IPv6

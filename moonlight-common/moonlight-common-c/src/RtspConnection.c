@@ -952,7 +952,9 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
     hasSessionId = false;
     controlStreamId = APP_VERSION_AT_LEAST(7, 1, 431) ? "streamid=control/13/0" : "streamid=control/1/0";
     AudioEncryptionEnabled = false;
-    encryptedRtspEnabled = serverInfo->rtspSessionUrl && strstr(serverInfo->rtspSessionUrl, "rtspenc://");
+    // Audit-net V20: prefix only, not substring anywhere.
+    encryptedRtspEnabled = serverInfo->rtspSessionUrl &&
+        strncmp(serverInfo->rtspSessionUrl, "rtspenc://", 10) == 0;
     encryptionCtx = PltCreateCryptoContext();
     decryptionCtx = PltCreateCryptoContext();
 
@@ -1154,6 +1156,23 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
             EncryptionFeaturesRequested = 0;
         }
         EncryptionFeaturesEnabled = 0;
+
+        // Audit-net P2: an encrypted-RTSP session must
+        // actually advertise video+audio+control-v2
+        // encryption. A DESCRIBE that strips them (MITM
+        // on the plain-TCP leg, or a downgrading host)
+        // fails the handshake instead of silently
+        // streaming in the clear.
+        if (encryptedRtspEnabled &&
+                (EncryptionFeaturesSupported &
+                 (SS_ENC_VIDEO | SS_ENC_AUDIO | SS_ENC_CONTROL_V2)) !=
+                (SS_ENC_VIDEO | SS_ENC_AUDIO | SS_ENC_CONTROL_V2)) {
+            Limelog("Encrypted RTSP session but host does not advertise full stream encryption (supported=0x%x); refusing\n",
+                    EncryptionFeaturesSupported);
+            freeMessage(&response);
+            ret = -1;
+            goto Exit;
+        }
 
         // Parse the Opus surround parameters out of the RTSP DESCRIBE response.
         ret = parseOpusConfigurations(&response);

@@ -54,6 +54,11 @@ final class GPPairingViewController: UIViewController {
     }
     // A-52: the displayed PIN does not wait forever.
     private var pinTimeoutWorkItem: DispatchWorkItem?
+    // Audit-net V2: explicit certificate-change confirmation
+    // for a host that already has a pinned cert. Pairing
+    // does not start until the user confirms on this sheet.
+    private var certChangeConfirmed = false
+    private let certChangeButton = gpPrimaryButton("I understand — pair again")
     // Review-23 B3: neither does the contacting spinner.
     private var spinnerTimeoutWorkItem: DispatchWorkItem?
 
@@ -128,8 +133,11 @@ final class GPPairingViewController: UIViewController {
         closeButton.addTarget(self, action: #selector(closeTapped), for: .touchUpInside)
         tryAgainButton.addTarget(self, action: #selector(tryAgainTapped), for: .touchUpInside)
         tryAgainButton.isHidden = true
+        certChangeButton.addTarget(self, action: #selector(certChangeConfirmedTapped), for: .touchUpInside)
+        certChangeButton.isHidden = true
+        certChangeButton.accessibilityLabel = "I understand, pair again and replace the saved certificate"
 
-        let stack = UIStackView(arrangedSubviews: [titleLabel, spinner, pinLabel, messageLabel, cancelButton, closeButton, tryAgainButton])
+        let stack = UIStackView(arrangedSubviews: [titleLabel, spinner, pinLabel, messageLabel, certChangeButton, cancelButton, closeButton, tryAgainButton])
         stack.axis = .vertical
         stack.spacing = 14
         stack.alignment = .center
@@ -144,6 +152,7 @@ final class GPPairingViewController: UIViewController {
             stack.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -24),
             stack.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 24),
             stack.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -24),
+            certChangeButton.widthAnchor.constraint(equalTo: stack.widthAnchor),
             cancelButton.widthAnchor.constraint(equalTo: stack.widthAnchor),
             closeButton.widthAnchor.constraint(equalTo: stack.widthAnchor),
             tryAgainButton.widthAnchor.constraint(equalTo: stack.widthAnchor),
@@ -339,6 +348,35 @@ final class GPPairingViewController: UIViewController {
                        message: "This PC is no longer in your list. Add it again, then pair.")
             return
         }
+        // Audit-net V2: a host with a pinned cert gets a
+        // distinct certificate-change warning first. An
+        // unauthenticated re-pair lure must not silently
+        // replace the saved pin.
+        if !certChangeConfirmed, let fingerprint = current.gpCertFingerprint {
+            spinner.stopAnimating()
+            spinner.isHidden = true
+            titleLabel.text = "Certificate may have changed"
+            messageLabel.text = "This PC was paired before (saved certificate \(fingerprint)). Pairing again can replace that saved certificate with a new one. Only continue if you reinstalled Sunshine/Apollo on this PC or removed this phone there — otherwise cancel, because another device may be pretending to be your PC."
+            certChangeButton.isHidden = false
+            return
+        }
+        armSpinnerTimeout()
+        GPSessionController.shared().selectHost(current)
+        GPSessionController.shared().pairSelectedHost()
+    }
+
+    @objc private func certChangeConfirmedTapped() {
+        certChangeConfirmed = true
+        certChangeButton.isHidden = true
+        spinner.isHidden = false
+        spinner.startAnimating()
+        titleLabel.text = "Pairing with \(host.gpDisplayName(fallback: "your PC"))"
+        messageLabel.text = "Contacting your PC…"
+        guard ownsPairingCallbacks, let current = resolveMembership() else {
+            showResult(success: false,
+                       message: "This PC is no longer in your list. Add it again, then pair.")
+            return
+        }
         armSpinnerTimeout()
         GPSessionController.shared().selectHost(current)
         GPSessionController.shared().pairSelectedHost()
@@ -352,7 +390,14 @@ final class GPPairingViewController: UIViewController {
             .compactMap { $0 }.first(where: { !$0.isEmpty }) ?? ""
         let webPort = host.httpsPort > 0 && host.httpsPort + 6 <= 65535
             ? Int(host.httpsPort) + 6 : 47990
-        guard !raw.isEmpty else { return "https://localhost:47990/pin" }
+        // Audit-net V17: only a plain IP/hostname may form
+        // the PIN URL; anything else (stored junk, userinfo,
+        // path tricks) falls back to localhost.
+        let allowed = CharacterSet(charactersIn:
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_[]:%")
+        guard !raw.isEmpty,
+              raw.unicodeScalars.allSatisfy({ allowed.contains($0) })
+        else { return "https://localhost:47990/pin" }
         let hostPart: String
         if raw.hasPrefix("[") {
             hostPart = String(raw.prefix(while: { $0 != "]" })) + "]"
@@ -390,13 +435,18 @@ final class GPPairingViewController: UIViewController {
         // Round-30: name the actual Sunshine PIN address.
         // Web UI port is httpsPort + 6 (47984 -> 47990).
         let pinURL = Self.sunshinePinURL(for: host)
-        messageLabel.text = "On your PC, open \(pinURL) in a browser (Sunshine's PIN page; accept its certificate warning), enter this PIN and send. On the PC itself, https://localhost:47990/pin works too. Pairing finishes by itself once you do."
+        // Audit-net V3/V17: localhost first, trusted-network
+        // warning, and never teach accepting cert warnings.
+        messageLabel.text = "On the PC itself, open https://localhost:47990/pin in a browser, enter this PIN and send. (From another device on your own trusted network: \(pinURL) — Sunshine uses a self-signed certificate there, so only use that address if it is really your PC.) Pair only on a network you trust. Pairing finishes by itself once you do."
         // A-52: if nothing comes back, say so and offer a retry.
         pinTimeoutWorkItem?.cancel()
         let workItem = DispatchWorkItem { [weak self] in
             guard let self = self, !self.finished, !self.pinLabel.isHidden else { return }
             self.pinLabel.isHidden = true
-            self.messageLabel.text = "No response from the PC — check the PIN was accepted, then try again."
+            // Audit-net V17: the attempt ends with the PIN
+            // window it displayed.
+            GPSessionController.shared().cancelPairing()
+            self.messageLabel.text = "That PIN has expired — tap Try again for a new PIN."
             self.tryAgainButton.isHidden = false
             if UIAccessibility.isVoiceOverRunning {
                 UIAccessibility.post(

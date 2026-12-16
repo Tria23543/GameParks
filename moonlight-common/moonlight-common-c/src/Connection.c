@@ -195,9 +195,23 @@ static bool parseRtspPortNumberFromUrl(const char* rtspSessionUrl, uint16_t* por
     // Skip the colon
     portNumberStart++;
 
-    // Validate the port number
-    long int rawPort = strtol(portNumberStart, NULL, 10);
-    if (rawPort <= 0 || rawPort > 65535) {
+    // Validate the port number. Audit-net V20: digits
+    // only, unprivileged range, no trailing junk (an
+    // optional path may follow).
+    if (*portNumberStart == '\0') {
+        return false;
+    }
+    long int rawPort = 0;
+    for (char* p = portNumberStart; *p != '\0' && *p != '/'; p++) {
+        if (*p < '0' || *p > '9') {
+            return false;
+        }
+        rawPort = rawPort * 10 + (*p - '0');
+        if (rawPort > 65535) {
+            return false;
+        }
+    }
+    if (rawPort < 1024 || rawPort > 65535) {
         return false;
     }
 

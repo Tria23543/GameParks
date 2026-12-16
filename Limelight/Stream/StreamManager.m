@@ -66,6 +66,94 @@
     return self;
 }
 
+// Audit-net V20/P2: validate + normalise sessionUrl0.
+// The launch/resume answer arrives over pinned HTTPS,
+// but its RTSP URL was trusted verbatim: scheme, host
+// and port were host-chosen, and a plain rtsp:// URL
+// silently meant unencrypted video/audio/control.
+// Rules: scheme must be rtsp/rtspenc (rtspru = legacy
+// plain), port 1024-65535, returned host/path discarded
+// in favour of the configured host (NAT/cloud hosts
+// return internal addresses), and plain RTSP is refused
+// for a non-local PC. Missing URL: local PCs keep the
+// downstream default; remote PCs fail rather than
+// silently streaming unencrypted.
+- (NSString*)gpValidatedRtspSessionUrl:(NSString*)sessionUrl
+                                failed:(BOOL*)failed {
+    *failed = NO;
+    NSString *configured = [Utils addressPortStringToAddress:_config.host]
+        ?: _config.host;
+    NSInteger rank = [Utils gpLocalRankForAddressPortString:_config.host];
+    BOOL local = (rank >= 0 && rank != 3 && rank != 7)
+        || [configured.lowercaseString hasSuffix:@".local"];
+    if (sessionUrl.length == 0) {
+        if (!local) {
+            *failed = YES;
+        }
+        return nil;
+    }
+    NSString *scheme = nil;
+    BOOL encrypted = NO;
+    for (NSString *candidate in @[@"rtspenc", @"rtsp", @"rtspru"]) {
+        if ([sessionUrl hasPrefix:[candidate stringByAppendingString:@"://"]]) {
+            scheme = candidate;
+            encrypted = [candidate isEqualToString:@"rtspenc"];
+            break;
+        }
+    }
+    if (scheme == nil || configured.length == 0) {
+        *failed = YES;
+        return nil;
+    }
+    if (!encrypted && !local) {
+        *failed = YES;
+        return nil;
+    }
+    // Port: digits after the last ':' before any '/'.
+    NSString *authority = [sessionUrl substringFromIndex:scheme.length + 3];
+    NSRange slash = [authority rangeOfString:@"/"];
+    if (slash.location != NSNotFound) {
+        authority = [authority substringToIndex:slash.location];
+    }
+    NSRange at = [authority rangeOfString:@"@" options:NSBackwardsSearch];
+    if (at.location != NSNotFound) {
+        authority = [authority substringFromIndex:at.location + 1];
+    }
+    NSInteger port = 48010;
+    NSRange colon = [authority rangeOfString:@":" options:NSBackwardsSearch];
+    // IPv6 literal without port ends in ']'; a colon
+    // inside brackets is not a port separator.
+    if (colon.location != NSNotFound
+        && ![authority hasSuffix:@"]"]) {
+        NSString *portText = [authority substringFromIndex:colon.location + 1];
+        if (portText.length == 0 || portText.length > 5) {
+            *failed = YES;
+            return nil;
+        }
+        for (NSUInteger i = 0; i < portText.length; i++) {
+            unichar c = [portText characterAtIndex:i];
+            if (c < '0' || c > '9') {
+                *failed = YES;
+                return nil;
+            }
+        }
+        port = portText.integerValue;
+        if (port < 1024 || port > 65535) {
+            *failed = YES;
+            return nil;
+        }
+    }
+    NSString *hostForUrl = [configured containsString:@":"]
+        && ![configured hasPrefix:@"["]
+        ? [NSString stringWithFormat:@"[%@]", configured]
+        : configured;
+    if (!encrypted) {
+        Log(LOG_W, @"Plain RTSP session URL accepted for local PC only");
+    }
+    return [NSString stringWithFormat:@"%@://%@:%ld",
+        scheme, hostForUrl, (long)port];
+}
+
 - (void)main {
     if ([self gpIsStopped]) {
         return;
@@ -89,6 +177,11 @@
     // cert-trust failure is simply "not paired".
     if (_config.serverCert.length == 0) {
         [self gpLaunchFailed:@"Device not paired to PC"];
+        return;
+    }
+    // Audit-net P10: randomBytes can now fail cleanly.
+    if (_config.riKey.length != 16) {
+        [self gpLaunchFailed:@"Failed to connect to PC"];
         return;
     }
     HttpManager* hMan = [[HttpManager alloc] initWithAddress:_config.host httpsPort:_config.httpsPort
@@ -161,8 +254,15 @@
         }
     }
     
-    // Populate RTSP session URL from launch/resume response
-    _config.rtspSessionUrl = sessionUrl;
+    // Populate RTSP session URL from launch/resume
+    // response — validated/normalised (audit-net V20/P2).
+    BOOL gpRtspFailed = NO;
+    _config.rtspSessionUrl =
+        [self gpValidatedRtspSessionUrl:sessionUrl failed:&gpRtspFailed];
+    if (gpRtspFailed) {
+        [self gpLaunchFailed:@"This PC didn't offer an encrypted stream, so GameParks won't stream to it over the internet. Update Sunshine/Apollo on the PC, or connect on the same local network."];
+        return;
+    }
 
     // Review-11 B-L10: End Stream landed while the launch/
     // resume HTTP was in flight and it has now succeeded —

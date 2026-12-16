@@ -578,7 +578,8 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
                 modifier:(char)[item[@"modifier"] intValue]
                 cancelPaste:NO];
         } else if ([type isEqualToString:@"paste"]) {
-            [self pasteText:item[@"text"]];
+            [self pasteText:item[@"text"]
+               withoutEnter:[item[@"withoutEnter"] boolValue]];
         } else if ([type isEqualToString:@"typed"]) {
             [self gpDispatchTypedText:item[@"text"] cancelPaste:NO];
         }
@@ -3562,6 +3563,10 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
 // remainder between characters instead of typing into
 // wherever focus went. The >64 UTF-8 path is unchanged.
 - (void)pasteText:(NSString *)text {
+    [self pasteText:text withoutEnter:NO];
+}
+
+- (void)pasteText:(NSString *)text withoutEnter:(BOOL)withoutEnter {
     [self gpCheckModalPresentation]; // Review-30: panel just dismissed
     if (text.length == 0
         || ![GPInputGate gpIsOwner:_gpControllerSupport]
@@ -3577,6 +3582,12 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
     NSString *normalized = [[[text stringByReplacingOccurrencesOfString:@"\r\n" withString:@"\n"]
                             stringByReplacingOccurrencesOfString:@"\r" withString:@"\n"]
                             stringByReplacingOccurrencesOfString:@"\0" withString:@""];
+    if (withoutEnter) {
+        // Audit-net V13: no Enter keystroke / newline in
+        // the UTF-8 event either.
+        normalized = [normalized
+            stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+    }
     if (normalized.length > 4096) {
         NSRange gpLastSeq = [normalized rangeOfComposedCharacterSequenceAtIndex:4095];
         NSUInteger gpCut = NSMaxRange(gpLastSeq) > 4096 ? gpLastSeq.location : 4096;
@@ -3584,7 +3595,8 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
     }
     if (![GPInputGate gpIsEstablished]) {
         [self gpQueuePendingMomentary:
-            @{@"type": @"paste", @"text": normalized}];
+            @{@"type": @"paste", @"text": normalized,
+              @"withoutEnter": @(withoutEnter)}];
         return;
     }
     NSUInteger gpGeneration = [StreamView gpCurrentKeyGeneration];

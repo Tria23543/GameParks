@@ -47,6 +47,8 @@
 // and shift states included; longer text, or characters with no key,
 // goes as one UTF-8 text event — the on-screen keyboard's fallback.
 - (void) pasteText:(NSString *)text;
+// Audit-net V13: line breaks become spaces, no Enter typed.
+- (void) pasteText:(NSString *)text withoutEnter:(BOOL)withoutEnter;
 - (void) setOnScreenControllerLayout:(NSInteger)layout;
 // GameParks v2.59: controller opacity percent (20-100, 70 =
 // shipped look), applied live from the stream menu.

@@ -45,6 +45,19 @@
 // gpServerCommands is the advertised ServerCommand name
 // list, index-addressed by the 0x3000 control message.
 @property (atomic, nullable, retain) NSNumber *gpApolloPermission;
+// Audit-net V4: YES while this record's identity/address
+// fields come only from unauthenticated discovery
+// (mDNS/scanner/manual HTTP serverinfo) and have not been
+// confirmed by pairing or pinned HTTPS. Transient.
+// propagateChangesToParent: persists only name/UUID/the
+// sighting address for such a host — MAC and the
+// local/external/IPv6 address sets stay in memory until
+// pairing/pinned HTTPS confirms them.
+@property (atomic) BOOL gpUnverifiedDiscovery;
+// Audit-net V3: server major version last seen over
+// pinned HTTPS (0 = never authenticated). Pairing refuses
+// a SHA-1 downgrade claim below a known gen-7 host.
+@property (atomic) NSInteger gpKnownServerMajorVersion;
 @property (atomic, nullable, retain) NSArray<NSString*> *gpServerCommands;
 
 NS_ASSUME_NONNULL_BEGIN

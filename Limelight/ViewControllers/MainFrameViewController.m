@@ -64,7 +64,7 @@ static NSMutableSet* hostList;
     // failure callback could be invoked.
     dispatch_sync(dispatch_get_main_queue(), ^{
         self->_pairAlert = [UIAlertController alertControllerWithTitle:@"Pairing"
-                                                               message:[NSString stringWithFormat:@"Enter the following PIN on the host machine: %@\n\nIf your host PC is running Sunshine, navigate to the Sunshine web UI to enter the PIN.", PIN]
+                                                               message:[NSString stringWithFormat:@"Enter the following PIN on the host machine: %@\n\nOn the PC itself, open https://localhost:47990/pin in a browser and enter the PIN there. Only pair on a network you trust.", PIN]
                                                         preferredStyle:UIAlertControllerStyleAlert];
         [self->_pairAlert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleDestructive handler:^(UIAlertAction* action) {
             self->_pairAlert = nil;
@@ -105,8 +105,13 @@ static NSMutableSet* hostList;
 
 - (void)pairSuccessful:(NSData*)serverCert {
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (serverCert.length == 0) {
+            [self pairFailed:@"Pairing didn't finish — the PC sent no certificate."];
+            return;
+        }
         // Store the cert from pairing with the host
         self->_selectedHost.serverCert = serverCert;
+        self->_selectedHost.gpUnverifiedDiscovery = NO;
         
         [self->_pairAlert dismissViewControllerAnimated:YES completion:nil];
         self->_pairAlert = nil;
@@ -378,11 +383,33 @@ static NSMutableSet* hostList;
             
             // Exempt this host from discovery while handling the serverinfo request
             [self->_discMan pauseDiscoveryForHost:host];
-            [hMan executeRequestSynchronously:[HttpRequest requestForResponse:serverInfoResp withUrlRequest:[hMan newServerInfoRequest:false]
-                                                                fallbackError:401 fallbackRequest:[hMan newHttpServerInfoRequest]]];
+            // Audit-net V1: no pinned-HTTPS -> plain-HTTP
+            // fallback. A 401/cert failure is "not paired"
+            // (handled below); an unauthenticated answer
+            // must never populate/persist a known host.
+            [hMan executeRequestSynchronously:[HttpRequest requestForResponse:serverInfoResp withUrlRequest:[hMan newServerInfoRequest:false]]];
             [self->_discMan resumeDiscoveryForHost:host];
             
-            if (![serverInfoResp isStatusOk]) {
+            if (![serverInfoResp isStatusOk]
+                && (serverInfoResp.statusCode == 401
+                    || serverInfoResp.statusCode == NSURLErrorServerCertificateUntrusted)
+                && view != nil) {
+                // Audit-net V1/V2: pinned HTTPS refused us.
+                // Signal re-pair in memory only — nothing
+                // from any unauthenticated answer is
+                // populated or persisted — and let the
+                // explicit user action start PIN pairing.
+                // PairManager re-checks the UUID and the
+                // cert-change warning gate applies in the
+                // GameParks sheet; on tvOS the PIN alert
+                // itself is the explicit confirmation.
+                host.pairState = PairStateUnpaired;
+                Log(LOG_I, @"Trying to pair (pinned HTTPS refused)");
+                [self->_discMan stopDiscoveryBlocking];
+                PairManager* pMan = [[PairManager alloc] initWithManager:hMan clientCert:self->_clientCert callback:self];
+                [self->_opQueue addOperation:pMan];
+            }
+            else if (![serverInfoResp isStatusOk]) {
                 Log(LOG_W, @"Failed to get server info: %@", serverInfoResp.statusMessage);
                 dispatch_async(dispatch_get_main_queue(), ^{
                     if (host != self->_selectedHost) {
@@ -406,6 +433,18 @@ static NSMutableSet* hostList;
                     }];
                     
                     host.state = StateOffline;
+                });
+            } else if (![serverInfoResp gpIsForHostUUID:host.uuid]
+                       || (host.serverCert.length > 0
+                           && !serverInfoResp.gpFromPinnedHttps)) {
+                // Audit-net V1: wrong UUID, or an
+                // unauthenticated answer for a pinned host:
+                // populate nothing, persist nothing.
+                Log(LOG_W, @"Serverinfo identity check failed; ignoring answer");
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [self hideLoadingFrame:^{
+                        [self showHostSelectionView];
+                    }];
                 });
             } else {
                 // Update the host object with this data
@@ -541,6 +580,15 @@ static NSMutableSet* hostList;
     }
 #endif
     [longClickAlert addAction:[UIAlertAction actionWithTitle:@"Remove Host" style:UIAlertActionStyleDestructive handler:^(UIAlertAction* action) {
+        // Audit-net V14: best-effort server-side unpair
+        // before forgetting the host (see GPSessionController).
+        if (host.serverCert.length > 0 && host.activeAddress.length > 0) {
+            TemporaryHost *snapshot = host;
+            dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+                HttpManager *hMan = [[HttpManager alloc] initWithHost:snapshot];
+                [hMan executeRequestSynchronously:[HttpRequest requestWithUrlRequest:[hMan newUnpairRequest]]];
+            });
+        }
         [self->_discMan removeHostFromDiscovery:host];
         DataManager* dataMan = [[DataManager alloc] init];
         [dataMan removeHost:host];
@@ -766,16 +814,19 @@ static NSMutableSet* hostList;
                                                 [hMan executeRequestSynchronously:quitRequest];
                                                 if (quitResponse.statusCode == 200) {
                                                     ServerInfoResponse* serverInfoResp = [[ServerInfoResponse alloc] init];
-                                                    [hMan executeRequestSynchronously:[HttpRequest requestForResponse:serverInfoResp withUrlRequest:[hMan newServerInfoRequest:false]
-                                                                                                        fallbackError:401 fallbackRequest:[hMan newHttpServerInfoRequest]]];
+                                                    // Audit-net V1: no HTTP fallback (see hostClicked).
+                                                    [hMan executeRequestSynchronously:[HttpRequest requestForResponse:serverInfoResp withUrlRequest:[hMan newServerInfoRequest:false]]];
                                                     if (![serverInfoResp isStatusOk] || [[serverInfoResp getStringTag:@"state"] hasSuffix:@"_SERVER_BUSY"]) {
                                                         // On newer GFE versions, the quit request succeeds even though the app doesn't
                                                         // really quit if another client tries to kill your app. We'll patch the response
                                                         // to look like the old error in that case, so the UI behaves.
                                                         quitResponse.statusCode = 599;
                                                     }
-                                                    else if ([serverInfoResp isStatusOk]) {
-                                                        // Update the host object with this info
+                                                    else if ([serverInfoResp isStatusOk]
+                                                             && serverInfoResp.gpFromPinnedHttps
+                                                             && [serverInfoResp gpIsForHostUUID:app.host.uuid]) {
+                                                        // Audit-net V1: only a pinned-HTTPS
+                                                        // answer for THIS host populates it.
                                                         [serverInfoResp populateHost:app.host];
                                                     }
                                                 }

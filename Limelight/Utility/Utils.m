@@ -65,11 +65,32 @@ static NSString *GPStripTrailingRootDot(NSString *address) {
 }
 
 + (NSData*) randomBytes:(NSInteger)length {
-    char* bytes = malloc(length);
-    arc4random_buf(bytes, length);
-    NSData* randomData = [NSData dataWithBytes:bytes length:length];
+    // Audit-net P10: validate length and allocation; nil on
+    // failure (callers length-check pairing/stream secrets).
+    if (length <= 0 || length > 1048576) {
+        return nil;
+    }
+    char* bytes = malloc((size_t)length);
+    if (bytes == NULL) {
+        return nil;
+    }
+    arc4random_buf(bytes, (size_t)length);
+    NSData* randomData = [NSData dataWithBytes:bytes length:(NSUInteger)length];
     free(bytes);
     return randomData;
+}
+
++ (BOOL) gpConstantTimeEqualData:(NSData*)a toData:(NSData*)b {
+    if (a.length != b.length) {
+        return NO;
+    }
+    const unsigned char *ab = [a bytes];
+    const unsigned char *bb = [b bytes];
+    unsigned char diff = 0;
+    for (NSUInteger i = 0; i < a.length; i++) {
+        diff |= (unsigned char)(ab[i] ^ bb[i]);
+    }
+    return diff == 0;
 }
 
 + (NSData*) hexToBytes:(NSString*) hex {

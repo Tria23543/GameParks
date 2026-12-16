@@ -159,6 +159,24 @@ static NSMutableArray<NSString*> *GPPrunedLocalCandidates(
 }
 
 - (void) populateHost:(TemporaryHost*)host {
+    // Audit-net V4/V3: provenance. A pinned-HTTPS answer
+    // verifies the record (and records the authenticated
+    // server major version for the pairing downgrade
+    // guard); any other answer to a certless host is an
+    // unverified sighting whose MAC/address sets must not
+    // persist until pairing/pinned HTTPS confirms them
+    // (TemporaryHost.propagateChangesToParent: enforces).
+    if (self.gpFromPinnedHttps) {
+        host.gpUnverifiedDiscovery = NO;
+        NSString *appversion = [[self getStringTag:@"appversion"] trim];
+        NSScanner *scanner = [NSScanner scannerWithString:appversion ?: @""];
+        NSInteger major = 0;
+        if ([scanner scanInteger:&major] && major > 0 && major <= 999) {
+            host.gpKnownServerMajorVersion = major;
+        }
+    } else if (host.serverCert.length == 0) {
+        host.gpUnverifiedDiscovery = YES;
+    }
     // Review-7: a response missing these tags used to overwrite
     // known identity fields with nil (a nil UUID breaks host
     // identity/pairing matching). Keep the existing value when
@@ -515,7 +533,7 @@ static NSMutableArray<NSString*> *GPPrunedLocalCandidates(
     // bitmask / command list (the indices would later run
     // against the real host), and stock Sunshine simply
     // never sets them.
-    if (self.gpFromHttps) {
+    if (self.gpFromPinnedHttps) {
         NSNumber *apolloPermission = [self gpApolloPermission];
         if (apolloPermission != nil) {
             host.gpApolloPermission = apolloPermission;

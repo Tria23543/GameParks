@@ -12,8 +12,8 @@ workflows:
       # UIKit/Foundation for this project (GitHub run 45481380299).
       xcode: 16.4
     scripts:
-      - name: Check out engine submodules
-        script: git submodule update --init --recursive
+      # Audit-net P9: engine/X1Kit are vendored in-tree;
+      # no submodule checkout step.
       - name: Verify Xcode 16 (fail closed)
         script: |
           xcodebuild -version
@@ -49,6 +49,8 @@ workflows:
           mkdir Payload
           cp -R "$APP_PATH" Payload/
           zip -r -y "$IPA_FILE" Payload
-          ls -lh "$IPA_FILE"
+          shasum -a 256 "$IPA_FILE" > "$IPA_FILE.sha256"
+          ls -lh "$IPA_FILE" "$IPA_FILE.sha256"
     artifacts:
       - GameParks-unsigned-v*.ipa
+      - GameParks-unsigned-v*.ipa.sha256

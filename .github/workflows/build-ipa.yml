@@ -7,6 +7,7 @@ on:
     # A-108: don't spend a full macOS build on docs-only pushes.
     paths:
       - 'Limelight/**'
+      - 'moonlight-common/**' # audit-net V18/P9: vendored engine
       - 'X1Kit/**'
       - 'Moonlight.xcodeproj/**'
       - '.github/workflows/build-ipa.yml'
@@ -30,12 +31,12 @@ jobs:
         os: [macos-15, macos-15-intel]
     runs-on: ${{ matrix.os }}
     steps:
-      - name: Check out GameParks (with engine submodules)
+      - name: Check out GameParks
         # Review-30: v5 is the first Node-24 major (v4's
         # Node 20 runtime is removed from hosted runners).
-        uses: actions/checkout@v5
-        with:
-          submodules: recursive
+        # Audit-net V18: pinned by commit SHA, not mutable
+        # tag. Engine/X1Kit are vendored (no submodules).
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       # A-108: pin the toolchain explicitly instead of silently inheriting
       # the runner image's default. Constrained to the Xcode 16 line this
@@ -97,15 +98,20 @@ jobs:
           mkdir Payload
           cp -R "$APP_PATH" Payload/
           zip -r -y "$IPA_FILE" Payload
-          ls -lh "$IPA_FILE"
+          # Audit-net V18: checksum alongside the unsigned
+          # IPA so a downloaded artifact can be verified.
+          shasum -a 256 "$IPA_FILE" > "$IPA_FILE.sha256"
+          ls -lh "$IPA_FILE" "$IPA_FILE.sha256"
 
       - name: Upload IPA artifact
         # Review-30: v6 is the first upload-artifact major
         # defaulting to Node 24 (v5 still defaulted to 20).
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: GameParks-unsigned-ipa-v${{ env.VERSION }}-${{ matrix.os }}
-          path: ${{ env.IPA_FILE }}
+          path: |
+            ${{ env.IPA_FILE }}
+            ${{ env.IPA_FILE }}.sha256
           if-no-files-found: error
           # A-108: don't keep every build forever.
           retention-days: 30

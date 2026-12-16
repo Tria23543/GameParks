@@ -33,9 +33,20 @@
 	<false/>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<!-- Audit-net V6: NSAllowsArbitraryLoads is retained
+	     deliberately and narrowly in effect: Sunshine/
+	     Apollo discovery and pairing are cleartext HTTP
+	     to a user-specified PC at an arbitrary LAN/WAN/
+	     cloud IP or hostname, and ATS cannot wildcard
+	     IP/host exceptions (NSAllowsLocalNetworking
+	     alone would break cloud PCs). Every fixed
+	     external link in the app is HTTPS; host traffic
+	     is pinned-HTTPS after pairing. See SECURITY.md. -->
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsArbitraryLoads</key>
+		<true/>
+		<key>NSAllowsLocalNetworking</key>
 		<true/>
 	</dict>
 	<key>NSBluetoothAlwaysUsageDescription</key>

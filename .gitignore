@@ -7,3 +7,14 @@ DerivedData
 
 # GameParks: the shared scheme must stay committed (CI builds with it)
 !**/xcschemes/GameParks.xcscheme
+
+# Audit-net V18: never commit identity/signing material
+*.p12
+*.key
+*.pem
+*.mobileprovision
+*.p8
+*.cer
+*.crt
+.env
+*.env

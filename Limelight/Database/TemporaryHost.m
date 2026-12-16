@@ -181,6 +181,11 @@ static NSString *GPPropagatedAddress(NSString *value,
     // Review-13 B-M1: an EMPTY cert is no cert — paired without
     // one must re-pair, not sail into unpinned HTTPS/streaming.
     self.pairState = host.serverCert.length > 0 ? [host.pairState intValue] : PairStateUnpaired;
+    // Audit-net V4: a stored record with no pinned cert was
+    // never authenticated; its MAC/address sets must not be
+    // re-persisted (or trusted for wake/polling) until
+    // pairing or pinned HTTPS confirms them.
+    self.gpUnverifiedDiscovery = host.serverCert.length == 0;
     if (self.pairState < PairStateUnknown || self.pairState > PairStatePaired) {
         self.pairState = PairStateUnknown;
     }
@@ -215,6 +220,14 @@ static NSString *GPPropagatedAddress(NSString *value,
 }
 
 - (void) propagateChangesToParent:(Host*)parentHost {
+    // Audit-net V4: unverified (unauthenticated-discovery)
+    // hosts persist only name/UUID/address below. MAC and
+    // local/external/IPv6 sets are cleared in the store
+    // until pairing/pinned HTTPS confirms them, so a fake
+    // first-seen PC cannot plant a wake target or poll
+    // addresses that survive relaunch.
+    BOOL gpUnverified = self.gpUnverifiedDiscovery
+        && self.serverCert.length == 0;
     // Avoid overwriting existing data with nil if
     // we don't have everything populated in the temporary
     // host.
@@ -224,16 +237,21 @@ static NSString *GPPropagatedAddress(NSString *value,
     parentHost.address = GPPropagatedAddress(
         self.address, @"address",
         self.gpClearedAddressFields, parentHost.address);
-    parentHost.externalAddress = GPPropagatedAddress(
+    parentHost.externalAddress = gpUnverified ? nil
+        : GPPropagatedAddress(
         self.externalAddress, @"externalAddress",
         self.gpClearedAddressFields, parentHost.externalAddress);
-    parentHost.localAddress = GPPropagatedAddress(
+    parentHost.localAddress = gpUnverified ? nil
+        : GPPropagatedAddress(
         self.localAddress, @"localAddress",
         self.gpClearedAddressFields, parentHost.localAddress);
-    parentHost.ipv6Address = GPPropagatedAddress(
+    parentHost.ipv6Address = gpUnverified ? nil
+        : GPPropagatedAddress(
         self.ipv6Address, @"ipv6Address",
         self.gpClearedAddressFields, parentHost.ipv6Address);
-    if (self.mac != nil) {
+    if (gpUnverified) {
+        parentHost.mac = nil;
+    } else if (self.mac != nil) {
         parentHost.mac = self.mac;
     }
     if (self.serverCert != nil) {

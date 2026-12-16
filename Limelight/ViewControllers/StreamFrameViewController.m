@@ -943,7 +943,35 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
         [self gpEnqueueStreamAlert:alert failure:NO];
         return;
     }
-    [_streamView pasteText:text];
+    // Audit-net V13: multiline/long clipboard confirms
+    // first — newlines type Enter on the PC, which can
+    // submit a form or run a command. No content preview
+    // (it may be a secret); length/lines only.
+    NSUInteger gpLines = [[text componentsSeparatedByString:@"\n"] count];
+    if (gpLines <= 1 && text.length <= 200) {
+        [_streamView pasteText:text];
+        return;
+    }
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:@"Paste clipboard to PC?"
+        message:[NSString stringWithFormat:
+            @"%lu characters, %lu lines. Pasting types Enter at each line break on the PC, which can submit forms or run commands. Choose \u201cPaste without Enter\u201d to send line breaks as spaces instead.",
+            (unsigned long)text.length, (unsigned long)gpLines]
+        preferredStyle:UIAlertControllerStyleAlert];
+    StreamView *gpStreamView = _streamView;
+    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel"
+        style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Paste without Enter"
+        style:UIAlertActionStyleDefault
+        handler:^(UIAlertAction *action) {
+            [gpStreamView pasteText:text withoutEnter:YES];
+        }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Paste"
+        style:UIAlertActionStyleDestructive
+        handler:^(UIAlertAction *action) {
+            [gpStreamView pasteText:text];
+        }]];
+    [self gpEnqueueStreamAlert:alert failure:NO];
 }
 
 // v2.60 group C: Copy from PC — Apollo clipboard read
@@ -973,11 +1001,19 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
         }
         UIAlertController *alert;
         if (result == GPClipboardResultSuccess && text.length > 0) {
-            [UIPasteboard generalPasteboard].string = text;
+            // Audit-net V5: local-only + 2-minute expiry,
+            // not Universal-Clipboard-synced forever.
+            [[UIPasteboard generalPasteboard]
+                setItems:@[@{@"public.utf8-plain-text": text}]
+                 options:@{
+                    UIPasteboardOptionLocalOnly: @YES,
+                    UIPasteboardOptionExpirationDate:
+                        [NSDate dateWithTimeIntervalSinceNow:120],
+                 }];
             alert = [UIAlertController
                 alertControllerWithTitle:@"Copied from PC"
                 message:[NSString stringWithFormat:
-                    @"%lu characters are now on this phone's clipboard — paste them anywhere.",
+                    @"%lu characters are now on this phone's clipboard (this device only, expires in 2 minutes) — paste them anywhere.",
                     (unsigned long)text.length]
                 preferredStyle:UIAlertControllerStyleAlert];
         } else {
@@ -1085,6 +1121,31 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
             ? UIAlertActionStyleDestructive
             : UIAlertActionStyleDefault
         handler:^(UIAlertAction *action) {
+            // Audit-net P3: entry must still be the same
+            // power entry (id + name + kind) at execute.
+            NSArray<NSString *> *gpKinds =
+                [GPGroupCBridge powerAppKindsWithHost:host];
+            NSArray<TemporaryApp *> *gpApps =
+                [GPGroupCBridge powerAppsWithHost:host];
+            BOOL gpStillSame = NO;
+            for (NSUInteger i = 0; i < gpKinds.count && i < gpApps.count; i++) {
+                if ([gpApps[i].id isEqualToString:app.id]
+                    && [gpApps[i].name isEqualToString:app.name]
+                    && [gpKinds[i] isEqualToString:kind]) {
+                    gpStillSame = YES;
+                    break;
+                }
+            }
+            if (!gpStillSame) {
+                UIAlertController *changed = [UIAlertController
+                    alertControllerWithTitle:@"Power entry changed"
+                    message:@"The power entry changed since you confirmed, so nothing was run. Open Power again and check."
+                    preferredStyle:UIAlertControllerStyleAlert];
+                [changed addAction:[UIAlertAction actionWithTitle:@"OK"
+                    style:UIAlertActionStyleDefault handler:nil]];
+                [weakSelf gpEnqueueStreamAlert:changed failure:NO];
+                return;
+            }
             [weakSelf gpRunPowerApp:app host:host];
         }]];
     [self gpEnqueueStreamAlert:alert failure:NO];
@@ -1183,6 +1244,26 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
                  powerLike:(BOOL)powerLike {
     if (_gpTornDown || _gpPowerActionInFlight) {
         return;
+    }
+    // Audit-net P3: permission + index/name must still
+    // match what was confirmed at execute time.
+    {
+        TemporaryHost *gpHost = [[GPSessionController sharedController]
+            hostForConfig:self.streamConfig];
+        NSArray<NSString *> *gpCommands = gpHost.gpServerCommands ?: @[];
+        BOOL gpPermitted = gpHost.gpApolloPermission != nil
+            && (gpHost.gpApolloPermission.unsignedIntValue & 0x100000) != 0;
+        if (!gpPermitted || index >= gpCommands.count
+            || ![gpCommands[index] isEqualToString:name]) {
+            UIAlertController *changed = [UIAlertController
+                alertControllerWithTitle:@"Command changed"
+                message:@"The command or its permission changed since you confirmed, so nothing was sent. Open Power again and check."
+                preferredStyle:UIAlertControllerStyleAlert];
+            [changed addAction:[UIAlertAction actionWithTitle:@"OK"
+                style:UIAlertActionStyleDefault handler:nil]];
+            [self gpEnqueueStreamAlert:changed failure:NO];
+            return;
+        }
     }
     if (powerLike) {
         _gpPowerActionInFlight = YES;

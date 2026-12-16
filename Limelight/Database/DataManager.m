@@ -87,6 +87,14 @@ static NSInteger GPLegacyMatchEvidence(Host *record,
         return [record.serverCert isEqualToData:host.serverCert]
             ? 3 : 0;
     }
+    // Audit-net P4: a paired/pinned legacy record is
+    // adopted ONLY on cert evidence. MAC and name+local
+    // address are unauthenticated, claimable values; they
+    // may adopt only an unpaired, certless record.
+    if (record.serverCert.length > 0
+        || [record.pairState intValue] == PairStatePaired) {
+        return 0;
+    }
     NSString *recordMAC = GPNormalisedMACForAdoption(record.mac);
     NSString *hostMAC = GPNormalisedMACForAdoption(host.mac);
     if (recordMAC != nil && hostMAC != nil) {
