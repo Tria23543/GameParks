@@ -31,11 +31,18 @@
                absoluteTouchMode:(BOOL)absoluteTouchMode
                     statsOverlay:(BOOL)statsOverlay;
 
-- (NSArray*) getHosts;
-- (void) updateHost:(TemporaryHost*)host;
-- (void) updateAppsForExistingHost:(TemporaryHost *)host;
-- (void) removeHost:(TemporaryHost*)host;
-- (void) removeApp:(TemporaryApp*)app;
+// Audit D-06: nil means the fetch FAILED (unknown), an
+// empty array means no hosts are stored — callers must
+// not read a failure as a fresh install.
+- (NSArray* _Nullable) getHosts;
+// Audit D-06: every write reports success. NO means
+// nothing was persisted (fetch failure, no store, or a
+// failed save); removals of records that are already
+// absent report YES (the goal state holds).
+- (BOOL) updateHost:(TemporaryHost*)host;
+- (BOOL) updateAppsForExistingHost:(TemporaryHost *)host;
+- (BOOL) removeHost:(TemporaryHost*)host;
+- (BOOL) removeApp:(TemporaryApp*)app;
 
 - (TemporarySettings*) getSettings;
 

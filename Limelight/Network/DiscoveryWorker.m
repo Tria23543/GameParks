@@ -111,11 +111,17 @@ static const float POLL_RATE = 2.0f; // Poll every 2 seconds
             // that no removal landed during the re-save.
             generation = current;
             recordDeleted = NO;
-            [[[DataManager alloc] init] updateHost:snapshot];
+            if (![[[DataManager alloc] init] updateHost:snapshot]) {
+                Log(LOG_E, @"DiscoveryWorker: rollback re-save failed for %@",
+                    snapshot.name);
+            }
             continue;
         }
         DataManager *dataManager = [[DataManager alloc] init];
-        [dataManager removeHost:snapshot];
+        if (![dataManager removeHost:snapshot]) {
+            Log(LOG_E, @"DiscoveryWorker: rollback delete failed for %@",
+                snapshot.name);
+        }
         recordDeleted = YES;
         NSUInteger afterDelete =
             self.gpRemovalGenerationForUUID(snapshot.uuid);
@@ -132,7 +138,10 @@ static const float POLL_RATE = 2.0f; // Poll every 2 seconds
         // during the re-save.
         generation = afterDelete;
         recordDeleted = NO;
-        [dataManager updateHost:snapshot];
+        if (![dataManager updateHost:snapshot]) {
+            Log(LOG_E, @"DiscoveryWorker: rollback re-save failed for %@",
+                snapshot.name);
+        }
     }
 }
 
@@ -270,7 +279,12 @@ static BOOL GPFieldEqual(id a, id b) {
             preMergeSnapshot = [self gpCopyHost:snapshot];
         }
         DataManager *dataManager = [[DataManager alloc] init];
-        [dataManager updateHost:snapshot];
+        if (![dataManager updateHost:snapshot]) {
+            // D-06: surfaced, not silent — the next poll
+            // (2 s) retries the save.
+            Log(LOG_E, @"DiscoveryWorker: could not save host %@",
+                snapshot.name);
+        }
         [self gpRollbackSaveIfRemoved:snapshot
                   removalGeneration:removalGeneration];
         @synchronized (lock) {

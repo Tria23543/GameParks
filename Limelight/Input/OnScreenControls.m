@@ -2247,10 +2247,43 @@ static float L3_Y;
 // bucket; every other case (including the standalone
 // Settings preview, which has no controller support
 // and must never show a stale stream's positions) is
-// the global bucket exactly as shipped. A bucket the
-// game never moved falls back to the global bucket.
+// the global bucket exactly as shipped.
+//
+// Audit R-02: a per-game bucket is SPARSE — it holds
+// only the groups that differ from the global bucket
+// (an explicit [0,0] pins a group to its shipped spot
+// against a moved global). Display therefore merges
+// the per-game bucket OVER the global bucket per
+// group, so groups the game never moved keep following
+// the global positions instead of being frozen by a
+// whole-bucket copy taken at first save.
+- (NSDictionary*) gpGlobalOffsetsForBucket:(NSString*)bucket {
+    id stored = [[NSUserDefaults standardUserDefaults]
+        dictionaryForKey:[@"GPControllerPositions.v1."
+            stringByAppendingString:bucket]];
+    return [stored isKindOfClass:[NSDictionary class]] ? stored : @{};
+}
+
+- (NSDictionary*) gpMergedOffsets:(NSDictionary*)perGame
+                       overGlobal:(NSDictionary*)global {
+    NSMutableDictionary* merged = [global mutableCopy];
+    for (NSString* group in perGame) {
+        id pair = perGame[group];
+        // Only a well-formed pair overrides the global
+        // group; a mistyped entry must not block it.
+        if ([pair isKindOfClass:[NSArray class]]
+            && [pair count] == 2
+            && [pair[0] isKindOfClass:[NSNumber class]]
+            && [pair[1] isKindOfClass:[NSNumber class]]) {
+            merged[group] = pair;
+        }
+    }
+    return merged;
+}
+
 - (NSDictionary*) gpPersistedOffsetsForBucket:(NSString*)bucket {
     NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
+    NSDictionary* global = [self gpGlobalOffsetsForBucket:bucket];
     if (_gpPositionsAppKey.length > 0) {
         NSDictionary* all =
             [defaults dictionaryForKey:@"GPPerGameTouchPositionsV1"];
@@ -2259,24 +2292,22 @@ static float L3_Y;
         id stored = [game isKindOfClass:[NSDictionary class]]
             ? ((NSDictionary*)game)[bucket] : nil;
         if ([stored isKindOfClass:[NSDictionary class]]) {
-            return stored;
+            return [self gpMergedOffsets:stored overGlobal:global];
         }
-        // This game never moved this bucket: fall through
-        // to the global bucket it currently follows, so
-        // the editor starts from what the game shows.
+        // This game never moved this bucket: it follows
+        // the global bucket, so the editor starts from
+        // what the game shows.
+        return global;
     } else if (_controllerSupport != nil) {
         NSDictionary* active =
             [defaults dictionaryForKey:@"GPActiveStreamPositions"];
         id stored = [active isKindOfClass:[NSDictionary class]]
             ? active[bucket] : nil;
         if ([stored isKindOfClass:[NSDictionary class]]) {
-            return stored;
+            return [self gpMergedOffsets:stored overGlobal:global];
         }
     }
-    id stored = [defaults
-        dictionaryForKey:[@"GPControllerPositions.v1."
-            stringByAppendingString:bucket]];
-    return [stored isKindOfClass:[NSDictionary class]] ? stored : @{};
+    return global;
 }
 
 // The offsets updateControls applies right now: the editor's
@@ -2477,7 +2508,18 @@ static float L3_Y;
         NSMutableDictionary* gpAllPositions = nil;
         if (gpAppKey.length > 0) {
             id storedAll = [defaults
-                dictionaryForKey:@"GPPerGameTouchPositionsV1"];
+                objectForKey:@"GPPerGameTouchPositionsV1"];
+            if (storedAll != nil
+                && ![storedAll isKindOfClass:[NSDictionary class]]) {
+                // D-04: quarantine a mistyped top-level
+                // store instead of overwriting it blind.
+                NSString* backupKey =
+                    @"GPPerGameTouchPositionsV1.malformedBackup";
+                if ([defaults objectForKey:backupKey] == nil) {
+                    [defaults setObject:storedAll forKey:backupKey];
+                }
+                storedAll = nil;
+            }
             gpAllPositions = [storedAll isKindOfClass:[NSDictionary class]]
                 ? [storedAll mutableCopy]
                 : [NSMutableDictionary dictionary];
@@ -2487,17 +2529,46 @@ static float L3_Y;
                 : [NSMutableDictionary dictionary];
         }
         for (NSString* bucket in _gpEditOffsets) {
-            NSMutableDictionary* cleaned = [NSMutableDictionary dictionary];
             NSDictionary* working = _gpEditOffsets[bucket];
-            for (NSString* group in working) {
-                NSArray* pair = working[group];
-                if ([pair count] == 2
-                    && (fabsf([pair[0] floatValue]) > 0.0005f
-                        || fabsf([pair[1] floatValue]) > 0.0005f)) {
-                    cleaned[group] = pair;
-                }
-            }
+            NSMutableDictionary* cleaned = [NSMutableDictionary dictionary];
             if (gpGamePositions != nil) {
+                // Audit R-02: store only the sparse diff
+                // from the global bucket. The working copy
+                // started as global merged with this game's
+                // sparse bucket; writing it whole copied
+                // every global position into the game, so
+                // later global changes stopped applying to
+                // groups the user never dragged here. A
+                // group equal to global is dropped (it
+                // follows global again); a group dragged
+                // to [0,0] against a moved global differs
+                // and is kept as an explicit pin. Saving
+                // with no drags therefore creates no
+                // per-game positions at all.
+                NSDictionary* global =
+                    [self gpGlobalOffsetsForBucket:bucket];
+                for (NSString* group in working) {
+                    NSArray* pair = working[group];
+                    if ([pair count] != 2) continue;
+                    float fx = [pair[0] floatValue];
+                    float fy = [pair[1] floatValue];
+                    if (!isfinite(fx) || !isfinite(fy)) continue;
+                    float gx = 0, gy = 0;
+                    id globalPair = global[group];
+                    if ([globalPair isKindOfClass:[NSArray class]]
+                        && [globalPair count] == 2
+                        && [globalPair[0] isKindOfClass:[NSNumber class]]
+                        && [globalPair[1] isKindOfClass:[NSNumber class]]) {
+                        gx = [globalPair[0] floatValue];
+                        gy = [globalPair[1] floatValue];
+                        if (!isfinite(gx)) gx = 0;
+                        if (!isfinite(gy)) gy = 0;
+                    }
+                    if (fabsf(fx - gx) > 0.0005f
+                        || fabsf(fy - gy) > 0.0005f) {
+                        cleaned[group] = pair;
+                    }
+                }
                 // Merge per bucket: buckets this edit never
                 // visited keep the game's saved positions;
                 // an emptied bucket drops back to global.
@@ -2507,6 +2578,14 @@ static float L3_Y;
                     gpGamePositions[bucket] = cleaned;
                 }
             } else {
+                for (NSString* group in working) {
+                    NSArray* pair = working[group];
+                    if ([pair count] == 2
+                        && (fabsf([pair[0] floatValue]) > 0.0005f
+                            || fabsf([pair[1] floatValue]) > 0.0005f)) {
+                        cleaned[group] = pair;
+                    }
+                }
                 NSString* key = [@"GPControllerPositions.v1."
                     stringByAppendingString:bucket];
                 if (cleaned.count == 0) {

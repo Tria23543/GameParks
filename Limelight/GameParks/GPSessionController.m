@@ -267,7 +267,14 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
     // are the same address).
     DataManager *dataMan = [[DataManager alloc] init];
     NSMutableArray<TemporaryHost *> *loaded = [NSMutableArray array];
-    for (TemporaryHost *host in [dataMan getHosts]) {
+    NSArray<TemporaryHost *> *storedHosts = [dataMan getHosts];
+    if (storedHosts == nil) {
+        // D-06: fetch failed — the stored PCs are unknown,
+        // not absent. Discovery still runs; nothing is
+        // seeded or deleted on this basis.
+        Log(LOG_E, @"GameParks: could not load stored hosts");
+    }
+    for (TemporaryHost *host in storedHosts ?: @[]) {
         if (host.activeAddress == nil) {
             host.activeAddress = host.address;
         }
@@ -931,6 +938,24 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
     } else {
         [self gpPersistSelectedHost];
     }
+    // Audit R-03/D-02: THE host-profile switch point.
+    // Every route that changes the effective host goes
+    // through here — explicit selection (selectHost:,
+    // add-by-address, shortcut, pairing/host/game pages),
+    // fallback activation, launch restore (activateHost:
+    // re-affirms the restored host), removal replacement
+    // — so the active profile always follows the
+    // selection and globals are never snapshotted into
+    // the wrong PC's profile. Re-affirming the same host
+    // reconciles a diverged active profile and is
+    // otherwise a no-op in GPHostProfiles. A nil host
+    // (rollback/removal with no replacement) leaves the
+    // profile with the host the globals belong to;
+    // removal snapshots+clears it explicitly.
+    if (host != nil) {
+        [GPGroupCBridge switchHostProfileWithHost:host
+                                         previous:previous];
+    }
     if (previous == nil || previous == host) {
         return;
     }
@@ -1049,7 +1074,14 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
     // GP v2.5 (A-61): factory-valued settings in a profile that
     // already has saved hosts are a pre-GameParks user's deliberate
     // choice, not a fresh install — leave them, and never revisit.
-    if ([dataMan getHosts].count > 0) {
+    NSArray *storedHosts = [dataMan getHosts];
+    if (storedHosts == nil) {
+        // D-06: unknown is not "no hosts" — leave the
+        // flag unwritten and decide on a later launch
+        // instead of seeding over a deliberate profile.
+        return;
+    }
+    if (storedHosts.count > 0) {
         [[NSUserDefaults standardUserDefaults] setBool:YES forKey:@"GPSeededSettingsV1"];
         return;
     }
@@ -1320,7 +1352,12 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
             return;
         }
         DataManager *dataMan = [[DataManager alloc] init];
-        [dataMan updateHost:host];
+        if (![dataMan updateHost:host]) {
+            // D-06: shown from discovery, but not saved —
+            // the next sweep/poll retries the persist.
+            Log(LOG_E, @"GameParks: could not save scanned host %@",
+                host.name);
+        }
         // Review-12 B-L3: a UUID-less host is identified by
         // pointer only, so re-adopting the same object does not
         // duplicate it and a different UUID-less host is not
@@ -1332,8 +1369,9 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
             [merged addObject:host];
             self->_hosts = [self sortedHosts:merged];
             if (self->_selectedHost == nil) {
-                self->_selectedHost = host;
-                [self gpPersistFallbackSelection]; // Round-31
+                // R-03: through the selection path, so the
+                // settings profile follows too.
+                [self setSelectedHostInternal:host fallbackAware:YES];
             }
             [self postHostsChanged];
         }
@@ -1365,8 +1403,8 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
     [_discMan resetDiscoveryState];
     [_discMan startDiscovery];
     if (_selectedHost == nil && _hosts.count > 0) {
-        _selectedHost = _hosts.firstObject;
-        [self gpPersistFallbackSelection]; // Round-31
+        [self setSelectedHostInternal:_hosts.firstObject
+                      fallbackAware:YES]; // R-03
     }
     TemporaryHost *selected = _selectedHost;
     BOOL willActivate = selected != nil
@@ -2339,20 +2377,28 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
             [self postHostsChanged];
             return;
         }
+        BOOL persisted = YES;
         if (host != nil) {
             host.serverCert = serverCert;
             host.pairState = PairStatePaired;
             // GP: persist immediately instead of waiting for the
             // next discovery poll to save the host.
             DataManager *dataMan = [[DataManager alloc] init];
-            [dataMan updateHost:host];
+            persisted = [dataMan updateHost:host]; // D-06
         }
         self->_pairingInProgress = NO;
         self->_pairingHost = nil;
         self->_pairingPINWindowEnd = nil; // GP v2.7 (C-15)
         [self restartDiscoveryAfterPairingExit];
         if (self.onPairingResult) {
-            self.onPairingResult(YES, nil);
+            // D-06: pairing succeeded on the PC but the
+            // pinned cert could not be saved — say so
+            // instead of reporting a durable success that
+            // vanishes on relaunch. The in-memory pairing
+            // still works this session and discovery's
+            // next poll retries the save.
+            self.onPairingResult(persisted, persisted ? nil
+                : @"Paired, but GameParks couldn't save the pairing on this phone. It will work until the app closes; pair again if it asks next time.");
         }
         if (host != nil) {
             [self fetchAppListForHost:host];
@@ -2579,13 +2625,23 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
             if (![self resultIsCurrentForHost:host generation:generation key:fetchKey]) {
                 return;
             }
-            [self updateAppList:[appListResp getAppList] forHost:host];
+            BOOL saved = [self updateAppList:[appListResp getAppList]
+                                     forHost:host
+                                    complete:appListResp.appListComplete];
             // Round-31: a successful app list is itself
             // proof the PC is online.
             host.state = StateOnline;
             [self gpMarkOnlineProofForHost:host];
-            [self->_appListErrors
-                removeObjectForKey:[self hostKeyForHost:host]];
+            if (saved) {
+                [self->_appListErrors
+                    removeObjectForKey:[self hostKeyForHost:host]];
+            } else {
+                // D-06: the list is shown, but saving it
+                // failed — record it instead of clearing
+                // the error as if all was persisted.
+                self->_appListErrors[[self hostKeyForHost:host]] =
+                    @"GameParks couldn't save the game list on this phone.";
+            }
             [self postAppListChanged:host];
             [self postHostsChanged];
             // GP: with a fresh app list in hand, fetch any box art
@@ -2682,10 +2738,23 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
 /// nothing and the loop spun forever. Now: iterate copies,
 /// collect kept/removed by identity, and assign a fresh
 /// set built after every host assignment.
-- (void)updateAppList:(NSSet *)newList forHost:(TemporaryHost *)host {
+- (BOOL)updateAppList:(NSSet *)newList
+              forHost:(TemporaryHost *)host
+             complete:(BOOL)complete {
     DataManager *database = [[DataManager alloc] init];
     NSArray<TemporaryApp *> *oldApps = [host.appList allObjects];
     NSArray<TemporaryApp *> *incoming = [newList allObjects];
+    // Audit D-01: an empty list never deletes stored
+    // apps (mirrors DataManager's guard at the caller,
+    // before removeApp: can bypass it), and a partial
+    // list (truncated/invalid entries — see
+    // AppListResponse.appListComplete) merges without
+    // deleting the apps absent from it.
+    if (incoming.count == 0 && oldApps.count > 0) {
+        Log(LOG_W, @"GameParks: empty app list for %@; keeping %lu stored apps",
+            host.name, (unsigned long)oldApps.count);
+        return YES;
+    }
     NSMutableArray<TemporaryApp *> *kept = [NSMutableArray array];
     NSMutableSet<NSString *> *keptIDs = [NSMutableSet set];
 
@@ -2725,6 +2794,7 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
         }
     }
 
+    BOOL saved = YES;
     // Departed apps: in the old list, not kept by identity.
     for (TemporaryApp *app in oldApps) {
         BOOL stillKept = NO;
@@ -2735,14 +2805,25 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
             }
         }
         if (!stillKept) {
+            if (!complete) {
+                // D-01: partial list — absence proves
+                // nothing; keep the stored app.
+                [kept addObject:app];
+                continue;
+            }
             // Remove the record too, or the database hits a
             // constraint violation with the app unlisted.
-            [database removeApp:app];
+            if (![database removeApp:app]) {
+                saved = NO; // D-06
+            }
         }
     }
 
     host.appList = [NSSet setWithArray:kept];
-    [database updateAppsForExistingHost:host];
+    if (![database updateAppsForExistingHost:host]) {
+        saved = NO; // D-06
+    }
+    return saved;
 }
 
 #pragma mark - Host actions (upstream: hostLongClicked menu)
@@ -2773,14 +2854,40 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
         });
         return;
     }
+    // Audit D-06: delete from the database FIRST. The
+    // old order removed the host in memory regardless,
+    // so a failed delete silently resurrected the PC on
+    // next launch. On failure nothing has changed yet
+    // and the user can retry.
+    DataManager *dataMan = [[DataManager alloc] init];
+    if (![dataMan removeHost:host]) {
+        Log(LOG_E, @"GameParks: could not remove host %@", host.name);
+        [self postHostInfoError:host
+                        message:@"GameParks couldn't remove this PC from the phone's storage. Try again."];
+        [self postHostsChanged];
+        return;
+    }
+    // Audit D-02: snapshot the globals into the removed
+    // PC's profile and clear the active key, before a
+    // replacement selection switches profiles.
+    [GPGroupCBridge hostProfileHostRemovedWithHost:host];
     [_discMan removeHostFromDiscovery:host];
     // Review-11 B-L7: stop this host's box-art retrieval —
     // in-flight retrievers otherwise completed after removal
     // and their stale-write re-queue resurrected the host's
     // art and signature.
     [_assetManager stopRetrievingForHost:host];
-    DataManager *dataMan = [[DataManager alloc] init];
-    [dataMan removeHost:host];
+    // A discovery poll save that landed between the
+    // delete above and the discovery removal (before its
+    // generation bump armed the worker rollback) may
+    // have recreated the record: delete again
+    // (idempotent). A save landing after the bump is
+    // rolled back by the worker itself.
+    if (![dataMan removeHost:host]) {
+        Log(LOG_E, @"GameParks: second remove failed for %@", host.name);
+        [self postHostInfoError:host
+                        message:@"GameParks couldn't fully remove this PC from the phone's storage. It may reappear; remove it again if it does."];
+    }
     NSMutableArray<TemporaryHost *> *remaining = [_hosts mutableCopy];
     [remaining removeObject:host];
     _hosts = [remaining copy];
@@ -2980,7 +3087,13 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
                         // the discovery worker's next poll to
                         // save it.
                         DataManager *dataMan = [[DataManager alloc] init];
-                        [dataMan updateHost:present ?: host];
+                        if (![dataMan updateHost:present ?: host]) {
+                            // D-06: do not list/select/report
+                            // success for a PC that was not
+                            // saved.
+                            completion(NO, @"Found the PC, but GameParks couldn't save it on this phone. Try again.");
+                            return;
+                        }
                     }
                     if (present == nil) {
                         NSMutableArray<TemporaryHost *> *merged = [self->_hosts mutableCopy];

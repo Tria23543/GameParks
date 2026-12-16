@@ -193,7 +193,9 @@ static NSMutableSet* hostList;
             });
         } else {
             dispatch_async(dispatch_get_main_queue(), ^{
-                [self updateApplist:[appListResp getAppList] forHost:host];
+                [self updateApplist:[appListResp getAppList]
+                            forHost:host
+                           complete:appListResp.appListComplete];
 
                 if (host != self->_selectedHost) {
                     [self hideLoadingFrame: nil];
@@ -221,13 +223,25 @@ static NSMutableSet* hostList;
             
             host.appList = newHostAppList;
 
-            [database updateAppsForExistingHost:host];
+            if (![database updateAppsForExistingHost:host]) {
+                Log(LOG_E, @"MainFrame: could not save app entry for %@",
+                    host.name);
+            }
             return;
         }
     }
 }
     
-- (void) updateApplist:(NSSet*) newList forHost:(TemporaryHost*)host {
+- (void) updateApplist:(NSSet*) newList
+               forHost:(TemporaryHost*)host
+              complete:(BOOL)complete {
+    // Audit D-01: empty/partial lists never delete
+    // stored apps (see GPSessionController).
+    if (newList.count == 0 && host.appList.count > 0) {
+        Log(LOG_W, @"MainFrame: empty app list for %@; keeping stored apps",
+            host.name);
+        return;
+    }
     DataManager* database = [[DataManager alloc] init];
     NSMutableSet* newHostAppList = [NSMutableSet setWithSet:host.appList];
     
@@ -249,6 +263,16 @@ static NSMutableSet* hostList;
     }
     
     BOOL appWasRemoved;
+    if (!complete) {
+        // Partial list: merge only, delete nothing.
+        host.appList = newHostAppList;
+        if (![database updateAppsForExistingHost:host]) {
+            Log(LOG_E, @"MainFrame: could not save app list for %@",
+                host.name);
+        }
+        [self updateHostShortcuts];
+        return;
+    }
     do {
         appWasRemoved = NO;
         
@@ -269,7 +293,10 @@ static NSMutableSet* hostList;
                 // It's important to remove the app record from the database
                 // since we'll have a constraint violation now that appList
                 // doesn't have this app in it.
-                [database removeApp:app];
+                if (![database removeApp:app]) {
+                    Log(LOG_E, @"MainFrame: could not remove app %@",
+                        app.name);
+                }
                 
                 break;
             }
@@ -280,8 +307,10 @@ static NSMutableSet* hostList;
     
     host.appList = newHostAppList;
 
-    [database updateAppsForExistingHost:host];
-    
+    if (![database updateAppsForExistingHost:host]) {
+        Log(LOG_E, @"MainFrame: could not save app list for %@", host.name);
+    }
+
     // This host may be eligible for a shortcut now that the app list
     // has been populated
     [self updateHostShortcuts];
@@ -541,9 +570,21 @@ static NSMutableSet* hostList;
     }
 #endif
     [longClickAlert addAction:[UIAlertAction actionWithTitle:@"Remove Host" style:UIAlertActionStyleDestructive handler:^(UIAlertAction* action) {
-        [self->_discMan removeHostFromDiscovery:host];
+        // D-06: database first; a failed delete keeps
+        // the host listed instead of resurrecting it on
+        // next launch.
         DataManager* dataMan = [[DataManager alloc] init];
-        [dataMan removeHost:host];
+        if (![dataMan removeHost:host]) {
+            Log(LOG_E, @"MainFrame: could not remove host %@", host.name);
+            return;
+        }
+        [self->_discMan removeHostFromDiscovery:host];
+        // Idempotent second delete: a discovery save that
+        // landed between the first delete and the
+        // discovery removal may have recreated the record.
+        if (![dataMan removeHost:host]) {
+            Log(LOG_E, @"MainFrame: second remove failed for %@", host.name);
+        }
         @synchronized(hostList) {
             [hostList removeObject:host];
             [self updateAllHosts:[hostList allObjects]];
@@ -1157,9 +1198,9 @@ static NSMutableSet* hostList;
 
 - (void) retrieveSavedHosts {
     DataManager* dataMan = [[DataManager alloc] init];
-    NSArray* hosts = [dataMan getHosts];
+    NSArray* hosts = [dataMan getHosts]; // nil = fetch failed (D-06)
     @synchronized(hostList) {
-        [hostList addObjectsFromArray:hosts];
+        [hostList addObjectsFromArray:hosts ?: @[]];
         
         // Initialize the non-persistent host state
         for (TemporaryHost* host in hostList) {

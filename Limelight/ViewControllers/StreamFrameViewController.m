@@ -1292,6 +1292,11 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
         : [[NSUserDefaults standardUserDefaults]
             integerForKey:@"GPControllerLayout"];
     editor.initialLayout = MIN(MAX(layout, 0), 1);
+    // Audit R-04: the effective layout at editor open —
+    // Save only writes a layout the user actually
+    // changed, instead of pinning the unchanged
+    // (possibly global) layout into a per-game override.
+    NSInteger initialEditorLayout = editor.initialLayout;
     NSInteger level = [_streamView gpOnScreenControlsLevelRaw];
     editor.initialLevel = (level == 2 || level == 3) ? level : 3;
     __weak StreamFrameViewController *weakSelf = self;
@@ -1338,7 +1343,11 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
         if (saved) {
             // v2.60 group C: per-game layout absorbs the
             // choice; otherwise the global, as before.
-            if (![GPGroupCBridge updateActivePerGameLayout:
+            // Audit R-04: only when the layout segment
+            // actually changed — moving controls alone
+            // must not pin the effective layout.
+            if (MIN(MAX(editorLayout, 0), 1) != initialEditorLayout
+                && ![GPGroupCBridge updateActivePerGameLayout:
                     MIN(MAX(editorLayout, 0), 1)]) {
                 [[NSUserDefaults standardUserDefaults]
                     setInteger:MIN(MAX(editorLayout, 0), 1)

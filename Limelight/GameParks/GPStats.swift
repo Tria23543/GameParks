@@ -150,6 +150,18 @@ struct GPSessionRecord {
     private let activeSessionKey = "GPActiveSessionV1"
     private let aggregatesKey = "GPLifetimeAggregatesV1"
     private var records: [GPSessionRecord] = []
+    /// Audit D-05: stored record entries that do not
+    /// parse, preserved verbatim and written back on
+    /// every save instead of being destroyed by it.
+    private var preservedRawRecords: [Any] = []
+    /// Same for malformed per-game aggregate entries.
+    private var preservedPerGameEntries: [Any] = []
+    /// Aggregate fields present in the store but
+    /// unparseable: their raw values are kept untouched
+    /// (never overwritten by a reseed from the pruned
+    /// record list); in-memory figures for them are
+    /// derived from the records for display only.
+    private var blockedAggregateFields: Set<String> = []
 
     private var activeKey: String?
     private var activeName: String?
@@ -206,7 +218,9 @@ struct GPSessionRecord {
         aliases: [String], appName: String, storedKeys: [String])] = [:]
 
     private override init() {
-        records = Self.load()
+        let loaded = Self.load()
+        records = loaded.records
+        preservedRawRecords = loaded.preserved
         super.init()
         loadAggregates()
         reconcilePersistedActiveSession()
@@ -1100,26 +1114,88 @@ struct GPSessionRecord {
     // MARK: - Persistence
 
     private func loadAggregates() {
-        if let dict = UserDefaults.standard.dictionary(forKey: aggregatesKey),
-           let seconds = dict["totalSeconds"] as? Double,
-           let sessions = dict["totalSessions"] as? Int {
-            lifetimeSeconds = Self.clampAggregateSeconds(seconds)
-            lifetimeSessions = min(max(sessions, 0), 1_000_000)
-            // A-46: streamed-bits / per-game aggregates added later;
-            // when an older aggregates record lacks them, seed them
-            // from the records still on disk (best available —
-            // already-pruned history cannot be recovered).
-            if let bits = dict["totalStreamedBits"] as? Double,
-               let perGame = dict["perGame"] as? [[String: Any]] {
-                lifetimeStreamedBits = (bits.isFinite && bits >= 0)
-                    ? min(bits, 1e18) : 0
-                lifetimePerGame = [:]
-                // C-21: an aggregates record written before the
-                // last-played date existed has no "lastPlayed" in
-                // its per-game entries — seed those from the
-                // records still on disk (assignment into the fresh
-                // dictionary, like the other seeds: no double-count
-                // on repeated init) and persist them.
+        // Audit D-05: decode per field, tolerantly. Only a
+        // truly absent field is seeded from the records
+        // (the A-46 first-run / older-record case); a
+        // present-but-unparseable field is blocked — its
+        // raw value stays in the store untouched and the
+        // in-memory figure is derived from the records
+        // for display only, never persisted over it. The
+        // old code reseeded lifetime totals from the
+        // pruned (<=500 / 180-day) record list and
+        // overwrote the aggregates, shrinking them.
+        guard let rawObject = UserDefaults.standard
+            .object(forKey: aggregatesKey) else {
+            // First run with aggregates: seed them from the
+            // records on disk so existing history keeps
+            // its totals.
+            lifetimeSeconds = records.reduce(0) { $0 + $1.duration }
+            lifetimeSessions = records.filter { $0.countsAsSession }.count
+            seedStreamedBitsFromRecords()
+            seedPerGameFromRecords()
+            saveAggregates()
+            return
+        }
+        guard let dict = rawObject as? [String: Any] else {
+            // Wrong container type: quarantine the original
+            // before seeding a fresh record over it.
+            GPPersistedValue.quarantineIfMalformed(
+                forKey: aggregatesKey, expectingDictionary: true)
+            lifetimeSeconds = records.reduce(0) { $0 + $1.duration }
+            lifetimeSessions = records.filter { $0.countsAsSession }.count
+            seedStreamedBitsFromRecords()
+            seedPerGameFromRecords()
+            saveAggregates()
+            return
+        }
+
+        var needsSave = false
+
+        if let value = dict["totalSeconds"] {
+            if let seconds = GPPersistedValue.number(value) {
+                lifetimeSeconds = Self.clampAggregateSeconds(seconds)
+            } else {
+                blockedAggregateFields.insert("totalSeconds")
+                lifetimeSeconds = records.reduce(0) { $0 + $1.duration }
+            }
+        } else {
+            lifetimeSeconds = records.reduce(0) { $0 + $1.duration }
+            needsSave = true
+        }
+
+        if let value = dict["totalSessions"] {
+            if let sessions = GPPersistedValue.int(value) {
+                lifetimeSessions = min(max(sessions, 0), 1_000_000)
+            } else {
+                blockedAggregateFields.insert("totalSessions")
+                lifetimeSessions = records.filter {
+                    $0.countsAsSession
+                }.count
+            }
+        } else {
+            lifetimeSessions = records.filter { $0.countsAsSession }.count
+            needsSave = true
+        }
+
+        // A-46: streamed-bits / per-game aggregates added
+        // later; when an older aggregates record lacks
+        // them, seed them from the records still on disk
+        // (best available — already-pruned history cannot
+        // be recovered).
+        if let value = dict["totalStreamedBits"] {
+            if let bits = GPPersistedValue.number(value) {
+                lifetimeStreamedBits = bits >= 0 ? min(bits, 1e18) : 0
+            } else {
+                blockedAggregateFields.insert("totalStreamedBits")
+                seedStreamedBitsFromRecords()
+            }
+        } else {
+            seedStreamedBitsFromRecords()
+            needsSave = true
+        }
+
+        if let value = dict["perGame"] {
+            if let perGame = value as? [Any] {
                 var seededLastPlayed = false
                 var migratedKeys = false
                 // Round-32: sort by seconds BEFORE capping —
@@ -1128,69 +1204,95 @@ struct GPSessionRecord {
                 // is generous (duplicates merge below, then
                 // the merged map caps at 500) so a corrupt
                 // store cannot make load walk unboundedly.
+                // D-05: entries that do not parse are
+                // preserved verbatim, not dropped.
                 let sortedPerGame = perGame.sorted {
-                    (($0["seconds"] as? Double) ?? 0)
-                        > (($1["seconds"] as? Double) ?? 0)
+                    (GPPersistedValue.number(
+                        ($0 as? [String: Any])?["seconds"]) ?? 0)
+                        > (GPPersistedValue.number(
+                            ($1 as? [String: Any])?["seconds"]) ?? 0)
                 }
-                for entry in sortedPerGame.prefix(5000) {
-                    // Bounded load: a stored key/name far
-                    // past any real one (uuid + id + a
-                    // 256-capped name) is corrupt — skip it
-                    // instead of concatenating/truncating
-                    // an unbounded string.
-                    if let storedKey = entry["key"] as? String, storedKey.count <= 1024,
-                       let name = entry["name"] as? String, name.count <= 1024,
-                       let gameSeconds = entry["seconds"] as? Double {
-                        // Migrate the per-game key to the
-                        // name-bearing format using the name
-                        // stored with it; records were
-                        // migrated the same way in load(), so
-                        // the last-played seeding below
-                        // matches on the migrated key.
-                        let key = String(Self.migratedAppKey(storedKey,
-                                                             appName: name).prefix(256))
-                        if key != storedKey {
-                            migratedKeys = true
+                for rawEntry in sortedPerGame.prefix(5000) {
+                    guard let entry = rawEntry as? [String: Any],
+                          let storedKey = entry["key"] as? String,
+                          storedKey.count <= 1024,
+                          let name = entry["name"] as? String,
+                          name.count <= 1024,
+                          let gameSeconds = GPPersistedValue.number(
+                            entry["seconds"]) else {
+                        if preservedPerGameEntries.count < 500 {
+                            preservedPerGameEntries.append(rawEntry)
                         }
-                        var lastPlayed: Date?
-                        if let lastPlayedTs = entry["lastPlayed"] as? Double {
-                            lastPlayed = Date(timeIntervalSince1970: lastPlayedTs)
-                        } else if let latestEnd = records.filter({ $0.appKey == key })
-                            .map({ $0.start.addingTimeInterval($0.duration) }).max() {
-                            // D-27: latest session end, as in
-                            // appendRecord — not latest start.
-                            lastPlayed = latestEnd
-                            seededLastPlayed = true
-                        }
-                        if let ts = lastPlayed?.timeIntervalSince1970,
-                           Self.clampTimestamp(ts) == nil {
-                            lastPlayed = nil
-                        }
-                        // A legacy entry and an already-v2
-                        // entry for the same game migrate to
-                        // the same key: merge, never let the
-                        // later one overwrite the earlier
-                        // one's seconds or last-played date.
-                        let display = Self.displayName(
-                            storedName: name, key: key)
-                        var gameEntry = lifetimePerGame[key]
-                            ?? (name: String(display.prefix(256)), seconds: 0, lastPlayed: nil)
-                        // An empty stored name must not
-                        // overwrite a real one from a merged
-                        // duplicate entry.
-                        if !name.trimmingCharacters(
-                            in: .whitespacesAndNewlines).isEmpty
-                            || gameEntry.name.isEmpty {
-                            gameEntry.name = String(display.prefix(256))
-                        }
-                        gameEntry.seconds = Self.clampAggregateSeconds(
-                            gameEntry.seconds + Self.clampAggregateSeconds(gameSeconds))
-                        if let lastPlayed = lastPlayed {
-                            gameEntry.lastPlayed = gameEntry.lastPlayed.map {
-                                max($0, lastPlayed)
-                            } ?? lastPlayed
-                        }
-                        lifetimePerGame[key] = gameEntry
+                        continue
+                    }
+                    // Migrate the per-game key to the
+                    // name-bearing format using the name
+                    // stored with it; records were migrated
+                    // the same way in load(), so the
+                    // last-played seeding below matches on
+                    // the migrated key.
+                    let key = String(Self.migratedAppKey(storedKey,
+                                                         appName: name).prefix(256))
+                    if key != storedKey {
+                        migratedKeys = true
+                    }
+                    var lastPlayed: Date?
+                    if let lastPlayedTs = GPPersistedValue.number(
+                        entry["lastPlayed"]) {
+                        lastPlayed = Date(
+                            timeIntervalSince1970: lastPlayedTs)
+                    } else if entry["lastPlayed"] == nil,
+                              let latestEnd = records.filter({
+                                  $0.appKey == key
+                              }).map({
+                                  $0.start.addingTimeInterval($0.duration)
+                              }).max() {
+                        // D-27: latest session end, as in
+                        // appendRecord — not latest start.
+                        // (Only when the field is absent: a
+                        // present-but-unparseable date is
+                        // preserved via the raw merge only
+                        // until this entry is next written,
+                        // so it is not silently replaced by a
+                        // seeded one here.)
+                        lastPlayed = latestEnd
+                        seededLastPlayed = true
+                    }
+                    if let ts = lastPlayed?.timeIntervalSince1970,
+                       Self.clampTimestamp(ts) == nil {
+                        lastPlayed = nil
+                    }
+                    // A legacy entry and an already-v2 entry
+                    // for the same game migrate to the same
+                    // key: merge, never let the later one
+                    // overwrite the earlier one's seconds or
+                    // last-played date.
+                    let display = Self.displayName(
+                        storedName: name, key: key)
+                    var gameEntry = lifetimePerGame[key]
+                        ?? (name: String(display.prefix(256)),
+                            seconds: 0, lastPlayed: nil)
+                    if !name.trimmingCharacters(
+                        in: .whitespacesAndNewlines).isEmpty
+                        || gameEntry.name.isEmpty {
+                        gameEntry.name = String(display.prefix(256))
+                    }
+                    gameEntry.seconds = Self.clampAggregateSeconds(
+                        gameEntry.seconds
+                            + Self.clampAggregateSeconds(gameSeconds))
+                    if let lastPlayed = lastPlayed {
+                        gameEntry.lastPlayed = gameEntry.lastPlayed.map {
+                            max($0, lastPlayed)
+                        } ?? lastPlayed
+                    }
+                    lifetimePerGame[key] = gameEntry
+                }
+                if perGame.count > 5000 {
+                    // Beyond the bounded load: preserve the
+                    // tail verbatim rather than dropping it.
+                    for rawEntry in sortedPerGame.dropFirst(5000)
+                    where preservedPerGameEntries.count < 500 {
+                        preservedPerGameEntries.append(rawEntry)
                     }
                 }
                 if lifetimePerGame.count > 500 {
@@ -1205,24 +1307,27 @@ struct GPSessionRecord {
                     migratedKeys = true
                 }
                 if seededLastPlayed || migratedKeys {
-                    saveAggregates()
+                    needsSave = true
                 }
             } else {
-                seedStreamedAndPerGameFromRecords()
-                saveAggregates()
+                blockedAggregateFields.insert("perGame")
+                seedPerGameFromRecords()
             }
         } else {
-            // First run with aggregates: seed them from the records
-            // on disk so existing history keeps its totals.
-            lifetimeSeconds = records.reduce(0) { $0 + $1.duration }
-            lifetimeSessions = records.filter { $0.countsAsSession }.count // Review-10 B-L4
-            seedStreamedAndPerGameFromRecords()
+            seedPerGameFromRecords()
+            needsSave = true
+        }
+
+        if needsSave {
             saveAggregates()
         }
     }
 
-    private func seedStreamedAndPerGameFromRecords() {
+    private func seedStreamedBitsFromRecords() {
         lifetimeStreamedBits = records.reduce(0.0) { $0 + $1.duration * Double($1.bitrateKbps) * 1000.0 }
+    }
+
+    private func seedPerGameFromRecords() {
         lifetimePerGame = [:]
         for record in records {
             var entry = lifetimePerGame[record.appKey] ?? (name: record.appName, seconds: 0, lastPlayed: nil)
@@ -1250,86 +1355,126 @@ struct GPSessionRecord {
             }
             return dict
         }
-        UserDefaults.standard.set(["totalSeconds": lifetimeSeconds,
-                                   "totalSessions": lifetimeSessions,
-                                   "totalStreamedBits": lifetimeStreamedBits,
-                                   "perGame": perGame], forKey: aggregatesKey)
+        // Audit D-05: merge into the raw record. Blocked
+        // (present-but-unparseable) fields and unknown
+        // fields keep their stored values verbatim; only
+        // parseable/absent fields are written.
+        GPPersistedValue.quarantineIfMalformed(
+            forKey: aggregatesKey, expectingDictionary: true)
+        var raw = GPPersistedValue.rawDictionary(forKey: aggregatesKey)
+        if !blockedAggregateFields.contains("totalSeconds") {
+            raw["totalSeconds"] = lifetimeSeconds
+        }
+        if !blockedAggregateFields.contains("totalSessions") {
+            raw["totalSessions"] = lifetimeSessions
+        }
+        if !blockedAggregateFields.contains("totalStreamedBits") {
+            raw["totalStreamedBits"] = lifetimeStreamedBits
+        }
+        if !blockedAggregateFields.contains("perGame") {
+            raw["perGame"] = perGame as [Any] + preservedPerGameEntries
+        }
+        UserDefaults.standard.set(raw, forKey: aggregatesKey)
         if synchronize {
             UserDefaults.standard.synchronize()
         }
     }
 
-    private static func load() -> [GPSessionRecord] {
-        guard var raw = UserDefaults.standard.array(forKey: "GPSessionsV2") as? [[String: Any]] else {
-            return []
+    /// Audit D-05: per-entry tolerant decode. The old
+    /// all-or-nothing cast returned [] when the store was
+    /// not exactly [[String: Any]], and the next append
+    /// overwrote the whole history. Entries that do not
+    /// parse are returned as `preserved` and written back
+    /// verbatim on every save; a wrong top-level container
+    /// is quarantined before anything overwrites it.
+    private static func load()
+        -> (records: [GPSessionRecord], preserved: [Any]) {
+        guard let rawObject = UserDefaults.standard
+            .object(forKey: "GPSessionsV2") else {
+            return ([], [])
         }
-        // Bounded load: cap the stored list BEFORE the
-        // migration pass — it previously walked (and, on
-        // any legacy key, rewrote and re-persisted) the
-        // whole unbounded array, then kept the OLDEST
-        // 500. Keep the most recent 500, matching
-        // appendRecord's pruning, and persist the
-        // shrink so the store itself is bounded again.
+        guard let raw = rawObject as? [Any] else {
+            GPPersistedValue.quarantineIfMalformed(
+                forKey: "GPSessionsV2", expectingDictionary: false)
+            return ([], [])
+        }
+
+        var preserved: [Any] = []
+        var parsed: [(record: GPSessionRecord, raw: [String: Any])] = []
+        var migrated = false
+        for rawEntry in raw {
+            guard let dict = rawEntry as? [String: Any],
+                  let key = dict["key"] as? String, !key.isEmpty,
+                  key.count <= 1024,
+                  let name = dict["name"] as? String, name.count <= 1024,
+                  let start = GPPersistedValue.number(dict["start"]),
+                  let validStart = clampTimestamp(start),
+                  let duration = GPPersistedValue.number(dict["duration"]),
+                  let bitrate = GPPersistedValue.int(dict["bitrate"])
+            else {
+                if preserved.count < 500 {
+                    preserved.append(rawEntry)
+                }
+                continue
+            }
+            let validDuration = clampDuration(duration)
+            guard validDuration > 0 else {
+                if preserved.count < 500 {
+                    preserved.append(rawEntry)
+                }
+                continue
+            }
+            // Migrate legacy (nameless) app keys using each
+            // record's stored app name; the rewrite below
+            // persists the v2 format (unknown fields of the
+            // raw entry ride along untouched).
+            let migratedKey = migratedAppKey(key, appName: name)
+            var rawDict = dict
+            if migratedKey != key {
+                rawDict["key"] = migratedKey
+                migrated = true
+            }
+            parsed.append((
+                record: GPSessionRecord(
+                    appKey: String(migratedKey.prefix(256)),
+                    appName: String(displayName(
+                        storedName: name, key: key).prefix(256)),
+                    start: Date(timeIntervalSince1970: validStart),
+                    duration: validDuration,
+                    bitrateKbps: clampBitrate(bitrate),
+                    // Legacy records predate the marker: each
+                    // is a session.
+                    countsAsSession: GPPersistedValue.bool(
+                        dict["session"]) ?? true,
+                    // v2.60 history fields; absent on every
+                    // older record.
+                    hostName: (dict["host"] as? String).flatMap {
+                        $0.count <= 1024 ? String($0.prefix(256)) : nil
+                    },
+                    averageRttMs: clampSample(
+                        GPPersistedValue.number(dict["rtt"]), max: 10_000),
+                    averageFps: clampSample(
+                        GPPersistedValue.number(dict["fps"]), max: 480)),
+                raw: rawDict))
+        }
+
+        // Bounded load: keep the most recent 500 parseable
+        // records, matching appendRecord's pruning, and
+        // persist the shrink so the store itself is
+        // bounded again. Preserved entries are not shrunk.
+        parsed.sort { $0.record.start < $1.record.start }
         var bounded = false
-        // Round-32: sort by start BEFORE capping — the
-        // suffix is only "most recent" if the stored array
-        // is chronological, which a corrupt/merged store
-        // need not be.
-        let sortedRaw = raw.sorted {
-            (($0["start"] as? Double) ?? -Double.infinity)
-                < (($1["start"] as? Double) ?? -Double.infinity)
-        }
-        raw = sortedRaw
-        if raw.count > 500 {
-            raw = Array(raw.suffix(500))
+        if parsed.count > 500 {
+            parsed = Array(parsed.suffix(500))
             bounded = true
         }
-        // Migrate legacy (nameless) app keys in place,
-        // using each record's stored app name, and persist
-        // the rewrite so the stored records themselves
-        // carry the v2 format from here on. Entries too
-        // malformed to parse are left exactly as found.
-        var migrated = false
-        for index in raw.indices {
-            if let key = raw[index]["key"] as? String, !key.isEmpty, key.count <= 1024,
-               let name = raw[index]["name"] as? String, name.count <= 1024 {
-                let migratedKey = migratedAppKey(key, appName: name)
-                if migratedKey != key {
-                    raw[index]["key"] = migratedKey
-                    migrated = true
-                }
-            }
-        }
         if migrated || bounded {
-            UserDefaults.standard.set(raw, forKey: "GPSessionsV2")
+            UserDefaults.standard.set(
+                parsed.map { $0.raw } as [Any] + preserved,
+                forKey: "GPSessionsV2")
             UserDefaults.standard.synchronize()
         }
-        let parsed: [GPSessionRecord] = raw.compactMap { dict in
-            guard let key = dict["key"] as? String, key.count <= 1024,
-                  let name = dict["name"] as? String, name.count <= 1024,
-                  let start = dict["start"] as? Double,
-                  let duration = dict["duration"] as? Double,
-                  let bitrate = dict["bitrate"] as? Int else {
-                return nil
-            }
-            guard let validStart = clampTimestamp(start), !key.isEmpty else { return nil }
-            let validDuration = clampDuration(duration)
-            guard validDuration > 0 else { return nil }
-            return GPSessionRecord(appKey: String(migratedAppKey(key, appName: name).prefix(256)),
-                                   appName: String(displayName(storedName: name, key: key).prefix(256)),
-                                   start: Date(timeIntervalSince1970: validStart),
-                                   duration: validDuration,
-                                   bitrateKbps: clampBitrate(bitrate),
-                                   // Legacy records predate the marker: each is a session.
-                                   countsAsSession: dict["session"] as? Bool ?? true,
-                                   // v2.60 history fields; absent
-                                   // on every older record.
-                                   hostName: (dict["host"] as? String).flatMap {
-                                       $0.count <= 1024 ? String($0.prefix(256)) : nil
-                                   },
-                                   averageRttMs: clampSample(dict["rtt"] as? Double, max: 10_000),
-                                   averageFps: clampSample(dict["fps"] as? Double, max: 480))
-        }
+
         // Dedupe exact repeats already on disk (see
         // appendRecord): first wins, order preserved.
         // Without this a duplicated record double-counts
@@ -1344,13 +1489,14 @@ struct GPSessionRecord {
             let countsAsSession: Bool
         }
         var seen = Set<DedupeKey>()
-        return parsed.filter {
+        let records = parsed.map { $0.record }.filter {
             seen.insert(DedupeKey(appKey: $0.appKey,
                                   start: $0.start.timeIntervalSince1970,
                                   duration: $0.duration,
                                   bitrateKbps: $0.bitrateKbps,
                                   countsAsSession: $0.countsAsSession)).inserted
         }
+        return (records, preserved)
     }
 
     private func save(synchronize: Bool = true) {
@@ -1365,7 +1511,11 @@ struct GPSessionRecord {
             if let fps = record.averageFps { dict["fps"] = fps }
             return dict
         }
-        UserDefaults.standard.set(raw, forKey: storageKey)
+        // D-05: unparseable entries ride along verbatim.
+        GPPersistedValue.quarantineIfMalformed(
+            forKey: storageKey, expectingDictionary: false)
+        UserDefaults.standard.set(
+            raw as [Any] + preservedRawRecords, forKey: storageKey)
         if synchronize {
             UserDefaults.standard.synchronize()
         }

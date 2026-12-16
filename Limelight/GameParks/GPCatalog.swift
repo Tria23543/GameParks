@@ -1617,7 +1617,12 @@ enum GPCatalog {
     private static func loadFavouriteCacheLocked() {
         guard !favouriteKeysLoaded else { return }
         favouriteKeysLoaded = true
-        let stored = UserDefaults.standard.stringArray(forKey: favouritesKey) ?? []
+        // D-04: per-element decode — one mistyped element
+        // made stringArray(forKey:) return nil for the
+        // whole store, and the first toggle then persisted
+        // only itself over every favourite.
+        let stored = (UserDefaults.standard.array(forKey: favouritesKey)
+            ?? []).compactMap { $0 as? String }
         var seen = Set<String>()
         seen.reserveCapacity(min(stored.count, 1024))
         var order: [String] = []
@@ -1746,7 +1751,14 @@ enum GPCatalog {
         let superseded = version <= persistedFavouriteKeysVersion
         favouritesLock.unlock()
         guard !superseded else { return }
-        UserDefaults.standard.set(order, forKey: favouritesKey)
+        // D-04: mistyped elements survive the rewrite.
+        GPPersistedValue.quarantineIfMalformed(
+            forKey: favouritesKey, expectingDictionary: false)
+        UserDefaults.standard.set(
+            order as [Any]
+                + GPPersistedValue.preservedNonStrings(
+                    forKey: favouritesKey),
+            forKey: favouritesKey)
         favouritesLock.lock()
         persistedFavouriteKeysVersion = max(persistedFavouriteKeysVersion, version)
         favouritesLock.unlock()
@@ -1757,14 +1769,22 @@ enum GPCatalog {
 /// User categories, persisted device-locally. Assignments are
 /// keyed by the same host+app identity as favourites, so a
 /// category follows the game on that PC only.
+///
+/// Audit R-01: the lock is a plain NSLock (non-recursive),
+/// so every entry point takes it exactly once and calls
+/// only the *Locked helpers below while holding it. The
+/// previous shape called names() (which locks) from inside
+/// the lock and deadlocked on first use.
 enum GPGameCategories {
     private static let namesKey = "GPGameCategoryNamesV1"
     private static let assignKey = "GPGameCategoryAssignmentsV1"
     private static let lock = NSLock()
 
-    static func names() -> [String] {
-        lock.lock(); defer { lock.unlock() }
-        let raw = UserDefaults.standard.stringArray(forKey: namesKey) ?? []
+    /// Caller must hold lock. Per-element decode (D-04):
+    /// one mistyped element must not void every category.
+    private static func namesLocked() -> [String] {
+        let raw = (UserDefaults.standard.array(forKey: namesKey)
+            ?? []).compactMap { $0 as? String }
         var seen = Set<String>(); var out: [String] = []
         for name in raw {
             let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1775,15 +1795,72 @@ enum GPGameCategories {
         return Array(out.prefix(50))
     }
 
-    private static func assignments() -> [String: [String]] {
-        (UserDefaults.standard.dictionary(forKey: assignKey) as? [String: [String]]) ?? [:]
+    static func names() -> [String] {
+        lock.lock(); defer { lock.unlock() }
+        return namesLocked()
+    }
+
+    /// Caller must hold lock. D-04: mistyped elements of
+    /// the stored array survive the rewrite verbatim.
+    private static func writeNamesLocked(_ names: [String]) {
+        GPPersistedValue.quarantineIfMalformed(
+            forKey: namesKey, expectingDictionary: false)
+        UserDefaults.standard.set(
+            names as [Any]
+                + GPPersistedValue.preservedNonStrings(forKey: namesKey),
+            forKey: namesKey)
+    }
+
+    /// Decoded assignments (string elements only).
+    /// Caller must hold lock.
+    private static func assignmentsLocked() -> [String: [String]] {
+        var decoded: [String: [String]] = [:]
+        for (key, value) in GPPersistedValue.rawDictionary(
+            forKey: assignKey) {
+            if let values = value as? [Any] {
+                decoded[key] = values.compactMap { $0 as? String }
+            }
+        }
+        return decoded
+    }
+
+    /// Caller must hold lock. Merges the decoded map into
+    /// the raw store: entries that do not parse, and
+    /// mistyped elements inside parsed entries, survive
+    /// verbatim (D-04). Keys the caller removed from the
+    /// decoded map are removed only when their stored
+    /// value was a parseable array.
+    private static func writeAssignmentsLocked(
+        _ assignments: [String: [String]]) {
+        GPPersistedValue.quarantineIfMalformed(
+            forKey: assignKey, expectingDictionary: true)
+        var raw = GPPersistedValue.rawDictionary(forKey: assignKey)
+        for (key, value) in raw where value is [Any] {
+            if assignments[key] == nil {
+                let preserved = ((value as? [Any]) ?? [])
+                    .filter { !($0 is String) }
+                if preserved.isEmpty {
+                    raw.removeValue(forKey: key)
+                } else {
+                    raw[key] = preserved
+                }
+            }
+        }
+        for (key, values) in assignments {
+            let preserved = ((raw[key] as? [Any]) ?? [])
+                .filter { !($0 is String) }
+            raw[key] = values as [Any] + preserved
+        }
+        UserDefaults.standard.set(raw, forKey: assignKey)
     }
 
     static func categories(host: TemporaryHost, app: TemporaryApp) -> [String] {
         let key = GPCatalog.appKey(host: host, app: app)
         lock.lock(); defer { lock.unlock() }
-        let valid = Set(names().map { $0.lowercased() })
-        return (assignments()[key] ?? []).filter { valid.contains($0.lowercased()) }
+        let valid = Set(namesLocked().map { $0.lowercased() })
+        return (assignmentsLocked()[key] ?? []).filter {
+            valid.contains($0.lowercased())
+        }
     }
 
     static func isIn(_ category: String, host: TemporaryHost, app: TemporaryApp) -> Bool {
@@ -1792,64 +1869,93 @@ enum GPGameCategories {
         }
     }
 
-    @discardableResult
-    static func create(_ raw: String) -> String? {
+    /// Caller must hold lock. Returns the stored spelling
+    /// of an existing category, or creates it (cap 50).
+    private static func createLocked(_ raw: String) -> String? {
         let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty, clean.count <= 40 else { return nil }
-        lock.lock(); defer { lock.unlock() }
-        var current = names()
+        var current = namesLocked()
         if let existing = current.first(where: {
-            $0.caseInsensitiveCompare(clean) == .orderedSame }) { return existing }
+            $0.caseInsensitiveCompare(clean) == .orderedSame }) {
+            return existing
+        }
         guard current.count < 50 else { return nil }
         current.append(clean)
-        UserDefaults.standard.set(current, forKey: namesKey)
+        writeNamesLocked(current)
         return clean
     }
 
-    static func rename(_ old: String, to raw: String) {
-        guard let clean = create(raw) else { return }
+    @discardableResult
+    static func create(_ raw: String) -> String? {
         lock.lock(); defer { lock.unlock() }
-        var current = names().filter {
-            $0.caseInsensitiveCompare(old) != .orderedSame }
-        if !current.contains(where: {
-            $0.caseInsensitiveCompare(clean) == .orderedSame }) {
-            current.append(clean)
+        return createLocked(raw)
+    }
+
+    static func rename(_ old: String, to raw: String) {
+        let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, clean.count <= 40 else { return }
+        lock.lock(); defer { lock.unlock() }
+        var current = namesLocked()
+        let hadOld = current.contains {
+            $0.caseInsensitiveCompare(old) == .orderedSame
         }
-        UserDefaults.standard.set(current, forKey: namesKey)
-        var map = assignments()
+        let existing = current.first {
+            $0.caseInsensitiveCompare(clean) == .orderedSame
+        }
+        // Renaming onto an existing category merges them;
+        // renaming to a new name keeps the count, so the
+        // 50 cap only blocks adding a category that was
+        // not there (old name absent, new name absent).
+        guard hadOld || existing != nil || current.count < 50
+        else { return }
+        let stored = existing ?? clean
+        current = current.filter {
+            $0.caseInsensitiveCompare(old) != .orderedSame
+        }
+        if !current.contains(where: {
+            $0.caseInsensitiveCompare(stored) == .orderedSame }) {
+            current.append(stored)
+        }
+        writeNamesLocked(current)
+        var map = assignmentsLocked()
         for (key, values) in map {
             var next = values.map {
-                $0.caseInsensitiveCompare(old) == .orderedSame ? clean : $0 }
+                $0.caseInsensitiveCompare(old) == .orderedSame
+                    ? stored : $0 }
             var seen = Set<String>()
             next = next.filter { seen.insert($0.lowercased()).inserted }
             map[key] = next
         }
-        UserDefaults.standard.set(map, forKey: assignKey)
+        writeAssignmentsLocked(map)
     }
 
     static func delete(_ name: String) {
         lock.lock(); defer { lock.unlock() }
-        UserDefaults.standard.set(
-            names().filter { $0.caseInsensitiveCompare(name) != .orderedSame },
-            forKey: namesKey)
-        var map = assignments()
+        writeNamesLocked(namesLocked().filter {
+            $0.caseInsensitiveCompare(name) != .orderedSame
+        })
+        var map = assignmentsLocked()
         for (key, values) in map {
             map[key] = values.filter {
                 $0.caseInsensitiveCompare(name) != .orderedSame }
         }
-        UserDefaults.standard.set(map, forKey: assignKey)
+        writeAssignmentsLocked(map)
     }
 
     static func set(_ category: String, included: Bool,
                     host: TemporaryHost, app: TemporaryApp) {
-        guard let clean = create(category) else { return }
         let key = GPCatalog.appKey(host: host, app: app)
         lock.lock(); defer { lock.unlock() }
-        var map = assignments()
+        guard let clean = createLocked(category) else { return }
+        var map = assignmentsLocked()
         var values = (map[key] ?? []).filter {
             $0.caseInsensitiveCompare(clean) != .orderedSame }
         if included { values.append(clean) }
-        if values.isEmpty { map.removeValue(forKey: key) } else { map[key] = values }
-        UserDefaults.standard.set(map, forKey: assignKey)
+        if values.isEmpty {
+            map.removeValue(forKey: key)
+        } else {
+            map[key] = values
+        }
+        writeAssignmentsLocked(map)
     }
 }

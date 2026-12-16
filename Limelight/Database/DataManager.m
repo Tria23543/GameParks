@@ -412,7 +412,7 @@ static NSInteger GPExactLegacyMatchScore(Host *record,
     return gpSaved;
 }
 
-- (void) updateHost:(TemporaryHost *)host {
+- (BOOL) updateHost:(TemporaryHost *)host {
     // Review-11 B-L2: a nil/empty UUID is unmatchable — there
     // is no record this host could be identified with, and
     // persisting it created a fresh duplicate record on every
@@ -420,8 +420,9 @@ static NSInteger GPExactLegacyMatchScore(Host *record,
     // into one record (empty matched empty). Don't persist.
     if (host.uuid.length == 0) {
         Log(LOG_W, @"DataManager: not persisting host with no UUID: %@", host.name);
-        return;
+        return NO; // D-06: not persisted is a failure
     }
+    __block BOOL gpSaved = NO;
     [_managedObjectContext performBlockAndWait:^{
         NSArray *hostRecords = [self fetchRecords:@"Host"];
         if (hostRecords == nil) {
@@ -564,11 +565,13 @@ static NSInteger GPExactLegacyMatchScore(Host *record,
         // Push changes from the temp host to the persistent one
         [host propagateChangesToParent:parent];
 
-        [self saveData];
+        gpSaved = [self saveData]; // D-06
     }];
+    return gpSaved;
 }
 
-- (void) updateAppsForExistingHost:(TemporaryHost *)host {
+- (BOOL) updateAppsForExistingHost:(TemporaryHost *)host {
+    __block BOOL gpSaved = NO;
     [_managedObjectContext performBlockAndWait:^{
         NSArray *hostRecords = [self fetchRecords:@"Host"];
         NSArray *appRecords = [self fetchRecords:@"App"];
@@ -589,8 +592,10 @@ static NSInteger GPExactLegacyMatchScore(Host *record,
         if (host.appList.count == 0 && parent.appList.count > 0) {
             Log(LOG_W, @"DataManager: empty app list for %@; keeping %lu stored apps",
                 host.name, (unsigned long)parent.appList.count);
+            gpSaved = YES; // deliberate no-op, not a failure
             return;
         }
+        gpSaved = YES; // cleared below if any part fails
         // Adopting a legacy record here too: assign the
         // known UUID so its apps match by host UUID below
         // instead of duplicating beside the legacy ones.
@@ -605,7 +610,8 @@ static NSInteger GPExactLegacyMatchScore(Host *record,
             if (parentApp == nil) {
                 NSEntityDescription* entity = [NSEntityDescription entityForName:@"App" inManagedObjectContext:self->_managedObjectContext];
                 if (entity == nil) {
-                    continue; // Review-11 B-M1: no store
+                    gpSaved = NO; // Review-11 B-M1: no store
+                    continue;
                 }
                 parentApp = [[App alloc] initWithEntity:entity insertIntoManagedObjectContext:self->_managedObjectContext];
             }
@@ -635,9 +641,10 @@ static NSInteger GPExactLegacyMatchScore(Host *record,
         (void)keptIds;
 
         parent.appList = applist;
-        
-        [self saveData];
+
+        gpSaved = [self saveData] && gpSaved; // D-06
     }];
+    return gpSaved;
 }
 
 - (TemporarySettings*) getSettings {
@@ -682,12 +689,17 @@ static NSInteger GPExactLegacyMatchScore(Host *record,
     }
 }
 
-- (void) removeApp:(TemporaryApp*)app {
+- (BOOL) removeApp:(TemporaryApp*)app {
+    __block BOOL gpSaved = NO;
     [_managedObjectContext performBlockAndWait:^{
+        NSArray *records = [self fetchRecords:@"App"];
+        if (records == nil) {
+            return; // D-06: fetch failed — delete nothing
+        }
         // Review-13 B-L5: delete EVERY matching record — a
         // duplicate left behind resurrects the removed app.
         BOOL deleted = NO;
-        for (App* record in [self fetchRecords:@"App"] ?: @[]) {
+        for (App* record in records) {
             if (app.id.length > 0 && app.host.uuid.length > 0
                 && [record.id isEqualToString:app.id]
                 && [record.host.uuid isEqualToString:app.host.uuid]) {
@@ -695,13 +707,14 @@ static NSInteger GPExactLegacyMatchScore(Host *record,
                 deleted = YES;
             }
         }
-        if (deleted) {
-            [self saveData];
-        }
+        // Already absent is success (goal state holds).
+        gpSaved = deleted ? [self saveData] : YES;
     }];
+    return gpSaved;
 }
 
-- (void) removeHost:(TemporaryHost*)host {
+- (BOOL) removeHost:(TemporaryHost*)host {
+    __block BOOL gpSaved = NO;
     [_managedObjectContext performBlockAndWait:^{
         NSArray *records = [self fetchRecords:@"Host"];
         if (records == nil) {
@@ -739,10 +752,9 @@ static NSInteger GPExactLegacyMatchScore(Host *record,
                 deleted = YES;
             }
         }
-        if (deleted) {
-            [self saveData];
-        }
+        gpSaved = deleted ? [self saveData] : YES;
     }];
+    return gpSaved;
 }
 
 - (BOOL) saveData { // Review-14 B-F7: success is reportable
@@ -758,11 +770,19 @@ static NSInteger GPExactLegacyMatchScore(Host *record,
     return ok;
 }
 
-- (NSArray*) getHosts {
+- (NSArray* _Nullable) getHosts {
     __block NSMutableArray *tempHosts = [[NSMutableArray alloc] init];
+    __block BOOL fetchFailed = NO;
 
     [_managedObjectContext performBlockAndWait:^{
         NSArray *hosts = [self fetchRecords:@"Host"];
+        if (hosts == nil) {
+            // D-06: a failed fetch is "unknown", not
+            // "no hosts" — seeding/launch must not read
+            // it as a fresh install.
+            fetchFailed = YES;
+            return;
+        }
         // Stored duplicate host records (same UUID) showed
         // as two PCs. Keep the BEST record (cert/paired/
         // apps/MAC), merge the others into it, then delete
@@ -852,12 +872,12 @@ static NSInteger GPExactLegacyMatchScore(Host *record,
             }
             [tempHosts addObject:[[TemporaryHost alloc] initFromHost:host]];
         }
-        if (storeChanged) {
-            [self saveData];
+        if (storeChanged && ![self saveData]) {
+            Log(LOG_E, @"DataManager: getHosts duplicate-merge save failed");
         }
     }];
 
-    return tempHosts;
+    return fetchFailed ? nil : tempHosts;
 }
 
 // Only call from within performBlockAndWait!!!

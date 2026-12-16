@@ -651,11 +651,13 @@ final class GPLibraryViewController: GPBaseViewController {
             let isFavourite = GPCatalog.isFavourite(host: host, app: app)
             // v2.60 group C: per-game settings badge.
             let perGame = GPPerGameSettings.override(host: host, app: app)
+            let gameCategories = GPGameCategories.categories(
+                host: host, app: app)
             let subtitleParts = [
                 isFavourite ? "★ Pinned on Home" : nil,
                 perGame.map { "Per-game: \($0.summary)" },
-                GPGameCategories.categories(host: host, app: app).isEmpty
-                    ? nil : GPGameCategories.categories(host: host, app: app).joined(separator: ", "),
+                gameCategories.isEmpty
+                    ? nil : gameCategories.joined(separator: ", "),
                 info.sourceTag,
             ].compactMap { $0 }
             let subtitle = subtitleParts.isEmpty

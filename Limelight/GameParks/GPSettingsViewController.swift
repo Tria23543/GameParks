@@ -444,8 +444,14 @@ enum GPSettingsStore {
 ///
 /// Seeding/migrations are untouched: this only reads and
 /// writes through GPSettingsStore.save and the device
-/// preferences, exactly like the Settings screens, and
-/// only at an explicit host switch.
+/// preferences, exactly like the Settings screens.
+/// Audit R-03/D-02: the switch hook is centralised in
+/// GPSessionController's selection path (every route that
+/// changes the effective host — explicit taps, fallback
+/// activation, launch restore, removal replacement,
+/// pairing, shortcut, add-by-address — goes through it),
+/// so the active profile can no longer diverge from the
+/// selected host.
 enum GPHostProfiles {
     private static let storeKey = "GPHostProfilesV1"
     private static let activeKeyKey = "GPHostProfileActiveKeyV1"
@@ -457,9 +463,45 @@ enum GPHostProfiles {
         return (key?.isEmpty ?? true) ? nil : key
     }
 
-    private static func store() -> [String: [String: Double]] {
-        UserDefaults.standard.dictionary(forKey: storeKey)
-            as? [String: [String: Double]] ?? [:]
+    /// D-04: per-entry/per-field decode, and writers
+    /// merge into the raw store — one mistyped bundle or
+    /// field must not void and then overwrite every PC's
+    /// profile.
+    private static func rawStore() -> [String: Any] {
+        GPPersistedValue.rawDictionary(forKey: storeKey)
+    }
+
+    private static func decoded(
+        _ raw: [String: Any]) -> [String: [String: Double]] {
+        var result: [String: [String: Double]] = [:]
+        for (key, value) in raw {
+            guard let fields = value as? [String: Any] else { continue }
+            var bundle: [String: Double] = [:]
+            for (field, fieldValue) in fields {
+                if let parsed = GPPersistedValue.number(fieldValue) {
+                    bundle[field] = parsed
+                }
+            }
+            result[key] = bundle
+        }
+        return result
+    }
+
+    private static func writeRawStore(_ raw: [String: Any]) {
+        GPPersistedValue.quarantineIfMalformed(
+            forKey: storeKey, expectingDictionary: true)
+        UserDefaults.standard.set(raw, forKey: storeKey)
+    }
+
+    /// Merge a bundle into a raw entry, preserving any
+    /// unknown/mistyped fields already stored there.
+    private static func mergedRawEntry(
+        _ existing: Any?, bundle: [String: Double]) -> [String: Any] {
+        var entry = (existing as? [String: Any]) ?? [:]
+        for (field, value) in bundle {
+            entry[field] = value
+        }
+        return entry
     }
 
     /// The current globals as a bundle. Falls back to the
@@ -520,21 +562,27 @@ enum GPHostProfiles {
         return true
     }
 
-    /// The explicit-switch hook (Home/Settings host
-    /// switcher, Manage row, Settings host row). `previous`
-    /// is the host selected before the switch, when known:
-    /// on the first switch ever, the current globals are
-    /// that host's settings and are snapshotted to it
-    /// before the new host's bundle is applied or seeded.
+    /// The one switch hook, called from
+    /// GPSessionController's selection path for every
+    /// route that changes (or re-affirms) the effective
+    /// host. `previous` is the host selected before the
+    /// change, when known: on the first switch ever, the
+    /// current globals are that host's settings and are
+    /// snapshotted to it before the new host's bundle is
+    /// applied or seeded. Re-affirming the same host
+    /// reconciles a diverged active profile (launch
+    /// restore after a pre-fix divergence) and otherwise
+    /// changes nothing.
     static func switchTo(host: TemporaryHost, previous: TemporaryHost?) {
         // No settings record (the A-18 state): the globals
         // cannot be read or written, so snapshotting or
         // seeding now would overwrite a real bundle with
         // shipped defaults. Leave profiles untouched; the
-        // next explicit switch retries.
+        // next selection/activation retries.
         guard GPSettingsStore.current() != nil else { return }
         let newKey = gpHostProfileKey(host)
-        var all = store()
+        var raw = rawStore()
+        let all = decoded(raw)
         let active = activeProfileKey
 
         // Snapshot the globals into the profile they
@@ -543,34 +591,46 @@ enum GPHostProfiles {
         let snapshotKey = active
             ?? previous.map { gpHostProfileKey($0) }
         if let snapshotKey = snapshotKey, snapshotKey != newKey {
-            all[snapshotKey] = currentBundle()
+            raw[snapshotKey] = mergedRawEntry(
+                raw[snapshotKey], bundle: currentBundle())
         }
 
-        if active == newKey, all[newKey] != nil {
+        let knownFields: Set<String> = [
+            "width", "height", "fps", "bitrateKbps", "layout",
+            "touchAbsolute", "opacity", "size", "optimize"]
+        func usable(_ bundle: [String: Double]?) -> [String: Double]? {
+            guard let bundle = bundle,
+                  !knownFields.isDisjoint(with: bundle.keys)
+            else { return nil }
+            return bundle
+        }
+
+        if active == newKey, usable(all[newKey]) != nil {
             // Already on this host's profile; the snapshot
             // above (skipped for the same key) and the
-            // globals already agree.
-            UserDefaults.standard.set(all, forKey: storeKey)
+            // globals already agree. No write: this runs
+            // on every activation re-affirming the host.
             return
         }
 
         // Claim a profile stored under a UUID-less alias
         // form (the host gained a UUID since), migrating
-        // it onto the current key.
-        var bundle = all[newKey]
+        // the raw entry onto the current key.
+        var bundle = usable(all[newKey])
         if bundle == nil {
             for alias in gpHostProfileAliasKeys(host) where alias != newKey {
-                if let found = all[alias] {
+                if let found = usable(all[alias]) {
                     bundle = found
-                    all.removeValue(forKey: alias)
+                    raw[newKey] = raw[alias]
+                    raw.removeValue(forKey: alias)
                     break
                 }
             }
         }
 
         if let bundle = bundle {
-            all[newKey] = bundle
-            UserDefaults.standard.set(all, forKey: storeKey)
+            raw[newKey] = mergedRawEntry(raw[newKey], bundle: bundle)
+            writeRawStore(raw)
             // Only mark the profile active once its bundle
             // actually landed; a missing settings record
             // keeps the old active key so the next switch
@@ -582,10 +642,33 @@ enum GPHostProfiles {
         } else {
             // First switch to this host: seed from the
             // current globals, change nothing.
-            all[newKey] = currentBundle()
-            UserDefaults.standard.set(all, forKey: storeKey)
+            raw[newKey] = mergedRawEntry(
+                raw[newKey], bundle: currentBundle())
+            writeRawStore(raw)
             UserDefaults.standard.set(newKey, forKey: activeKeyKey)
         }
+    }
+
+    /// Audit D-02: the active profile's host is being
+    /// removed. Snapshot the globals into its bundle
+    /// (they are its settings), then clear the active
+    /// key so a later switch cannot snapshot another
+    /// PC's globals into the removed PC's profile. The
+    /// bundle itself is kept, like the other per-host
+    /// state, so re-adding the PC restores it.
+    static func snapshotAndClearActiveIfRemoved(
+        host: TemporaryHost) {
+        guard let active = activeProfileKey,
+              active == gpHostProfileKey(host)
+                || gpHostProfileAliasKeys(host).contains(active)
+        else { return }
+        if GPSettingsStore.current() != nil {
+            var raw = rawStore()
+            raw[active] = mergedRawEntry(
+                raw[active], bundle: currentBundle())
+            writeRawStore(raw)
+        }
+        UserDefaults.standard.removeObject(forKey: activeKeyKey)
     }
 
     /// Settings note: which PC's profile the globals hold.
@@ -689,6 +772,37 @@ final class GPGroupCBridge: NSObject {
         UserDefaults.standard.set(
             layout, forKey: GPPerGameSettings.activeLayoutKey)
         return true
+    }
+
+    /// Audit R-03/D-02: the centralised host-profile
+    /// switch, called by GPSessionController whenever the
+    /// effective selected host changes or is re-affirmed
+    /// (explicit selection, fallback activation, launch
+    /// restore, removal replacement, add-by-address).
+    /// Synchronous on the main queue: the bundle must be
+    /// applied before any stream config is built from the
+    /// globals, and GPSettingsStore posts UI notifications.
+    @objc static func switchHostProfile(host: TemporaryHost,
+                                        previous: TemporaryHost?) {
+        if Thread.isMainThread {
+            GPHostProfiles.switchTo(host: host, previous: previous)
+        } else {
+            DispatchQueue.main.sync {
+                GPHostProfiles.switchTo(host: host, previous: previous)
+            }
+        }
+    }
+
+    /// Audit D-02: snapshot + clear the active profile
+    /// when its host is removed (see GPHostProfiles).
+    @objc static func hostProfileHostRemoved(host: TemporaryHost) {
+        if Thread.isMainThread {
+            GPHostProfiles.snapshotAndClearActiveIfRemoved(host: host)
+        } else {
+            DispatchQueue.main.sync {
+                GPHostProfiles.snapshotAndClearActiveIfRemoved(host: host)
+            }
+        }
     }
 
     @objc static func isPowerCommandName(_ name: String) -> Bool {
@@ -1466,9 +1580,9 @@ final class GPSettingsViewController: GPBaseViewController,
             performContentRebuild()
             return
         }
-        let previous = GPSessionController.shared().selectedHost
+        // Audit R-03: selectHost: switches the settings
+        // profile centrally.
         GPSessionController.shared().selectHost(host)
-        GPHostProfiles.switchTo(host: host, previous: previous)
         gpPushOnce(GPHostViewController(host: host)) // Review-13 B-L10
     }
 
@@ -2565,13 +2679,26 @@ final class GPStreamPanelViewController: UIViewController {
                 || stagedBitrateKbps != savedBitrateKbps else { return }
         applyInFlight = true
         applyButton?.isEnabled = false
+        // Audit R-04: write only the fields that actually
+        // changed against the running baseline. Passing
+        // every staged value pinned the unchanged
+        // resolution/FPS/bitrate (which may have come from
+        // the globals) into a per-game override, cutting
+        // the game off from later global changes.
+        let resolutionChanged = stagedWidth != savedWidth
+            || stagedHeight != savedHeight
         // v2.60 group C: a per-game override absorbs the
         // change; the globals are written only when this
         // game has no override, exactly as before.
         let saved = GPPerGameSettings.updateActiveStreamOverride(
-                width: stagedWidth, height: stagedHeight,
-                fps: stagedFps,
-                bitrateKbps: stagedBitrateKbps)
+                width: resolutionChanged ? stagedWidth : nil,
+                height: resolutionChanged ? stagedHeight : nil,
+                fps: stagedFps != savedFps ? stagedFps : nil,
+                bitrateKbps: stagedBitrateKbps != savedBitrateKbps
+                    ? stagedBitrateKbps : nil)
+            // The global save still writes every staged
+            // value: staged starts at the store, and Apply
+            // is how a store/running difference is settled.
             || GPSettingsStore.save(width: stagedWidth, height: stagedHeight,
                                     fps: stagedFps,
                                     bitrateKbps: stagedBitrateKbps)

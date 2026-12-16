@@ -12,6 +12,105 @@
 import UIKit
 import Darwin // Review-14 B-F8 inet_pton
 
+// MARK: - Tolerant persisted-value decoding (audit D-04/D-05)
+
+/// UserDefaults is not a trusted store: an older build, a
+/// defaults restore or manual editing can leave one entry
+/// of a store mistyped. The stores below therefore decode
+/// per entry/per field (NSNumber and numeric-string forms
+/// both count) instead of one all-or-nothing cast that
+/// read the whole store as empty and let the next save
+/// overwrite every good entry. Writers merge into the raw
+/// stored container so entries they cannot parse survive
+/// verbatim; a top-level value of the wrong container type
+/// is quarantined to a backup key before any overwrite.
+enum GPPersistedValue {
+    static func isBool(_ value: Any?) -> Bool {
+        // A Bool in a plist/defaults store is an NSNumber
+        // with objCType "c"; stored integers are wider
+        // types, so this distinguishes true/false from 1/0.
+        guard let number = value as? NSNumber else { return false }
+        return String(cString: number.objCType) == "c"
+    }
+
+    /// A finite number from an NSNumber (never a Bool) or
+    /// a numeric string; nil for anything else.
+    static func number(_ value: Any?) -> Double? {
+        if let text = value as? String {
+            let trimmed = text.trimmingCharacters(
+                in: .whitespacesAndNewlines)
+            guard let parsed = Double(trimmed), parsed.isFinite
+            else { return nil }
+            return parsed
+        }
+        guard let number = value as? NSNumber, !isBool(value)
+        else { return nil }
+        let parsed = number.doubleValue
+        return parsed.isFinite ? parsed : nil
+    }
+
+    /// An exact integer (60 and 60.0 count, 60.5 does not).
+    static func int(_ value: Any?) -> Int? {
+        guard let parsed = number(value),
+              parsed.rounded() == parsed,
+              parsed >= Double(Int.min), parsed <= Double(Int.max)
+        else { return nil }
+        return Int(parsed)
+    }
+
+    /// A Bool, or an NSNumber 0/1 (the form a Bool takes
+    /// after a defaults round trip in some stores).
+    static func bool(_ value: Any?) -> Bool? {
+        if isBool(value), let number = value as? NSNumber {
+            return number.boolValue
+        }
+        guard let parsed = int(value), parsed == 0 || parsed == 1
+        else { return nil }
+        return parsed == 1
+    }
+
+    /// The raw stored dictionary, or [:] when absent or
+    /// not a dictionary (writers quarantine that case
+    /// before overwriting — see quarantineIfMalformed).
+    static func rawDictionary(forKey key: String) -> [String: Any] {
+        UserDefaults.standard.dictionary(forKey: key) ?? [:]
+    }
+
+    /// Elements of a stored array that are not strings —
+    /// preserved verbatim by writers of string-array
+    /// stores instead of being dropped on the next save.
+    static func preservedNonStrings(forKey key: String) -> [Any] {
+        guard let raw = UserDefaults.standard.array(forKey: key)
+        else { return [] }
+        return raw.filter { !($0 is String) }
+    }
+
+    /// Before a writer overwrites a store whose top-level
+    /// value is present but the wrong container type, copy
+    /// it to "<key>.malformedBackup" (first free suffix)
+    /// so the original bytes survive for recovery.
+    static func quarantineIfMalformed(forKey key: String,
+                                      expectingDictionary: Bool) {
+        let defaults = UserDefaults.standard
+        guard let existing = defaults.object(forKey: key) else { return }
+        let wellFormed = expectingDictionary
+            ? existing is [String: Any]
+            : existing is [Any]
+        guard !wellFormed else { return }
+        var backupKey = key + ".malformedBackup"
+        var suffix = 2
+        while defaults.object(forKey: backupKey) != nil, suffix <= 10 {
+            backupKey = key + ".malformedBackup.\(suffix)"
+            suffix += 1
+        }
+        if defaults.object(forKey: backupKey) == nil {
+            defaults.set(existing, forKey: backupKey)
+            NSLog("GameParks: quarantined malformed defaults "
+                + "value for %@ to %@", key, backupKey)
+        }
+    }
+}
+
 // MARK: - Display names (Round-31)
 
 extension TemporaryHost {
@@ -1778,7 +1877,12 @@ enum GPAppPrefs {
 
     private static func shownHiddenKeys() -> [String] {
         if let cached = shownHiddenCache { return cached }
-        let keys = UserDefaults.standard.stringArray(forKey: shownHiddenKey) ?? []
+        // D-04: per-element decode — stringArray(forKey:)
+        // returns nil for the whole array when one element
+        // is mistyped, and the next toggle then overwrote
+        // every shown-hidden key.
+        let keys = (UserDefaults.standard.array(forKey: shownHiddenKey)
+            ?? []).compactMap { $0 as? String }
         shownHiddenCache = keys
         shownHiddenMatchCache = Set(keys + keys.map(canonicalAppKey))
         return keys
@@ -1786,8 +1890,15 @@ enum GPAppPrefs {
 
     private static func classicOverrides() -> [String: Bool] {
         if let cached = classicOverrideCache { return cached }
-        let overrides = UserDefaults.standard.dictionary(forKey: classicOverrideKey)
-            as? [String: Bool] ?? [:]
+        // D-04: per-entry decode; one mistyped entry must
+        // not void (and then overwrite) every override.
+        var overrides: [String: Bool] = [:]
+        for (key, value) in GPPersistedValue.rawDictionary(
+            forKey: classicOverrideKey) {
+            if let parsed = GPPersistedValue.bool(value) {
+                overrides[key] = parsed
+            }
+        }
         classicOverrideCache = overrides
         rebuildClassicCanonicalCache(overrides)
         return overrides
@@ -2000,7 +2111,14 @@ enum GPAppPrefs {
         keys = Array(keys.suffix(500))
         shownHiddenCache = keys
         shownHiddenMatchCache = Set(keys + keys.map(canonicalAppKey))
-        UserDefaults.standard.set(keys, forKey: shownHiddenKey)
+        // D-04: preserve mistyped elements verbatim.
+        GPPersistedValue.quarantineIfMalformed(
+            forKey: shownHiddenKey, expectingDictionary: false)
+        UserDefaults.standard.set(
+            keys as [Any]
+                + GPPersistedValue.preservedNonStrings(
+                    forKey: shownHiddenKey),
+            forKey: shownHiddenKey)
     }
 
     /// Every app the screens should render: Sunshine-visible
@@ -2074,7 +2192,22 @@ enum GPAppPrefs {
         }
         classicOverrideCache = overrides
         rebuildClassicCanonicalCache(overrides)
-        UserDefaults.standard.set(overrides, forKey: classicOverrideKey)
+        // D-04: merge into the raw store so mistyped
+        // entries survive; only alias forms of this game
+        // and cap-evicted decoded entries are removed.
+        GPPersistedValue.quarantineIfMalformed(
+            forKey: classicOverrideKey, expectingDictionary: true)
+        var raw = GPPersistedValue.rawDictionary(
+            forKey: classicOverrideKey)
+        raw = raw.filter {
+            !Self.matchesAlias($0.key, aliases: aliases)
+                && (overrides[$0.key] != nil
+                    || GPPersistedValue.bool($0.value) == nil)
+        }
+        for (otherKey, value) in overrides {
+            raw[otherKey] = value
+        }
+        UserDefaults.standard.set(raw, forKey: classicOverrideKey)
     }
 }
 
@@ -2185,9 +2318,29 @@ enum GPPerGameSettings {
                                  "lb", "lt", "rb", "rt",
                                  "back", "start", "l3", "r3"]
 
+    /// D-04: per-entry/per-field decode. The old
+    /// all-or-nothing cast read the whole store as empty
+    /// when one entry held e.g. a Double or a string, and
+    /// the next save overwrote every game's override.
+    /// Writers merge into rawStore() so entries/fields
+    /// that do not parse survive verbatim.
+    private static func rawStore() -> [String: Any] {
+        GPPersistedValue.rawDictionary(forKey: storeKey)
+    }
+
     private static func store() -> [String: [String: Int]] {
-        UserDefaults.standard.dictionary(forKey: storeKey)
-            as? [String: [String: Int]] ?? [:]
+        var decoded: [String: [String: Int]] = [:]
+        for (key, value) in rawStore() {
+            guard let fields = value as? [String: Any] else { continue }
+            var entry: [String: Int] = [:]
+            for (field, fieldValue) in fields {
+                if let parsed = GPPersistedValue.int(fieldValue) {
+                    entry[field] = parsed
+                }
+            }
+            decoded[key] = entry
+        }
+        return decoded
     }
 
     private static func positionsStore() -> [String: Any] {
@@ -2212,15 +2365,15 @@ enum GPPerGameSettings {
             for (group, rawPair) in groups
             where positionGroups.contains(group) {
                 guard let pair = rawPair as? [Any], pair.count == 2,
-                      let dx = (pair[0] as? NSNumber)?.doubleValue,
-                      let dy = (pair[1] as? NSNumber)?.doubleValue,
-                      dx.isFinite, dy.isFinite
+                      let dx = GPPersistedValue.number(pair[0]),
+                      let dy = GPPersistedValue.number(pair[1])
                 else { continue }
-                let clampedX = min(max(dx, -0.6), 0.6)
-                let clampedY = min(max(dy, -0.6), 0.6)
-                if abs(clampedX) > 0.0005 || abs(clampedY) > 0.0005 {
-                    cleaned[group] = [clampedX, clampedY]
-                }
+                // An explicit [0, 0] is meaningful in a
+                // per-game bucket (audit R-02): it pins the
+                // group to its shipped spot against a moved
+                // global position, so it is kept, not dropped.
+                cleaned[group] = [min(max(dx, -0.6), 0.6),
+                                  min(max(dy, -0.6), 0.6)]
             }
             if !cleaned.isEmpty { result[bucket] = cleaned }
         }
@@ -2282,14 +2435,23 @@ enum GPPerGameSettings {
         let all = store()
         var value = GPPerGameOverride()
         if !all.isEmpty {
+            // An entry that validates empty (mistyped or
+            // out-of-range fields, D-04) must not shadow a
+            // valid entry under another alias form.
             for alias in aliases {
                 if let raw = all[alias] {
-                    value = validated(raw)
-                    break
+                    let candidate = validated(raw)
+                    if !candidate.isEmpty {
+                        value = candidate
+                        break
+                    }
                 }
                 if let raw = all[GPAppPrefs.canonicalAppKey(alias)] {
-                    value = validated(raw)
-                    break
+                    let candidate = validated(raw)
+                    if !candidate.isEmpty {
+                        value = candidate
+                        break
+                    }
                 }
             }
         }
@@ -2344,16 +2506,23 @@ enum GPPerGameSettings {
         }
         if let positions = validatedPositions(override.positions) {
             allPositions[key] = positions
-            if allPositions.count > 500 {
-                var kept: [String: Any] = [key: positions]
-                for (otherKey, value) in allPositions
-                where otherKey != key {
-                    if kept.count >= 500 { break }
-                    kept[otherKey] = value
+            // Cap parseable entries only (D-04): a mistyped
+            // entry is preserved, never cap-evicted.
+            var parseable = allPositions.filter {
+                validatedPositions($0.value) != nil
+            }.count
+            if parseable > 500 {
+                for otherKey in Array(allPositions.keys)
+                where otherKey != key && parseable > 500 {
+                    if validatedPositions(allPositions[otherKey]) != nil {
+                        allPositions.removeValue(forKey: otherKey)
+                        parseable -= 1
+                    }
                 }
-                allPositions = kept
             }
         }
+        GPPersistedValue.quarantineIfMalformed(
+            forKey: positionsStoreKey, expectingDictionary: true)
         UserDefaults.standard.set(allPositions,
                                   forKey: positionsStoreKey)
         // Bounded like the other per-app stores, pinning
@@ -2367,7 +2536,46 @@ enum GPPerGameSettings {
             }
             all = kept
         }
-        UserDefaults.standard.set(all, forKey: storeKey)
+        // D-04: merge into the raw store. Mistyped entries
+        // and unknown fields of this game's entry survive;
+        // alias forms, cap-evicted decoded entries and
+        // known fields the user cleared do not.
+        GPPersistedValue.quarantineIfMalformed(
+            forKey: storeKey, expectingDictionary: true)
+        var rawAll = rawStore()
+        rawAll = rawAll.filter { storedKey, value in
+            !aliases.contains(storedKey)
+                && !aliases.contains(
+                    GPAppPrefs.canonicalAppKey(storedKey))
+                && (all[storedKey] != nil
+                    || !(value is [String: Any]))
+        }
+        for (otherKey, entry) in all where otherKey != key {
+            var merged = (rawAll[otherKey] as? [String: Any]) ?? [:]
+            for (field, fieldValue) in entry {
+                merged[field] = fieldValue
+            }
+            rawAll[otherKey] = merged
+        }
+        if let entry = all[key] {
+            // This game's entry: known fields are replaced
+            // wholesale (a cleared field stays cleared),
+            // unknown fields are preserved.
+            var merged: [String: Any] = [:]
+            let knownFields: Set<String> = [
+                "width", "height", "fps", "bitrateKbps",
+                "layout", "opacityPercent", "sizePercent"]
+            for (field, fieldValue)
+            in (rawStore()[key] as? [String: Any]) ?? [:]
+            where !knownFields.contains(field) {
+                merged[field] = fieldValue
+            }
+            for (field, fieldValue) in entry {
+                merged[field] = fieldValue
+            }
+            rawAll[key] = merged
+        }
+        UserDefaults.standard.set(rawAll, forKey: storeKey)
     }
 
     static func clear(host: TemporaryHost, app: TemporaryApp) {
@@ -2388,7 +2596,7 @@ enum GPPerGameSettings {
         guard let key = UserDefaults.standard
                 .string(forKey: activeAppKeyKey), !key.isEmpty
         else { return false }
-        var all = store()
+        let all = store()
         var value = all[key].map { validated($0) }
             ?? GPPerGameOverride()
         // Safe-B: a positions-only game is still a per-game
@@ -2433,12 +2641,21 @@ enum GPPerGameSettings {
         if let size = value.sizePercent {
             updated["sizePercent"] = size
         }
-        if updated.isEmpty {
-            all.removeValue(forKey: key)
-        } else {
-            all[key] = updated
+        // D-04: merge into the raw store — other games'
+        // entries (mistyped included) and this entry's
+        // unknown/mistyped fields survive a panel edit.
+        // An empty update (positions-only game, nothing
+        // absorbed) writes nothing at all.
+        guard !updated.isEmpty else { return true }
+        GPPersistedValue.quarantineIfMalformed(
+            forKey: storeKey, expectingDictionary: true)
+        var rawAll = rawStore()
+        var merged = (rawAll[key] as? [String: Any]) ?? [:]
+        for (field, fieldValue) in updated {
+            merged[field] = fieldValue
         }
-        UserDefaults.standard.set(all, forKey: storeKey)
+        rawAll[key] = merged
+        UserDefaults.standard.set(rawAll, forKey: storeKey)
         return true
     }
 

@@ -32,6 +32,11 @@ static NSString *GPCleanCapped(NSString *raw, NSUInteger cap) {
     NSMutableSet* _appList;
     // Review-11 B-L9: ids already seen in this response.
     NSMutableSet* _seenAppIds;
+    BOOL _appListComplete;
+}
+
+- (BOOL)appListComplete {
+    return _appListComplete;
 }
 @synthesize data, statusCode, statusMessage;
 
@@ -45,6 +50,7 @@ static const char* TAG_APP_INSTALL_PATH = "AppInstallPath";
     self.data = xml;
     _appList = [[NSMutableSet alloc] init];
     _seenAppIds = [[NSMutableSet alloc] init]; // Review-11 B-L9
+    _appListComplete = NO; // D-01: proven complete below
     [self parseData];
 }
 
@@ -57,7 +63,7 @@ static const char* TAG_APP_INSTALL_PATH = "AppInstallPath";
         : NULL;
     if (docPtr == NULL) {
         Log(LOG_W, @"An error occured trying to parse xml.");
-        return;
+        return; // appListComplete stays NO
     }
     
     xmlNodePtr node = xmlDocGetRootElement(docPtr);
@@ -101,8 +107,20 @@ static const char* TAG_APP_INSTALL_PATH = "AppInstallPath";
     // unbounded child elements) in a 16 MB body. Examine at
     // most 4096 root nodes and 64 children per App.
     NSUInteger examinedNodes = 0;
+    BOOL complete = YES;
     while (node != NULL) {
-        if (_appList.count >= 1000 || examinedNodes >= 4096) break;
+        if (_appList.count >= 1000 || examinedNodes >= 4096) {
+            // D-01: caps reached — the list is partial if
+            // any App element remains unexamined.
+            for (xmlNodePtr rest = node; rest != NULL; rest = rest->next) {
+                if (rest->type == XML_ELEMENT_NODE
+                    && !xmlStrcmp(rest->name, (xmlChar*)TAG_APP)) {
+                    complete = NO;
+                    break;
+                }
+            }
+            break;
+        }
         examinedNodes++;
         if (node->type == XML_ELEMENT_NODE
             && !xmlStrcmp(node->name, (xmlChar*)TAG_APP)) {
@@ -119,7 +137,12 @@ static const char* TAG_APP_INSTALL_PATH = "AppInstallPath";
             BOOL seenTitle = NO, seenId = NO, seenHdr = NO, seenPath = NO;
             NSUInteger examinedAppNodes = 0;
             while (appInfoNode != NULL) {
-                if (examinedAppNodes >= 64) break;
+                if (examinedAppNodes >= 64) {
+                    // D-01: unexamined children may carry
+                    // the id/title — treat as partial.
+                    complete = NO;
+                    break;
+                }
                 examinedAppNodes++;
                 if (appInfoNode->type != XML_ELEMENT_NODE) {
                     appInfoNode = appInfoNode->next;
@@ -179,6 +202,14 @@ static const char* TAG_APP_INSTALL_PATH = "AppInstallPath";
             // strict check, install path cleaned/capped safely.
             NSString *canonicalId = idOk ? [@(parsedId) stringValue] : nil;
             NSString *cleanName = GPCleanCapped(appName, 256);
+            if (!(idOk && cleanName.length > 0)) {
+                // D-01: an App element dropped as invalid
+                // may be a stored app (e.g. blank title) —
+                // the list must not delete it by absence.
+                // (A duplicate id is not partial: the id
+                // is present via the first entry.)
+                complete = NO;
+            }
             if (idOk && cleanName.length > 0
                 && ![_seenAppIds containsObject:canonicalId]) {
                 [_seenAppIds addObject:canonicalId];
@@ -194,7 +225,8 @@ static const char* TAG_APP_INSTALL_PATH = "AppInstallPath";
         }
         node = node->next;
     }
-    
+    _appListComplete = complete;
+
     xmlFreeDoc(docPtr);
     
 #ifdef ENABLE_APP_STORE_RESTRICTIONS

@@ -324,15 +324,27 @@ static NSString* DB_NAME = @"Limelight_iOS.sqlite";
         NSError *error = nil;
         if ([coordinator addPersistentStoreWithType:storeType configuration:nil URL:[self getStoreURL] options:options error:&error]) {
             _persistentStoreCoordinator = coordinator;
+            if (attempt > 0) {
+                // Fresh store is live after a quarantine:
+                // keep the two newest quarantined copies
+                // for recovery, prune older ones (D-03).
+                [self gpPruneQuarantinedDatabasesKeeping:2];
+            }
             return _persistentStoreCoordinator;
         }
 
         Log(LOG_E, @"Critical database error: %@, %@", error, [error userInfo]);
         if (attempt == 0 && [self gpStoreErrorIsCorruption:error]) {
-            // Drop the database and retry once on a fresh
+            // Audit D-03: quarantine (never delete) the
+            // corrupt store, then retry once on a fresh
             // coordinator (the ivar stays nil until an add
-            // actually succeeds).
-            [self dropDatabase];
+            // actually succeeds). If the quarantine move
+            // fails, do not overwrite the only copy —
+            // surface nil and leave the file in place.
+            if (![self gpQuarantineDatabase]) {
+                Log(LOG_E, @"Critical database error: corrupt store could not be quarantined; leaving it in place");
+                return nil;
+            }
         } else if (attempt == 0) {
             // Review-12 B-L12: disk-full / IO / busy is not
             // corruption — dropping the database would destroy
@@ -376,24 +388,114 @@ static NSString* DB_NAME = @"Limelight_iOS.sqlite";
         && [self gpStoreErrorIsCorruption:underlying];
 }
 
-- (void) dropDatabase
+// Audit D-03: move a corrupt/incompatible store (plus
+// its WAL/SHM/journal sidecars, so SQLite cannot
+// resurrect or re-corrupt the fresh store) to a
+// timestamped quarantine name in the same directory
+// instead of deleting it. The quarantined copy is the
+// only record of the user's hosts, pinned certs and
+// settings; it stays available for recovery. Returns
+// NO when the move fails — the caller must then leave
+// the original in place rather than overwrite it.
+- (BOOL) gpQuarantineDatabase
 {
-    // Delete the file on disk, plus its WAL/SHM/journal
-    // sidecars — leaving them let SQLite resurrect or
-    // re-corrupt the fresh store (Review-12 B-L12).
     NSURL *storeURL = [self getStoreURL];
     NSFileManager *fm = [NSFileManager defaultManager];
-    [fm removeItemAtURL:storeURL error:nil];
-    for (NSString *suffix in @[@"-wal", @"-shm", @"-journal"]) {
-        NSURL *sidecar = [NSURL fileURLWithPath:
+    NSDateFormatter *formatter = [[NSDateFormatter alloc] init];
+    formatter.dateFormat = @"yyyyMMddHHmmss";
+    formatter.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+    NSString *stamp = [formatter stringFromDate:[NSDate date]];
+    NSString *quarantineName = [NSString stringWithFormat:
+        @"%@.quarantine-%@", DB_NAME, stamp];
+    NSURL *directory = [storeURL URLByDeletingLastPathComponent];
+    // Same-second repeat: find a free stamp suffix.
+    NSUInteger counter = 2;
+    while ([fm fileExistsAtPath:
+               [[directory URLByAppendingPathComponent:quarantineName] path]]
+           && counter <= 10) {
+        quarantineName = [NSString stringWithFormat:
+            @"%@.quarantine-%@-%lu", DB_NAME, stamp,
+            (unsigned long)counter++];
+    }
+    BOOL movedAny = NO;
+    for (NSString *suffix in @[@"", @"-wal", @"-shm", @"-journal"]) {
+        NSURL *source = [NSURL fileURLWithPath:
             [[storeURL path] stringByAppendingString:suffix]];
-        [fm removeItemAtURL:sidecar error:nil];
+        if (![fm fileExistsAtPath:[source path]]) {
+            continue;
+        }
+        NSURL *destination = [directory URLByAppendingPathComponent:
+            [quarantineName stringByAppendingString:suffix]];
+        NSError *moveError = nil;
+        if (![fm moveItemAtURL:source toURL:destination error:&moveError]) {
+            Log(LOG_E, @"Database quarantine move failed for %@: %@",
+                [source lastPathComponent], moveError);
+            return NO;
+        }
+        movedAny = YES;
+    }
+    if (movedAny) {
+        Log(LOG_E, @"Corrupt database quarantined as %@ — hosts/settings "
+            @"were reset; the quarantined copy is kept for recovery",
+            quarantineName);
+        [[NSUserDefaults standardUserDefaults]
+            setObject:quarantineName
+               forKey:@"GPDatabaseQuarantinedName"];
+        [[NSUserDefaults standardUserDefaults]
+            setObject:[NSDate date]
+               forKey:@"GPDatabaseQuarantinedAt"];
     }
 
 #if TARGET_OS_TV
-    // Also delete the copy in the NSUserDefaults on tvOS
-    [[NSUserDefaults standardUserDefaults] removeObjectForKey:DB_NAME];
+    // Quarantine the NSUserDefaults copy on tvOS too.
+    NSData *stored = [[NSUserDefaults standardUserDefaults]
+        dataForKey:DB_NAME];
+    if (stored != nil) {
+        [[NSUserDefaults standardUserDefaults]
+            setObject:stored forKey:quarantineName];
+        [[NSUserDefaults standardUserDefaults]
+            removeObjectForKey:DB_NAME];
+    }
 #endif
+    return YES;
+}
+
+// Keep the newest `keep` quarantine sets (grouped by
+// stamp), delete older ones. Only called after a fresh
+// store opened successfully.
+- (void) gpPruneQuarantinedDatabasesKeeping:(NSUInteger)keep
+{
+    NSURL *directory = [[self getStoreURL]
+        URLByDeletingLastPathComponent];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray<NSString *> *names = [fm
+        contentsOfDirectoryAtPath:[directory path] error:nil] ?: @[];
+    NSString *prefix = [DB_NAME stringByAppendingString:@".quarantine-"];
+    NSMutableDictionary<NSString *, NSMutableArray<NSString *> *> *byStamp =
+        [NSMutableDictionary dictionary];
+    for (NSString *name in names) {
+        if (![name hasPrefix:prefix]) continue;
+        NSString *rest = [name substringFromIndex:prefix.length];
+        // Stamp is yyyyMMddHHmmss, optionally -<counter>,
+        // then an optional sidecar suffix.
+        NSString *stamp = rest.length >= 14
+            ? [rest substringToIndex:14] : rest;
+        NSMutableArray *group = byStamp[stamp]
+            ?: [NSMutableArray array];
+        [group addObject:name];
+        byStamp[stamp] = group;
+    }
+    NSArray<NSString *> *stamps = [[byStamp allKeys]
+        sortedArrayUsingSelector:@selector(compare:)];
+    if (stamps.count <= keep) return;
+    for (NSString *stamp in [stamps subarrayWithRange:
+             NSMakeRange(0, stamps.count - keep)]) {
+        for (NSString *name in byStamp[stamp]) {
+            [fm removeItemAtURL:
+                [directory URLByAppendingPathComponent:name]
+                          error:nil];
+        }
+    }
 }
 
 - (void) preparePersistentStore
