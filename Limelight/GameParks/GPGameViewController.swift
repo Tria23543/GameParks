@@ -212,7 +212,19 @@ final class GPGameViewController: GPBaseViewController {
         banner.layer.cornerRadius = 20
         banner.clipsToBounds = true
         banner.translatesAutoresizingMaskIntoConstraints = false
-        banner.heightAnchor.constraint(equalToConstant: 190).isActive = true
+        // UI-06: aspect-aware height (phone ratio kept,
+        // capped) instead of fixed 190pt cropping on iPad.
+        // UI-30: the no-cover tile repeats the header title;
+        // hide the banner from VoiceOver either way.
+        banner.accessibilityElementsHidden = true
+        let bannerAspect = banner.heightAnchor.constraint(
+            equalTo: banner.widthAnchor, multiplier: 0.54)
+        bannerAspect.priority = .defaultHigh
+        bannerAspect.isActive = true
+        banner.heightAnchor.constraint(
+            greaterThanOrEqualToConstant: 150).isActive = true
+        banner.heightAnchor.constraint(
+            lessThanOrEqualToConstant: 320).isActive = true
         if let cover = GPCatalog.coverImage(for: app, host: host) {
             let imageView = UIImageView(image: cover)
             imageView.contentMode = .scaleAspectFill
@@ -292,8 +304,15 @@ final class GPGameViewController: GPBaseViewController {
             statTile(title: "Last played", value: gpFormatLastPlayed(GPStats.shared.lastPlayed(forAppKey: key))),
             statTile(title: "Stream", value: streamSummary),
         ])
-        statsRow.axis = .horizontal
-        statsRow.distribution = .fillEqually
+        // UI-30: tiles stack at accessibility text sizes
+        // instead of truncating "Last played".
+        if traitCollection.preferredContentSizeCategory.isAccessibilityCategory {
+            statsRow.axis = .vertical
+            statsRow.distribution = .fill
+        } else {
+            statsRow.axis = .horizontal
+            statsRow.distribution = .fillEqually
+        }
         statsRow.spacing = 10
         dynamicStack.addArrangedSubview(statsRow)
 
@@ -361,7 +380,7 @@ final class GPGameViewController: GPBaseViewController {
         categoryRow.addTarget(self, action: #selector(categoriesTapped), for: .touchUpInside)
         dynamicStack.addArrangedSubview(categoryRow)
 
-        let launchRow = GPRow(showsChevron: false)
+        let launchRow = GPRow() // UI-21: tappable rows carry a chevron
         launchRow.titleLabel.text = "Launch options"
         launchRow.subtitle = "Games start from Sunshine as-is"
         launchRow.valueLabel.text = "Info"
@@ -375,13 +394,13 @@ final class GPGameViewController: GPBaseViewController {
         let tile = UIView()
         tile.backgroundColor = GPColor.panel
         tile.layer.cornerRadius = 16
-        let valueLabel = gpLabel(value, font: GPFont.display(16, weight: .bold), color: GPColor.textPrimary, lines: 1)
+        let valueLabel = gpLabel(value, font: GPFont.display(16, weight: .bold), color: GPColor.textPrimary, lines: 2)
         valueLabel.adjustsFontSizeToFitWidth = true
         valueLabel.minimumScaleFactor = 0.7
-        let stack = UIStackView(arrangedSubviews: [
-            valueLabel,
-            gpLabel(title, font: GPFont.body(11), color: GPColor.textSecondary, lines: 1),
-        ])
+        valueLabel.textAlignment = .center
+        let titleLabel = gpLabel(title, font: GPFont.body(11), color: GPColor.textSecondary, lines: 2)
+        titleLabel.textAlignment = .center
+        let stack = UIStackView(arrangedSubviews: [valueLabel, titleLabel])
         stack.axis = .vertical
         stack.spacing = 2
         stack.alignment = .center
@@ -521,7 +540,7 @@ final class GPGameViewController: GPBaseViewController {
     /// to finish dismissing instead of landing under it (or
     /// being refused and losing the tap). Bounded retry.
     private func attemptPushConnecting(app target: TemporaryApp, remainingAttempts: Int) {
-        if gpPushOnce(GPConnectingViewController(host: host, app: target)) {
+        if gpPushOnce(GPConnectingViewController(host: host, app: target), feedback: false) { // UI-16: retry loop, no buzz
             return
         }
         let blockedByModal = presentedViewController != nil || isBeingDismissed
@@ -571,6 +590,12 @@ final class GPGameViewController: GPBaseViewController {
         let sheet = GPPerGameSettingsViewController(host: host, app: app)
         sheet.onChange = { [weak self] in
             self?.requestContentRebuild()
+        }
+        // UI-14: discoverable sheet — grabber + detents.
+        sheet.modalPresentationStyle = .pageSheet
+        if let sheetController = sheet.sheetPresentationController {
+            sheetController.detents = [.medium(), .large()]
+            sheetController.prefersGrabberVisible = true
         }
         gpPresentOnce(sheet)
     }

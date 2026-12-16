@@ -1311,6 +1311,26 @@ enum GPControllerLayoutFile {
     }
 }
 
+extension GPBaseViewController {
+    /// UI-21: a preset overwrites resolution/fps/bitrate/
+    /// codec in one tap — confirm with its exact contents
+    /// first, on both screens that offer presets.
+    func gpConfirmPreset(index: Int, onApplied: @escaping () -> Void) {
+        guard GPSettingsStore.presets.indices.contains(index) else { return }
+        let preset = GPSettingsStore.presets[index]
+        let alert = UIAlertController(
+            title: "Apply \(preset.title)?",
+            message: "This sets \(preset.detail). Your other settings stay as they are.",
+            preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        alert.addAction(UIAlertAction(title: "Apply", style: .default) { _ in
+            GPSettingsStore.applyPreset(index)
+            onApplied()
+        })
+        gpPresentOnce(alert)
+    }
+}
+
 final class GPSettingsViewController: GPBaseViewController,
     UIDocumentPickerDelegate {
     private var session: GPSessionController { GPSessionController.shared() }
@@ -1382,6 +1402,10 @@ final class GPSettingsViewController: GPBaseViewController,
     @objc private func resetStickTapped() {
         GPSettingsStore.resetStickAndVibrationToDefaults()
         performContentRebuild()
+    }
+
+    @objc private func settingsKeyboardChanged(_ sender: UISegmentedControl) {
+        GPSettingsStore.keyboardMode = sender.selectedSegmentIndex
     }
 
     @objc private func moveControlsTapped() {
@@ -1495,7 +1519,7 @@ final class GPSettingsViewController: GPBaseViewController,
     /// transition by design).
     private func gpPresentImportConfirm(_ alert: UIAlertController,
                                         attempts: Int) {
-        if gpPresentOnce(alert) || attempts <= 0 { return }
+        if gpPresentOnce(alert, feedback: false) || attempts <= 0 { return } // UI-16 retry
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
             self?.gpPresentImportConfirm(alert, attempts: attempts - 1)
         }
@@ -1566,7 +1590,7 @@ final class GPSettingsViewController: GPBaseViewController,
             row.titleLabel.text = title
             row.subtitle = subtitle
             row.valueLabel.text = value
-            row.addTarget(self, action: #selector(streamSettingsTapped), for: .touchUpInside)
+            row.addTarget(self, action: #selector(streamSettingsTapped(_:)), for: .touchUpInside)
             dynamicStack.addArrangedSubview(row)
         }
 
@@ -1740,6 +1764,13 @@ final class GPSettingsViewController: GPBaseViewController,
         layoutControl.addTarget(self, action: #selector(settingsLayoutChanged(_:)), for: .valueChanged)
         dynamicStack.addArrangedSubview(gpStreamPanelCard(title: "Controller layout", control: layoutControl))
 
+        // UI-35: keyboard type choosable before a stream,
+        // not only inside the stream panel (same store).
+        let keyboardControl = gpSegmented(items: ["Phone keyboard", "PC keyboard"])
+        keyboardControl.selectedSegmentIndex = GPSettingsStore.keyboardMode
+        keyboardControl.addTarget(self, action: #selector(settingsKeyboardChanged(_:)), for: .valueChanged)
+        dynamicStack.addArrangedSubview(gpStreamPanelCard(title: "Keyboard type", control: keyboardControl))
+
         // v2.59: controller opacity — same slider the stream
         // menu offers, writing the same store value.
         dynamicStack.addArrangedSubview(gpControllerOpacityCard { percent in
@@ -1815,6 +1846,34 @@ final class GPSettingsViewController: GPBaseViewController,
         optimizeRow.onToggle = { isOn in GPSettingsStore.save(optimizeGames: isOn) }
         dynamicStack.addArrangedSubview(optimizeRow)
 
+        // UI-35: app diagnostics — version, current PC,
+        // last recorded error, and a copyable summary for
+        // support. (Connection diagnostics lives above.)
+        dynamicStack.addArrangedSubview(gpSectionHeader("Diagnostics"))
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
+        let versionRow = GPRow(showsChevron: false)
+        versionRow.isInfoOnly = true
+        versionRow.titleLabel.text = "App version"
+        versionRow.valueLabel.text = "\(version) (\(build))"
+        dynamicStack.addArrangedSubview(versionRow)
+        let diagHostRow = GPRow(showsChevron: false)
+        diagHostRow.isInfoOnly = true
+        diagHostRow.titleLabel.text = "Current PC"
+        diagHostRow.valueLabel.text = host?.gpDisplayName(fallback: "None") ?? "None"
+        dynamicStack.addArrangedSubview(diagHostRow)
+        let lastError = host.flatMap { session.appListError(for: $0) }
+        let errorRow = GPRow(showsChevron: false)
+        errorRow.isInfoOnly = true
+        errorRow.titleLabel.text = "Last error"
+        errorRow.subtitle = lastError ?? "None recorded"
+        dynamicStack.addArrangedSubview(errorRow)
+        let copyDiagRow = GPRow()
+        copyDiagRow.titleLabel.text = "Copy diagnostics"
+        copyDiagRow.subtitle = "Version, PC and last error as text"
+        copyDiagRow.addTarget(self, action: #selector(copyDiagnosticsTapped), for: .touchUpInside)
+        dynamicStack.addArrangedSubview(copyDiagRow)
+
         // Hosts
         dynamicStack.addArrangedSubview(gpSectionHeader("Hosts"))
         // v2.60: the same switcher sheet Home's computer
@@ -1843,7 +1902,10 @@ final class GPSettingsViewController: GPBaseViewController,
             let isSelectedHost = session.selectedHost === knownHost
                 || (!(knownHost.uuid?.isEmpty ?? true)
                     && session.selectedHost?.uuid == knownHost.uuid)
-            row.valueLabel.text = isSelectedHost ? "Selected" : "Manage"
+            // UI-23: same words as the behaviour — tapping
+            // switches to this PC and opens its page.
+            row.valueLabel.text = isSelectedHost
+                ? "Selected · Manage" : "Switch & manage"
             if isSelectedHost { row.valueLabel.textColor = GPColor.accent }
             // A-27 completed: tap identity rides on the row's
             // dedicated hostUUID, never accessibilityIdentifier.
@@ -1859,7 +1921,7 @@ final class GPSettingsViewController: GPBaseViewController,
         addRow.addTarget(self, action: #selector(addHostTapped), for: .touchUpInside)
         dynamicStack.addArrangedSubview(addRow)
 
-        let cloudRow = GPRow(showsChevron: false)
+        let cloudRow = GPRow() // UI-21: tappable = chevron
         cloudRow.titleLabel.text = "Cloud PC"
         cloudRow.subtitle = "Not set up yet — joins as a second host when one is ready"
         cloudRow.addTarget(self, action: #selector(cloudTapped), for: .touchUpInside)
@@ -1884,12 +1946,15 @@ final class GPSettingsViewController: GPBaseViewController,
     // MARK: - Actions
 
     @objc private func presetTapped(_ sender: GPRow) {
-        GPSettingsStore.applyPreset(sender.tag)
-        performContentRebuild()
+        gpConfirmPreset(index: sender.tag) { [weak self] in
+            self?.performContentRebuild()
+        }
     }
 
-    @objc private func streamSettingsTapped() {
-        gpPushOnce(GPStreamSettingsViewController()) // Review-13 B-L10
+    @objc private func streamSettingsTapped(_ sender: GPRow) {
+        // UI-21: land on the tapped control, not the top.
+        gpPushOnce(GPStreamSettingsViewController(
+            anchorTitle: sender.titleLabel.text))
     }
 
     @objc private func diagnosticsTapped() {
@@ -1939,6 +2004,20 @@ final class GPSettingsViewController: GPBaseViewController,
         }
     }
 
+    @objc private func copyDiagnosticsTapped() {
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
+        let host = gpCurrentHost()
+        let lines = [
+            "GameParks \(version) (\(build))",
+            "Current PC: \(host?.gpDisplayName(fallback: "None") ?? "None")",
+            "Last error: \(host.flatMap { GPSessionController.shared().appListError(for: $0) } ?? "None recorded")",
+        ]
+        UIPasteboard.general.string = lines.joined(separator: "\n")
+        presentAlert(title: "Diagnostics copied",
+                     message: "Version, current PC and last error are on the clipboard.")
+    }
+
     @objc private func cloudTapped() {
         presentAlert(title: "Cloud PC",
                      message: "When a cloud PC is ready, it joins here as a second host — same app, same library, same settings. There's nothing to set up yet.")
@@ -1948,6 +2027,19 @@ final class GPSettingsViewController: GPBaseViewController,
 // MARK: - Stream settings detail
 
 final class GPStreamSettingsViewController: GPBaseViewController {
+    /// UI-21: control to scroll to on arrival.
+    private let anchorTitle: String?
+    private var didAnchorScroll = false
+
+    init(anchorTitle: String? = nil) {
+        self.anchorTitle = anchorTitle
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
     private let dynamicStack = UIStackView()
     // Segment tables built in rebuildContent (A-40): they include
     // an exotic stored value as its own segment when one exists.
@@ -1965,7 +2057,8 @@ final class GPStreamSettingsViewController: GPBaseViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         contentStack.addArrangedSubview(makeHeader(title: "Stream settings",
-                                                   subtitle: "Picture & sound", showsBack: true))
+                                                   subtitle: "Picture & sound", showsBack: true,
+                                                   backDestination: "Settings"))
         dynamicStack.axis = .vertical
         dynamicStack.spacing = 16
         contentStack.addArrangedSubview(dynamicStack)
@@ -1974,6 +2067,33 @@ final class GPStreamSettingsViewController: GPBaseViewController {
         NotificationCenter.default.addObserver(self, selector: #selector(saveFailed),
                                                name: GPSettingsStore.saveFailedNotification, object: nil)
         rebuildContent()
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        // UI-21: scroll the tapped control into view once.
+        guard !didAnchorScroll, let anchorTitle = anchorTitle else { return }
+        didAnchorScroll = true
+        view.layoutIfNeeded()
+        func find(_ view: UIView) -> UIView? {
+            if view.accessibilityIdentifier == "control:" + anchorTitle {
+                return view
+            }
+            for sub in view.subviews {
+                if let found = find(sub) { return found }
+            }
+            return nil
+        }
+        if let target = find(view) {
+            let frame = target.convert(target.bounds, to: scrollView)
+            scrollView.scrollRectToVisible(
+                frame.insetBy(dx: 0, dy: -12),
+                animated: gpAnimated)
+            if UIAccessibility.isVoiceOverRunning {
+                UIAccessibility.post(notification: .layoutChanged,
+                                     argument: target)
+            }
+        }
     }
 
     @objc private func saveFailed() {
@@ -2113,6 +2233,7 @@ final class GPStreamSettingsViewController: GPBaseViewController {
 
         // Bitrate stepper card
         let bitrateCard = UIView()
+        bitrateCard.accessibilityIdentifier = "control:Bitrate" // UI-21 anchor
         bitrateCard.backgroundColor = GPColor.panel
         bitrateCard.layer.cornerRadius = 16
         let stepper = GPGuardedStepper()
@@ -2134,6 +2255,8 @@ final class GPStreamSettingsViewController: GPBaseViewController {
                                    font: GPFont.body(15, weight: .semibold), color: GPColor.textPrimary, lines: 1)
         bitrateValue.tag = 77
         stepper.tintColor = GPColor.accent
+        stepper.accessibilityLabel = "Bitrate" // UI-10
+        stepper.accessibilityIdentifier = "control:Bitrate" // UI-18/21
         stepper.addTarget(self, action: #selector(bitrateChanged(_:)), for: .valueChanged)
         let bitrateText = UIStackView(arrangedSubviews: [
             gpLabel("Bitrate", font: GPFont.body(16, weight: .semibold), color: GPColor.textPrimary, lines: 1),
@@ -2211,7 +2334,13 @@ final class GPStreamSettingsViewController: GPBaseViewController {
     }
 
     private func controlCard(title: String, control: UIView) -> UIView {
+        // UI-10/18/21: the control speaks its card title,
+        // carries a stable identifier, and is the anchor
+        // target for Settings' stream rows.
+        control.accessibilityLabel = title
+        control.accessibilityIdentifier = "control:" + title
         let card = UIView()
+        card.accessibilityIdentifier = "control:" + title
         card.backgroundColor = GPColor.panel
         card.layer.cornerRadius = 16
         let stack = UIStackView(arrangedSubviews: [
@@ -2234,8 +2363,9 @@ final class GPStreamSettingsViewController: GPBaseViewController {
     // MARK: - Actions
 
     @objc private func presetTapped(_ sender: GPRow) {
-        GPSettingsStore.applyPreset(sender.tag)
-        performContentRebuild()
+        gpConfirmPreset(index: sender.tag) { [weak self] in
+            self?.performContentRebuild()
+        }
     }
 
     @objc private func resolutionChanged(_ sender: UISegmentedControl) {
@@ -2285,13 +2415,24 @@ func gpFormatBitrate(_ kbps: Int) -> String {
     return String(format: "%.1f Mb/s", mbps)
 }
 
-func gpSegmented(items: [String]) -> UISegmentedControl {    let segmented = GPGuardedSegmentedControl(items: items)
+func gpSegmented(items: [String]) -> UISegmentedControl {
+    let segmented = GPGuardedSegmentedControl(items: items)
     segmented.selectedSegmentTintColor = GPColor.accent
     segmented.backgroundColor = GPColor.panelRaised
-    segmented.setTitleTextAttributes([.foregroundColor: GPColor.textPrimary,
-                                      .font: GPFont.body(13, weight: .semibold)], for: .normal)
-    segmented.setTitleTextAttributes([.foregroundColor: GPColor.onAccent,
-                                      .font: GPFont.body(13, weight: .bold)], for: .selected)
+    // UI-01: titles scale with Dynamic Type up to a cap that
+    // shrinks as segments multiply (they cannot wrap, so an
+    // uncapped AX font would truncate every title). The
+    // control re-applies this itself on a text-size change.
+    switch items.count {
+    case 6...: segmented.gpMaxTitlePointSize = 14
+    case 5: segmented.gpMaxTitlePointSize = 16
+    case 4: segmented.gpMaxTitlePointSize = 18
+    default: segmented.gpMaxTitlePointSize = 20
+    }
+    segmented.gpApplyDynamicTypeTitles()
+    // UI-09: 44pt hit height (was ~32pt).
+    segmented.heightAnchor.constraint(
+        greaterThanOrEqualToConstant: 44).isActive = true
     return segmented
 }
 
@@ -2395,7 +2536,15 @@ final class GPStreamPanelViewController: UIViewController {
     private var savedBitrateKbps = 0
 
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask { .landscape }
-    override var preferredInterfaceOrientationForPresentation: UIInterfaceOrientation { .landscapeRight }
+    // UI-15: prefer the landscape side already in use, so
+    // opening the panel never flips a landscape-left holder.
+    override var preferredInterfaceOrientationForPresentation: UIInterfaceOrientation {
+        switch UIDevice.current.orientation {
+        case .landscapeLeft: return .landscapeRight
+        case .landscapeRight: return .landscapeLeft
+        default: return .landscapeRight
+        }
+    }
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -2408,7 +2557,12 @@ final class GPStreamPanelViewController: UIViewController {
 
         panelView.backgroundColor = GPColor.panel
         panelView.layer.cornerRadius = 20
-        panelView.layer.maskedCorners = [.layerMinXMinYCorner, .layerMinXMaxYCorner]
+        // UI-27: rounded corners face the screen centre in
+        // both layout directions (panel anchors trailing).
+        panelView.layer.maskedCorners =
+            traitCollection.layoutDirection == .rightToLeft
+            ? [.layerMaxXMinYCorner, .layerMaxXMaxYCorner]
+            : [.layerMinXMinYCorner, .layerMinXMaxYCorner]
         panelView.clipsToBounds = true
         panelView.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(panelView)
@@ -2431,9 +2585,11 @@ final class GPStreamPanelViewController: UIViewController {
             backdropView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
             backdropView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             backdropView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            panelView.topAnchor.constraint(equalTo: view.topAnchor),
-            panelView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-            panelView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            // UI-15: keep the panel inside the safe area so
+            // controls never underlap notch/Dynamic Island.
+            panelView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            panelView.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor),
+            panelView.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor),
             panelWidth,
             panelView.widthAnchor.constraint(lessThanOrEqualTo: view.widthAnchor, constant: -24),
             scroll.topAnchor.constraint(equalTo: panelView.topAnchor),
@@ -2449,13 +2605,19 @@ final class GPStreamPanelViewController: UIViewController {
 
         buildContent(into: stack)
 
-        // Start off-screen right; viewDidAppear slides the panel in.
-        panelView.transform = CGAffineTransform(translationX: 380, y: 0)
+        // Start off-screen on its own side (UI-27: trailing
+        // is left in RTL); viewDidAppear slides it in.
+        let slide: CGFloat = traitCollection.layoutDirection == .rightToLeft
+            ? -380 : 380
+        panelView.transform = UIAccessibility.isReduceMotionEnabled
+            ? .identity // UI-19: no slide under Reduce Motion
+            : CGAffineTransform(translationX: slide, y: 0)
     }
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        UIView.animate(withDuration: 0.25, delay: 0, options: [.curveEaseOut]) {
+        UIView.animate(withDuration: UIAccessibility.isReduceMotionEnabled ? 0 : 0.25,
+                       delay: 0, options: [.curveEaseOut]) {
             self.panelView.transform = .identity
         }
         // safe-a: refresh the Live stats card once a
@@ -2491,10 +2653,19 @@ final class GPStreamPanelViewController: UIViewController {
         header.spacing = 10
         let spacer = UIView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let closeButton = UIButton(type: .system)
+        let closeButton = GPGuardedButton(type: .system)
         closeButton.setTitle("✕", for: .normal)
         closeButton.setTitleColor(GPColor.textPrimary, for: .normal)
         closeButton.titleLabel?.font = GPFont.body(17, weight: .semibold)
+        // UI-09/10/15: 44pt target with a spoken label —
+        // the VoiceOver equivalent of backdrop tap-dismiss.
+        closeButton.accessibilityLabel = "Close stream menu"
+        closeButton.contentEdgeInsets = UIEdgeInsets(
+            top: 10, left: 14, bottom: 10, right: 14)
+        closeButton.heightAnchor.constraint(
+            greaterThanOrEqualToConstant: 44).isActive = true
+        closeButton.widthAnchor.constraint(
+            greaterThanOrEqualToConstant: 44).isActive = true
         closeButton.addTarget(self, action: #selector(dismissTapped), for: .touchUpInside)
         header.addArrangedSubview(gpLabel("Stream menu", font: GPFont.display(19, weight: .bold),
                                           color: GPColor.textPrimary, lines: 1))
@@ -2594,7 +2765,7 @@ final class GPStreamPanelViewController: UIViewController {
         stack.addArrangedSubview(gpStreamPanelCard(title: "Keyboard type", control: keyboardType))
         let keyboardButton = gpPrimaryButton("Open keyboard")
         keyboardButton.addTarget(self, action: #selector(openKeyboardTapped), for: .touchUpInside)
-        keyboardButton.heightAnchor.constraint(equalToConstant: 48).isActive = true
+        keyboardButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true // UI-01: minimum, grows with text
         stack.addArrangedSubview(keyboardButton)
 
         // Paste (v2.25): type the iPhone clipboard into the PC —
@@ -2602,7 +2773,7 @@ final class GPStreamPanelViewController: UIViewController {
         // as keystrokes instead.
         let pasteButton = gpPrimaryButton("Paste clipboard")
         pasteButton.addTarget(self, action: #selector(pasteClipboardTapped), for: .touchUpInside)
-        pasteButton.heightAnchor.constraint(equalToConstant: 48).isActive = true
+        pasteButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true // UI-01: minimum, grows with text
         stack.addArrangedSubview(pasteButton)
 
         // Copy from PC (v2.60 group C): the other direction.
@@ -2611,7 +2782,7 @@ final class GPStreamPanelViewController: UIViewController {
         // plainly instead of pretending.
         let copyButton = gpSecondaryButton("Copy from PC")
         copyButton.addTarget(self, action: #selector(copyFromPCTapped), for: .touchUpInside)
-        copyButton.heightAnchor.constraint(equalToConstant: 48).isActive = true
+        copyButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true // UI-01: minimum, grows with text
         stack.addArrangedSubview(copyButton)
         stack.addArrangedSubview(gpLabel(
             "Paste types this phone's clipboard into the PC. Copy from PC brings the PC's clipboard here (Apollo hosts only).",
@@ -2624,7 +2795,7 @@ final class GPStreamPanelViewController: UIViewController {
         stack.addArrangedSubview(gpSectionHeader("Power"))
         let powerButton = gpSecondaryButton("Power…")
         powerButton.addTarget(self, action: #selector(powerTapped), for: .touchUpInside)
-        powerButton.heightAnchor.constraint(equalToConstant: 48).isActive = true
+        powerButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true // UI-01: minimum, grows with text
         stack.addArrangedSubview(powerButton)
 
         // Live stats (safe-a): the full stats row, live,
@@ -2772,6 +2943,8 @@ final class GPStreamPanelViewController: UIViewController {
             : (cur.bitrate?.intValue ?? savedBitrateKbps), 1000), 200000)
         stepper.value = Double(clampedStagedKbps) / 1000.0
         stepper.tintColor = GPColor.accent
+        stepper.accessibilityLabel = "Bitrate" // UI-10
+        stepper.accessibilityIdentifier = "control:Bitrate" // UI-18/21
         stepper.addTarget(self, action: #selector(bitrateChanged(_:)), for: .valueChanged)
         // Review-5: the staged value starts at the saved kbps
         // exactly. Staging whole Mb/s made Apply light up on
@@ -2805,7 +2978,7 @@ final class GPStreamPanelViewController: UIViewController {
                                          font: GPFont.body(13), color: GPColor.textSecondary, lines: 0))
         let apply = gpPrimaryButton("Apply & restart stream")
         apply.addTarget(self, action: #selector(applyTapped), for: .touchUpInside)
-        apply.heightAnchor.constraint(equalToConstant: 48).isActive = true
+        apply.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true // UI-01: minimum, grows with text
         applyButton = apply
         stack.addArrangedSubview(apply)
         refreshApply()
@@ -2898,7 +3071,7 @@ final class GPStreamPanelViewController: UIViewController {
     // MARK: - Actions
 
     @objc private func dismissTapped() {
-        dismiss(animated: true)
+        dismiss(animated: !UIAccessibility.isReduceMotionEnabled)
     }
 
     @objc private func aspectChanged(_ sender: UISegmentedControl) {
@@ -2923,13 +3096,13 @@ final class GPStreamPanelViewController: UIViewController {
     }
 
     @objc private func copyFromPCTapped() {
-        dismiss(animated: true) { [weak self] in
+        dismiss(animated: !UIAccessibility.isReduceMotionEnabled) { [weak self] in
             self?.delegate?.streamPanelRequestsCopyFromPC()
         }
     }
 
     @objc private func powerTapped() {
-        dismiss(animated: true) { [weak self] in
+        dismiss(animated: !UIAccessibility.isReduceMotionEnabled) { [weak self] in
             self?.delegate?.streamPanelRequestsPower()
         }
     }
@@ -2938,7 +3111,7 @@ final class GPStreamPanelViewController: UIViewController {
         // The panel leaves first so the keyboard comes up over
         // the stream itself, then asks on its way out — the same
         // pattern as Apply & restart stream.
-        dismiss(animated: true) { [weak self] in
+        dismiss(animated: !UIAccessibility.isReduceMotionEnabled) { [weak self] in
             self?.delegate?.streamPanelRequestsKeyboard()
         }
     }
@@ -2946,7 +3119,7 @@ final class GPStreamPanelViewController: UIViewController {
     @objc private func moveControlsTapped() {
         // Same pattern as Open keyboard: panel leaves first,
         // editor opens over the stream itself.
-        dismiss(animated: true) { [weak self] in
+        dismiss(animated: !UIAccessibility.isReduceMotionEnabled) { [weak self] in
             self?.delegate?.streamPanelRequestsPositionEditor()
         }
     }
@@ -2998,7 +3171,7 @@ final class GPStreamPanelViewController: UIViewController {
     @objc private func pasteClipboardTapped() {
         // Same pattern: the panel leaves first so she sees the
         // text land in the stream, then the paste is typed in.
-        dismiss(animated: true) { [weak self] in
+        dismiss(animated: !UIAccessibility.isReduceMotionEnabled) { [weak self] in
             self?.delegate?.streamPanelRequestsPaste()
         }
     }
@@ -3086,7 +3259,7 @@ final class GPStreamPanelViewController: UIViewController {
         // old bitrate, and stats must keep saying so.
         let bitrateKbps = stagedBitrateKbps
         let panelDelegate = delegate
-        dismiss(animated: true) {
+        dismiss(animated: !UIAccessibility.isReduceMotionEnabled) {
             if panelDelegate?.streamPanelRequestsStreamRestart() == true {
                 GPStats.shared.updateActiveBitrate(bitrateKbps)
             }
@@ -3098,11 +3271,19 @@ final class GPStreamPanelViewController: UIViewController {
 /// settings screen's card shape, in the raised tone that sits on
 /// the panel's own background.
 func gpStreamPanelCard(title: String, control: UIView) -> UIView {
+    // UI-10/18: control speaks its card title + stable id.
+    if control.accessibilityLabel == nil {
+        control.accessibilityLabel = title
+    }
+    if (control.accessibilityIdentifier?.isEmpty ?? true) {
+        control.accessibilityIdentifier = "control:" + title
+    }
     let card = UIView()
     card.backgroundColor = GPColor.panelRaised
     card.layer.cornerRadius = 16
     let stack = UIStackView(arrangedSubviews: [
-        gpLabel(title, font: GPFont.body(16, weight: .semibold), color: GPColor.textPrimary, lines: 1),
+        // UI-01: card title wraps at AX sizes, card grows.
+        gpLabel(title, font: GPFont.body(16, weight: .semibold), color: GPColor.textPrimary, lines: 0),
         control,
     ])
     stack.axis = .vertical
@@ -3130,11 +3311,12 @@ func gpPercentSliderCard(title: String, subtitle: String,
     let valueLabel = gpLabel("\(Int(value.rounded()))%",
                              font: GPFont.body(15, weight: .semibold),
                              color: GPColor.textPrimary, lines: 1)
-    let titleRow = UIStackView(arrangedSubviews: [
-        gpLabel(title, font: GPFont.body(16, weight: .semibold),
-                color: GPColor.textPrimary, lines: 1),
-        valueLabel,
-    ])
+    let titleLabel = gpLabel(title, font: GPFont.body(16, weight: .semibold),
+                             color: GPColor.textPrimary, lines: 0)
+    // UI-01: title wraps/grows; the % value never truncates.
+    titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    valueLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+    let titleRow = UIStackView(arrangedSubviews: [titleLabel, valueLabel])
     titleRow.axis = .horizontal
     titleRow.alignment = .center
     titleRow.spacing = 10
@@ -3144,6 +3326,7 @@ func gpPercentSliderCard(title: String, subtitle: String,
     slider.value = Float(value)
     slider.minimumTrackTintColor = GPColor.accent
     slider.accessibilityLabel = title
+    slider.accessibilityIdentifier = "control:" + title // UI-18
     slider.onChange = { percent in
         valueLabel.text = "\(Int(percent.rounded()))%"
         onChange(percent)
@@ -3163,7 +3346,7 @@ func gpPercentSliderCard(title: String, subtitle: String,
         stack.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -14),
         stack.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 16),
         stack.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -16),
-        slider.heightAnchor.constraint(equalToConstant: 36),
+        slider.heightAnchor.constraint(greaterThanOrEqualToConstant: 44), // UI-01: was fixed 36
     ])
     return card
 }
@@ -3233,6 +3416,12 @@ func gpVibrationIntensityCard(onChange: @escaping (Double) -> Void) -> UIView {
 /// no target object of its own.
 final class GPOpacitySlider: UISlider {
     var onChange: ((Double) -> Void)?
+    /// UI-07: speak the real percent, not percent-of-range
+    /// (opacity 70 in a 20-100 range spoke as "63%").
+    override var accessibilityValue: String? {
+        get { "\(Int(value.rounded()))%" }
+        set { }
+    }
     override init(frame: CGRect) {
         super.init(frame: frame)
         addTarget(self, action: #selector(valueChanged), for: .valueChanged)
@@ -3299,6 +3488,23 @@ final class GPPositionEditorViewController: UIViewController,
     private var dragGroup: String?
     private var lastTranslation = CGPoint.zero
     private var finished = false
+    // UI-03: non-drag editing. The selected cluster (tapped,
+    // dragged, or cycled to with the Cluster button) can be
+    // moved with the nudge arrows — VoiceOver, Switch Control
+    // and Voice Control all reach plain buttons, none of them
+    // can pan. Selection outlives the drag that made it.
+    private var selectedGroup: String?
+    private var barView: UIView?
+    private var barStackView: UIStackView?
+    private var barTopRow: UIStackView?
+    private var barHintLabel: UILabel?
+    private var barBottomRow: UIStackView?
+    private var barActionRow: UIStackView?
+    private var barActionSpacer: UIView?
+    private var barActionButtons: [UIButton] = []
+    private var nudgeBarView: UIView?
+    private var clusterButton: UIButton?
+    private var nudgeButtons: [UIButton] = []
 
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask { .landscape }
     override var preferredInterfaceOrientationForPresentation: UIInterfaceOrientation { .landscapeRight }
@@ -3348,22 +3554,34 @@ final class GPPositionEditorViewController: UIViewController,
         ringView.isHidden = true
         view.addSubview(ringView)
 
+        // UI-03: two-row bar. The old single 54pt row (title +
+        // two segmented controls + Reset/Cancel/Save) compressed
+        // or truncated everything at small landscape widths and
+        // AX text sizes, and the one-line hint clipped. Now the
+        // bar grows with its content: row 1 picks the
+        // arrangement, row 2 carries the wrapping hint and the
+        // actions, whose titles never truncate.
         let bar = UIView()
         bar.backgroundColor = GPColor.panel.withAlphaComponent(0.94)
         bar.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(bar)
+        barView = bar
 
         let title = gpLabel("Move controls",
                             font: GPFont.display(16, weight: .bold),
-                            color: GPColor.textPrimary, lines: 1)
+                            color: GPColor.textPrimary, lines: 0)
         title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         let layout = gpSegmented(items: ["PS5", "Xbox"])
         layout.selectedSegmentIndex = min(max(initialLayout, 0), 1)
         layout.addTarget(self, action: #selector(segmentChanged), for: .valueChanged)
+        layout.accessibilityLabel = "Controller layout"
+        layout.setContentCompressionResistancePriority(.required, for: .horizontal)
         layoutControl = layout
         let level = gpSegmented(items: ["Full", "Simple"])
         level.selectedSegmentIndex = initialLevel == 2 ? 1 : 0
         level.addTarget(self, action: #selector(segmentChanged), for: .valueChanged)
+        level.accessibilityLabel = "Controls level"
+        level.setContentCompressionResistancePriority(.required, for: .horizontal)
         levelControl = level
 
         let reset = editorButton("Reset", primary: false)
@@ -3372,35 +3590,115 @@ final class GPPositionEditorViewController: UIViewController,
         cancel.addTarget(self, action: #selector(cancelTapped), for: .touchUpInside)
         let save = editorButton("Save", primary: true)
         save.addTarget(self, action: #selector(saveTapped), for: .touchUpInside)
-
-        let row = UIStackView(arrangedSubviews: [title, layout, level, reset, cancel, save])
-        row.axis = .horizontal
-        row.alignment = .center
-        row.spacing = 10
-        row.translatesAutoresizingMaskIntoConstraints = false
-        bar.addSubview(row)
+        for button in [reset, cancel, save] {
+            button.setContentCompressionResistancePriority(.required, for: .horizontal)
+        }
 
         let hint = gpLabel(
             gpPerGameAppKey != nil
-                ? "Drag any button, stick or cluster. Positions save for this game only (layout + level shown); Reset returns this arrangement to the global positions."
-                : "Drag any button, stick or cluster. Positions save for the layout + level shown.",
-            font: GPFont.body(12), color: GPColor.textSecondary, lines: 1)
-        hint.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(hint)
+                ? "Drag any button, stick or cluster — or tap one (or use Cluster below) and move it with the arrows. Positions save for this game only (layout + level shown); Reset returns this arrangement to the global positions."
+                : "Drag any button, stick or cluster — or tap one (or use Cluster below) and move it with the arrows. Positions save for the layout + level shown.",
+            font: GPFont.body(12), color: GPColor.textSecondary, lines: 0)
+        hint.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let topRow = UIStackView(arrangedSubviews: [title, layout, level])
+        topRow.axis = .horizontal
+        topRow.alignment = .center
+        topRow.spacing = 10
+        // At accessibility text sizes the hint gets its own
+        // full-width row (arrangeBarRows): squeezed beside the
+        // action buttons it wrapped into a tall narrow column
+        // that could push Save off the bottom of the screen.
+        let bottomRow = UIStackView()
+        bottomRow.axis = .horizontal
+        bottomRow.alignment = .center
+        bottomRow.spacing = 10
+        let actionRow = UIStackView()
+        actionRow.axis = .horizontal
+        actionRow.alignment = .center
+        actionRow.spacing = 10
+        let actionSpacer = UIView()
+        actionSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let barStack = UIStackView()
+        barStack.axis = .vertical
+        barStack.spacing = 8
+        barStack.translatesAutoresizingMaskIntoConstraints = false
+        bar.addSubview(barStack)
+        barStackView = barStack
+        barTopRow = topRow
+        barHintLabel = hint
+        barBottomRow = bottomRow
+        barActionRow = actionRow
+        barActionSpacer = actionSpacer
+        barActionButtons = [reset, cancel, save]
+        arrangeBarRows()
+
+        // UI-03: cluster picker + nudge arrows, bottom centre.
+        // Always present (disabled until a cluster is selected)
+        // so the non-drag route is discoverable, not hidden
+        // behind a gesture VoiceOver users cannot make.
+        let nudgeBar = UIView()
+        nudgeBar.backgroundColor = GPColor.panel.withAlphaComponent(0.94)
+        nudgeBar.layer.cornerRadius = 16
+        nudgeBar.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(nudgeBar)
+        nudgeBarView = nudgeBar
+
+        let cluster = editorButton("Select cluster ›", primary: false)
+        cluster.addTarget(self, action: #selector(clusterTapped), for: .touchUpInside)
+        cluster.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        cluster.accessibilityHint = "Double tap for the next cluster"
+        cluster.accessibilityCustomActions = [
+            UIAccessibilityCustomAction(
+                name: "Previous cluster",
+                target: self,
+                selector: #selector(previousClusterAction)),
+        ]
+        clusterButton = cluster
+
+        let nudgeRow = UIStackView(arrangedSubviews: [cluster])
+        nudgeRow.axis = .horizontal
+        nudgeRow.alignment = .center
+        nudgeRow.spacing = 8
+        for (glyph, name, dx, dy) in [("←", "Nudge left", -8, 0),
+                                      ("↑", "Nudge up", 0, -8),
+                                      ("↓", "Nudge down", 0, 8),
+                                      ("→", "Nudge right", 8, 0)] {
+            let button = editorButton(glyph, primary: false)
+            button.accessibilityLabel = name
+            button.tag = (dx + 8) * 100 + (dy + 8)
+            button.addTarget(self, action: #selector(nudgeTapped(_:)), for: .touchUpInside)
+            button.setContentCompressionResistancePriority(.required, for: .horizontal)
+            button.isEnabled = false
+            button.alpha = 0.45
+            nudgeButtons.append(button)
+            nudgeRow.addArrangedSubview(button)
+        }
+        nudgeRow.translatesAutoresizingMaskIntoConstraints = false
+        nudgeBar.addSubview(nudgeRow)
 
         NSLayoutConstraint.activate([
             bar.topAnchor.constraint(equalTo: view.topAnchor),
             bar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             bar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            bar.heightAnchor.constraint(equalToConstant: 54),
-            row.topAnchor.constraint(equalTo: bar.topAnchor, constant: 8),
-            row.bottomAnchor.constraint(equalTo: bar.bottomAnchor, constant: -8),
-            row.leadingAnchor.constraint(
+            bar.heightAnchor.constraint(greaterThanOrEqualToConstant: 54),
+            barStack.topAnchor.constraint(equalTo: bar.topAnchor, constant: 8),
+            barStack.bottomAnchor.constraint(equalTo: bar.bottomAnchor, constant: -8),
+            barStack.leadingAnchor.constraint(
                 equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 14),
-            row.trailingAnchor.constraint(
+            barStack.trailingAnchor.constraint(
                 equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -14),
-            hint.topAnchor.constraint(equalTo: bar.bottomAnchor, constant: 6),
-            hint.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            nudgeBar.bottomAnchor.constraint(
+                equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -10),
+            nudgeBar.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            nudgeBar.leadingAnchor.constraint(
+                greaterThanOrEqualTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 14),
+            nudgeBar.trailingAnchor.constraint(
+                lessThanOrEqualTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -14),
+            nudgeRow.topAnchor.constraint(equalTo: nudgeBar.topAnchor, constant: 8),
+            nudgeRow.bottomAnchor.constraint(equalTo: nudgeBar.bottomAnchor, constant: -8),
+            nudgeRow.leadingAnchor.constraint(equalTo: nudgeBar.leadingAnchor, constant: 10),
+            nudgeRow.trailingAnchor.constraint(equalTo: nudgeBar.trailingAnchor, constant: -10),
         ])
 
         let pan = UIPanGestureRecognizer(target: self, action: #selector(dragged(_:)))
@@ -3420,13 +3718,56 @@ final class GPPositionEditorViewController: UIViewController,
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        guard standalonePreview, let preview = previewView else { return }
-        preview.frame = view.bounds
-        if preview.bounds.size != lastPreviewSize {
-            lastPreviewSize = preview.bounds.size
-            // Rotation into landscape: refit the preview
-            // controls (working offsets re-apply on rebuild).
-            previewControls?.refreshLayout()
+        if standalonePreview, let preview = previewView {
+            preview.frame = view.bounds
+            if preview.bounds.size != lastPreviewSize {
+                lastPreviewSize = preview.bounds.size
+                // Rotation into landscape: refit the preview
+                // controls (working offsets re-apply on rebuild).
+                previewControls?.refreshLayout()
+            }
+        }
+        // UI-03: keep the selection ring on its cluster across
+        // rotation/resize (centres move with the control area).
+        if let group = selectedGroup, !ringView.isHidden {
+            ringView.center = groupCentre(group)
+        }
+    }
+
+    /// UI-03: two rows normally; at accessibility text sizes
+    /// the hint takes a full-width row and the actions their
+    /// own row, so the bar grows wider-spread instead of
+    /// taller than the landscape screen.
+    private func arrangeBarRows() {
+        guard let barStack = barStackView, let topRow = barTopRow,
+              let hint = barHintLabel, let bottomRow = barBottomRow,
+              let actionRow = barActionRow,
+              let spacer = barActionSpacer else { return }
+        for view in [topRow, hint, bottomRow, actionRow] {
+            view.removeFromSuperview()
+        }
+        barStack.addArrangedSubview(topRow)
+        if traitCollection.preferredContentSizeCategory.isAccessibilityCategory {
+            actionRow.addArrangedSubview(spacer)
+            for button in barActionButtons {
+                actionRow.addArrangedSubview(button)
+            }
+            barStack.addArrangedSubview(hint)
+            barStack.addArrangedSubview(actionRow)
+        } else {
+            bottomRow.addArrangedSubview(hint)
+            for button in barActionButtons {
+                bottomRow.addArrangedSubview(button)
+            }
+            barStack.addArrangedSubview(bottomRow)
+        }
+    }
+
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        if previousTraitCollection?.preferredContentSizeCategory
+            != traitCollection.preferredContentSizeCategory {
+            arrangeBarRows()
         }
     }
 
@@ -3438,7 +3779,7 @@ final class GPPositionEditorViewController: UIViewController,
         button.titleLabel?.font = GPFont.body(14, weight: .bold)
         button.backgroundColor = primary ? GPColor.accent : GPColor.panelRaised
         button.layer.cornerRadius = 10
-        button.contentEdgeInsets = UIEdgeInsets(top: 8, left: 14, bottom: 8, right: 14)
+        button.contentEdgeInsets = UIEdgeInsets(top: 13, left: 14, bottom: 13, right: 14) // UI-09: >=44pt
         return button
     }
 
@@ -3449,8 +3790,8 @@ final class GPPositionEditorViewController: UIViewController,
         } else {
             gpApplyLayoutLevel?(shownLayout, shownLevel)
         }
-        ringView.isHidden = true
         dragGroup = nil
+        selectGroup(nil)
     }
 
     @objc private func segmentChanged() {
@@ -3463,7 +3804,111 @@ final class GPPositionEditorViewController: UIViewController,
         } else {
             gpResetEditing?()
         }
-        ringView.isHidden = true
+        selectGroup(nil)
+    }
+
+    // MARK: - UI-03 non-drag selection + nudge
+
+    /// Clusters visible in the shown arrangement, in cycle
+    /// order. Mirrors OnScreenControls' level drawing: Simple
+    /// shows face buttons, D-pad and Back/Start only; Full
+    /// Xbox has no separate L3/R3 buttons (stick-centre tap).
+    private var candidateGroups: [String] {
+        if shownLevel == 2 { return ["abxy", "dpad", "back", "start"] }
+        var groups = ["dpad", "abxy", "ls", "rs", "lb", "lt",
+                      "rb", "rt", "back", "start", "l3", "r3"]
+        if shownLayout == 1 { groups.removeAll { $0 == "l3" || $0 == "r3" } }
+        return groups
+    }
+
+    private func groupName(_ group: String) -> String {
+        switch group {
+        case "abxy": return "Face buttons"
+        case "dpad": return "D-pad"
+        case "ls": return "Left stick"
+        case "rs": return "Right stick"
+        case "lb": return "Left bumper"
+        case "lt": return "Left trigger"
+        case "rb": return "Right bumper"
+        case "rt": return "Right trigger"
+        case "back": return "Back button"
+        case "start": return "Start button"
+        case "l3": return "L3 button"
+        case "r3": return "R3 button"
+        default: return group
+        }
+    }
+
+    private func groupCentre(_ group: String) -> CGPoint {
+        standalonePreview
+            ? (previewControls?.gpPositionGroupCenter(group) ?? .zero)
+            : (gpGroupCenter?(group) ?? .zero)
+    }
+
+    /// Select (or clear) the cluster the nudge arrows move:
+    /// ring, Cluster button title and arrow enablement follow.
+    private func selectGroup(_ group: String?) {
+        selectedGroup = group
+        if let group = group {
+            let centre = groupCentre(group)
+            ringView.frame = CGRect(x: centre.x - 42, y: centre.y - 42,
+                                    width: 84, height: 84)
+            ringView.isHidden = false
+            clusterButton?.setTitle("Cluster: \(groupName(group)) ›", for: .normal)
+            clusterButton?.accessibilityLabel =
+                "Selected cluster: \(groupName(group))"
+        } else {
+            ringView.isHidden = true
+            clusterButton?.setTitle("Select cluster ›", for: .normal)
+            clusterButton?.accessibilityLabel = "Select cluster"
+        }
+        for button in nudgeButtons {
+            button.isEnabled = group != nil
+            button.alpha = group != nil ? 1.0 : 0.45
+        }
+    }
+
+    private func cycleCluster(by step: Int) {
+        let groups = candidateGroups
+        guard !groups.isEmpty else { return }
+        let next: String
+        if let current = selectedGroup,
+           let index = groups.firstIndex(of: current) {
+            next = groups[(index + step + groups.count) % groups.count]
+        } else {
+            next = step >= 0 ? groups[0] : groups[groups.count - 1]
+        }
+        selectGroup(next)
+        if UIAccessibility.isVoiceOverRunning {
+            UIAccessibility.post(
+                notification: .announcement,
+                argument: "\(groupName(next)) selected. Use the nudge arrows to move it.")
+        }
+    }
+
+    @objc private func clusterTapped() { cycleCluster(by: 1) }
+
+    @objc private func previousClusterAction() -> Bool {
+        cycleCluster(by: -1)
+        return true
+    }
+
+    /// One arrow tap = one 8pt step through the same move
+    /// path a drag uses, so clamping/offsets/save all match.
+    @objc private func nudgeTapped(_ sender: UIButton) {
+        guard let group = selectedGroup else { return }
+        let delta = CGPoint(x: CGFloat(sender.tag / 100 - 8),
+                            y: CGFloat(sender.tag % 100 - 8))
+        let centre = standalonePreview
+            ? (previewControls?.gpMovePositionGroup(group, byDelta: delta)
+                ?? ringView.center)
+            : (gpMoveGroup?(group, delta) ?? ringView.center)
+        ringView.center = centre
+        if UIAccessibility.isVoiceOverRunning {
+            UIAccessibility.post(
+                notification: .announcement,
+                argument: "\(groupName(group)) at \(Int(centre.x.rounded())), \(Int(centre.y.rounded()))")
+        }
     }
 
     /// Presenter-forced cancel (stream failure alert needs
@@ -3488,16 +3933,23 @@ final class GPPositionEditorViewController: UIViewController,
         } else {
             gpEndEditing?(save)
         }
-        dismiss(animated: true) { [weak self] in
+        dismiss(animated: !UIAccessibility.isReduceMotionEnabled) { [weak self] in
             self?.gpFinished?(save, layout)
         }
     }
 
     // Dragging: the pan takes every touch that is not on a
-    // header control, so controls under the bar stay grabbable.
+    // bar control or bar background, so controls under the
+    // bars are not grabbed through them.
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
                            shouldReceive touch: UITouch) -> Bool {
-        !(touch.view is UIControl)
+        if touch.view is UIControl { return false }
+        let point = touch.location(in: view)
+        if let bar = barView, bar.frame.contains(point) { return false }
+        if let nudgeBar = nudgeBarView, nudgeBar.frame.contains(point) {
+            return false
+        }
+        return true
     }
 
     @objc private func dragged(_ pan: UIPanGestureRecognizer) {
@@ -3508,14 +3960,9 @@ final class GPPositionEditorViewController: UIViewController,
                 ? previewControls?.gpPositionGroup(at: location)
                 : gpHitGroup?(location)
             lastTranslation = .zero
-            if let group = dragGroup {
-                let centre = standalonePreview
-                    ? (previewControls?.gpPositionGroupCenter(group) ?? location)
-                    : (gpGroupCenter?(group) ?? location)
-                ringView.frame = CGRect(x: centre.x - 42, y: centre.y - 42,
-                                        width: 84, height: 84)
-                ringView.isHidden = false
-            }
+            // UI-03: a tap/drag selects the cluster for the
+            // nudge arrows too; tapping empty space deselects.
+            selectGroup(dragGroup)
         case .changed:
             guard let group = dragGroup else { return }
             let translation = pan.translation(in: view)
@@ -3528,8 +3975,9 @@ final class GPPositionEditorViewController: UIViewController,
                 : (gpMoveGroup?(group, delta) ?? ringView.center)
             ringView.center = centre
         case .ended, .cancelled, .failed:
+            // UI-03: selection (and its ring) stays, so the
+            // cluster just dragged can be fine-tuned by arrows.
             dragGroup = nil
-            ringView.isHidden = true
         default:
             break
         }
@@ -3544,8 +3992,17 @@ final class GPPositionEditorViewController: UIViewController,
 /// Reset clears the whole override. The global settings
 /// are never written here.
 final class GPPerGameSettingsViewController: GPBaseViewController {
-    private let host: TemporaryHost
-    private let app: TemporaryApp
+    // UI-14: re-resolved on every save (below), so these
+    // are vars with captured identity, like the game page.
+    private var host: TemporaryHost
+    private var app: TemporaryApp
+    private let hostUUID: String
+    private let hostName: String
+    private let hostMAC: String?
+    private let hostAddresses: Set<String>
+    private let appID: String
+    private let appName: String
+    private weak var summaryLabel: UILabel?
     private let dynamicStack = UIStackView()
     /// Called after every change so the presenting screen
     /// can refresh its per-game badge.
@@ -3559,6 +4016,12 @@ final class GPPerGameSettingsViewController: GPBaseViewController {
     init(host: TemporaryHost, app: TemporaryApp) {
         self.host = host
         self.app = app
+        self.hostUUID = host.uuid ?? ""
+        self.hostName = (host.name as String?) ?? ""
+        self.hostMAC = host.mac
+        self.hostAddresses = gpKnownAddresses(of: host)
+        self.appID = app.id ?? ""
+        self.appName = app.name ?? ""
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -3574,14 +4037,33 @@ final class GPPerGameSettingsViewController: GPBaseViewController {
         dynamicStack.axis = .vertical
         dynamicStack.spacing = 16
         contentStack.addArrangedSubview(dynamicStack)
+        // UI-14: Done pinned below the scroll view, always
+        // reachable without scrolling to the end. Retire the
+        // scaffold's bottom pin first.
+        for constraint in view.constraints
+        where (constraint.firstItem as? UIView) === scrollView
+            && constraint.firstAttribute == .bottom {
+            constraint.isActive = false
+        }
         let done = gpPrimaryButton("Done")
         done.addTarget(self, action: #selector(doneTapped), for: .touchUpInside)
-        contentStack.addArrangedSubview(done)
+        done.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(done)
+        NSLayoutConstraint.activate([
+            done.leadingAnchor.constraint(
+                equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 20),
+            done.trailingAnchor.constraint(
+                equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -20),
+            done.bottomAnchor.constraint(
+                equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -12),
+            scrollView.bottomAnchor.constraint(
+                equalTo: done.topAnchor, constant: -12),
+        ])
         rebuildContent()
     }
 
     @objc private func doneTapped() {
-        dismiss(animated: true)
+        dismiss(animated: !UIAccessibility.isReduceMotionEnabled)
     }
 
     private var current: GPPerGameOverride {
@@ -3589,16 +4071,67 @@ final class GPPerGameSettingsViewController: GPBaseViewController {
             ?? GPPerGameOverride()
     }
 
+    /// UI-14: never write an override for a host/game that
+    /// has left the session since the sheet opened.
+    @discardableResult
+    private func resolveMembership() -> Bool {
+        let hosts = GPSessionController.shared().hosts
+        guard let currentHost = gpResolveHost(
+            in: hosts, uuid: hostUUID, name: hostName,
+            mac: hostMAC, addresses: hostAddresses,
+            original: host) else { return false }
+        let apps = currentHost.appList.compactMap { $0 as? TemporaryApp }
+        let currentApp = apps.first(where: {
+            !appID.isEmpty && $0.id == appID
+        }) ?? apps.first(where: { ($0.name ?? "") == appName })
+        guard let currentApp = currentApp else { return false }
+        host = currentHost
+        app = currentApp
+        return true
+    }
+
     private func save(_ override: GPPerGameOverride) {
+        guard resolveMembership() else {
+            presentAlert(title: "Game no longer available",
+                         message: "This game or its PC is no longer known to GameParks, so nothing was saved.")
+            return
+        }
         GPPerGameSettings.save(override, host: host, app: app)
         onChange?()
         performContentRebuild()
+    }
+
+    /// UI-14: segmented/stepper edits update in place —
+    /// no whole-sheet rebuild, so focus stays on the
+    /// control being adjusted; only the summary refreshes.
+    private func saveInPlace(_ override: GPPerGameOverride) {
+        guard resolveMembership() else {
+            presentAlert(title: "Game no longer available",
+                         message: "This game or its PC is no longer known to GameParks, so nothing was saved.")
+            performContentRebuild()
+            return
+        }
+        GPPerGameSettings.save(override, host: host, app: app)
+        onChange?()
+        refreshSummary()
+    }
+
+    private func refreshSummary() {
+        let override = current
+        if override.isEmpty {
+            summaryLabel?.text = "This game uses your global stream settings. Pick a value below to give it its own — it applies automatically every time this game launches, and the global settings stay untouched."
+            summaryLabel?.textColor = GPColor.textSecondary
+        } else {
+            summaryLabel?.text = "Per-game settings active for this game: \(override.summary). Fields set to Global follow your global stream settings."
+            summaryLabel?.textColor = GPColor.accent
+        }
     }
 
     /// Safe-B: slider drags save without rebuilding —
     /// rebuilding would replace the slider mid-drag.
     /// The badge still refreshes via onChange.
     private func saveQuietly(_ override: GPPerGameOverride) {
+        guard resolveMembership() else { return } // UI-14
         GPPerGameSettings.save(override, host: host, app: app)
         onChange?()
     }
@@ -3608,16 +4141,11 @@ final class GPPerGameSettingsViewController: GPBaseViewController {
         let override = current
         let global = GPSettingsStore.current()
 
-        if override.isEmpty {
-            dynamicStack.addArrangedSubview(gpLabel(
-                "This game uses your global stream settings. Pick a value below to give it its own — it applies automatically every time this game launches, and the global settings stay untouched.",
-                font: GPFont.body(13), color: GPColor.textSecondary, lines: 0))
-        } else {
-            dynamicStack.addArrangedSubview(gpLabel(
-                "Per-game settings active for this game: \(override.summary). Fields set to Global follow your global stream settings.",
-                font: GPFont.body(13, weight: .semibold),
-                color: GPColor.accent, lines: 0))
-        }
+        let summary = gpLabel(nil, font: GPFont.body(13, weight: .semibold),
+                              color: GPColor.textSecondary, lines: 0)
+        summaryLabel = summary
+        dynamicStack.addArrangedSubview(summary)
+        refreshSummary()
 
         // Resolution: Global + the standard sizes (plus the
         // stored pair when it sits outside the list).
@@ -3626,8 +4154,14 @@ final class GPPerGameSettingsViewController: GPBaseViewController {
            !sizes.contains(where: { $0.width == width && $0.height == height }) {
             sizes.append((width, height))
         }
-        let resolutionItems = ["Global"] + sizes.map {
-            $0.height == 2160 ? "4K" : "\($0.height)p"
+        // UI-04: non-standard pairs labelled exactly, as
+        // Stream settings does — never a second "1080p".
+        let resolutionItems = ["Global"] + sizes.map { size in
+            if resolutionSizes.contains(where: {
+                $0.width == size.width && $0.height == size.height }) {
+                return size.height == 2160 ? "4K" : "\(size.height)p"
+            }
+            return "\(size.width)×\(size.height)"
         }
         let resolution = gpSegmented(items: resolutionItems)
         if let width = override.width, let height = override.height,
@@ -3661,9 +4195,11 @@ final class GPPerGameSettingsViewController: GPBaseViewController {
         // settings — rates this display cannot show are
         // disabled (an already-stored one stays selectable
         // so it round-trips), with the note below.
+        // UI-20/R-17: rates above this display are disabled,
+        // exactly like Stream settings (a stored rate stays
+        // selectable so it can be seen and changed away).
         for (index, rate) in rates.enumerated()
-        where rate > GPSettingsStore.displayMaxFps
-            && rate != override.fps {
+        where rate > GPSettingsStore.displayMaxFps && rate != override.fps {
             fpsControl.setEnabled(false, forSegmentAt: index + 1)
         }
         objc_setAssociatedObject(fpsControl, &Self.ratesKey, rates,
@@ -3673,9 +4209,9 @@ final class GPPerGameSettingsViewController: GPBaseViewController {
         dynamicStack.addArrangedSubview(gpStreamPanelCard(
             title: "Frame rate (global: \(GPSettingsStore.fpsSummary(stored: global?.framerate?.intValue ?? 60)))",
             control: fpsControl))
-        if (override.fps ?? 0) > GPSettingsStore.displayMaxFps {
+        if let fps = override.fps, fps > GPSettingsStore.displayMaxFps {
             dynamicStack.addArrangedSubview(gpLabel(
-                "This display shows at most \(GPSettingsStore.displayMaxFps) fps, so this game runs at \(GPSettingsStore.displayMaxFps) fps even though \(override.fps ?? 0) is selected.",
+                "This display shows at most \(GPSettingsStore.displayMaxFps) fps, so this game runs at \(GPSettingsStore.displayMaxFps) fps even though \(fps) is selected.",
                 font: GPFont.body(13), color: GPColor.textSecondary, lines: 0))
         }
 
@@ -3703,6 +4239,8 @@ final class GPPerGameSettingsViewController: GPBaseViewController {
             stepper.stepValue = 1
             stepper.value = Double(min(max(bitrateKbps, 1000), 200000)) / 1000.0
             stepper.tintColor = GPColor.accent
+            stepper.accessibilityLabel = "Bitrate for this game" // UI-10
+            stepper.accessibilityIdentifier = "control:Bitrate" // UI-18
             stepper.addTarget(self, action: #selector(bitrateChanged(_:)),
                               for: .valueChanged)
             let row = UIStackView(arrangedSubviews: [
@@ -3845,7 +4383,7 @@ final class GPPerGameSettingsViewController: GPBaseViewController {
             value.width = size[0]
             value.height = size[1]
         }
-        save(value)
+        saveInPlace(value) // UI-14
     }
 
     @objc private func fpsChanged(_ sender: UISegmentedControl) {
@@ -3857,20 +4395,20 @@ final class GPPerGameSettingsViewController: GPBaseViewController {
                   rates.indices.contains(sender.selectedSegmentIndex - 1) {
             value.fps = rates[sender.selectedSegmentIndex - 1]
         }
-        save(value)
+        saveInPlace(value) // UI-14
     }
 
     @objc private func bitrateChanged(_ sender: UIStepper) {
         var value = current
         value.bitrateKbps = Int((sender.value * 1000).rounded())
-        save(value)
+        saveInPlace(value) // UI-14
     }
 
     @objc private func layoutChanged(_ sender: UISegmentedControl) {
         var value = current
         value.layout = sender.selectedSegmentIndex <= 0
             ? nil : sender.selectedSegmentIndex - 1
-        save(value)
+        saveInPlace(value) // UI-14
     }
 
     @objc private func touchChanged(_ sender: UISegmentedControl) {
@@ -3881,6 +4419,7 @@ final class GPPerGameSettingsViewController: GPBaseViewController {
     }
 
     @objc private func resetTapped() {
+        guard resolveMembership() else { return } // UI-14
         GPPerGameSettings.clear(host: host, app: app)
         onChange?()
         performContentRebuild()

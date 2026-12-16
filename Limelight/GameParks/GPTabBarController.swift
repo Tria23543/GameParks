@@ -17,6 +17,15 @@ import UIKit
 
 final class GPTabBarController: UITabBarController, UINavigationControllerDelegate {
 
+    /// UI-26: remember the selected tab across relaunch
+    /// (Library likewise restores its filter/search).
+    override var selectedIndex: Int {
+        didSet {
+            UserDefaults.standard.set(selectedIndex,
+                                      forKey: "GPSelectedTab")
+        }
+    }
+
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = GPColor.background
@@ -42,6 +51,10 @@ final class GPTabBarController: UITabBarController, UINavigationControllerDelega
                                            selectedImage: UIImage(systemName: "gearshape.fill"))
 
         viewControllers = [home, library, stats, settings]
+        let restoredTab = UserDefaults.standard.integer(forKey: "GPSelectedTab")
+        if (0..<4).contains(restoredTab) {
+            selectedIndex = restoredTab
+        }
 
         let appearance = UITabBarAppearance()
         appearance.configureWithOpaqueBackground()

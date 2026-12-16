@@ -15,6 +15,9 @@ final class GPStatsViewController: GPBaseViewController {
     private var session: GPSessionController { GPSessionController.shared() }
 
     private let dynamicStack = UIStackView()
+    /// UI-24: history rows shown; Show more raises it to
+    /// the full stored 100 instead of stranding the rest.
+    private var historyLimit = 30
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -88,10 +91,19 @@ final class GPStatsViewController: GPBaseViewController {
         if !mostPlayed.isEmpty {
             dynamicStack.addArrangedSubview(gpSectionHeader("Most played"))
             for entry in mostPlayed {
-                let row = GPRow(showsChevron: false)
-                row.isInfoOnly = true // Round-30: fact row, not a button
+                // UI-24: tappable when the game still resolves
+                // on the current PC; a fact row otherwise.
+                let resolves = gameResolves(appKey: entry.key)
+                let row = GPRow(showsChevron: resolves)
+                row.isInfoOnly = !resolves
                 row.titleLabel.text = entry.name
                 row.valueLabel.text = gpFormatPlaytime(entry.seconds)
+                row.appKey = entry.key
+                if resolves {
+                    row.accessibilityHint = "Double tap to open the game page"
+                    row.addTarget(self, action: #selector(gameRowTapped(_:)),
+                                  for: .touchUpInside)
+                }
                 dynamicStack.addArrangedSubview(row)
             }
         }
@@ -106,7 +118,8 @@ final class GPStatsViewController: GPBaseViewController {
         if daily.contains(where: { $0.seconds > 0 }) {
             dynamicStack.addArrangedSubview(gpSectionHeader("Playtime", subtitle: "Last 14 days"))
             let dayFormatter = DateFormatter()
-            dayFormatter.dateFormat = "d MMM"
+            dayFormatter.locale = .current // UI-27
+            dayFormatter.setLocalizedDateFormatFromTemplate("dMMM")
             dynamicStack.addArrangedSubview(barChart(
                 values: daily.map { $0.seconds / 3600.0 },
                 labels: daily.enumerated().map { index, day in
@@ -141,9 +154,18 @@ final class GPStatsViewController: GPBaseViewController {
 
             dynamicStack.addArrangedSubview(gpSectionHeader(
                 "Session history",
-                subtitle: history.count == 1 ? "1 session" : "Latest \(min(history.count, 30)) of \(history.count) sessions"))
-            for record in history.prefix(30) {
+                subtitle: history.count == 1 ? "1 session" : "Latest \(min(history.count, historyLimit)) of \(history.count) sessions"))
+            for record in history.prefix(historyLimit) {
                 dynamicStack.addArrangedSubview(historyRow(record))
+            }
+            if history.count > historyLimit {
+                let showMore = gpSecondaryButton(
+                    "Show all \(history.count) sessions")
+                showMore.addAction(UIAction { [weak self] _ in
+                    self?.historyLimit = 100
+                    self?.performContentRebuild()
+                }, for: .touchUpInside)
+                dynamicStack.addArrangedSubview(showMore)
             }
         }
     }
@@ -153,8 +175,16 @@ final class GPStatsViewController: GPBaseViewController {
     /// (sessions before v2.60, or too short to sample, show
     /// no quality figure rather than an invented one).
     private func historyRow(_ record: GPSessionRecord) -> UIView {
-        let row = GPRow(showsChevron: false)
-        row.isInfoOnly = true // fact row, not a button
+        // UI-24: tappable when the game still resolves.
+        let resolves = gameResolves(appKey: record.appKey)
+        let row = GPRow(showsChevron: resolves)
+        row.isInfoOnly = !resolves
+        row.appKey = record.appKey
+        if resolves {
+            row.accessibilityHint = "Double tap to open the game page"
+            row.addTarget(self, action: #selector(gameRowTapped(_:)),
+                          for: .touchUpInside)
+        }
         row.titleLabel.text = record.appName
         var detail = [Self.historyDateText(record.start)]
         if let hostName = record.hostName, !hostName.isEmpty {
@@ -174,9 +204,25 @@ final class GPStatsViewController: GPBaseViewController {
         return row
     }
 
+    private func gameResolves(appKey: String) -> Bool {
+        guard let host = gpCurrentHost() else { return false }
+        return (host.appList.compactMap { $0 as? TemporaryApp }).contains {
+            GPCatalog.appKey(host: host, app: $0) == appKey
+        }
+    }
+
+    @objc private func gameRowTapped(_ sender: GPRow) {
+        guard let host = gpCurrentHost(), let key = sender.appKey,
+              let app = (host.appList.compactMap { $0 as? TemporaryApp })
+                .first(where: { GPCatalog.appKey(host: host, app: $0) == key })
+        else { return }
+        gpPushOnce(GPGameViewController(host: host, app: app))
+    }
+
     private static func historyDateText(_ date: Date) -> String {
         let time = DateFormatter()
-        time.dateFormat = "h:mm a"
+        time.locale = .current // UI-27
+        time.setLocalizedDateFormatFromTemplate("jmm")
         let calendar = Calendar.current
         if calendar.isDateInToday(date) {
             return "Today \(time.string(from: date))"
@@ -185,7 +231,8 @@ final class GPStatsViewController: GPBaseViewController {
             return "Yesterday \(time.string(from: date))"
         }
         let day = DateFormatter()
-        day.dateFormat = "d MMM"
+        day.locale = .current // UI-27
+        day.setLocalizedDateFormatFromTemplate("dMMM")
         return "\(day.string(from: date)) \(time.string(from: date))"
     }
 
@@ -236,10 +283,12 @@ final class GPStatsViewController: GPBaseViewController {
                     equalToConstant: max(6, 72 * CGFloat(value / maxValue))),
             ])
             column.addArrangedSubview(barTrack)
+            // UI-24: 11pt labels, gentler shrink, may wrap.
             let label = gpLabel(index < labels.count ? labels[index] : "",
-                                font: GPFont.body(9), color: GPColor.textSecondary, lines: 1)
+                                font: GPFont.body(11), color: GPColor.textSecondary, lines: 2)
+            label.textAlignment = .center
             label.adjustsFontSizeToFitWidth = true
-            label.minimumScaleFactor = 0.7
+            label.minimumScaleFactor = 0.85
             column.addArrangedSubview(label)
             bars.addArrangedSubview(column)
         }
@@ -259,9 +308,14 @@ final class GPStatsViewController: GPBaseViewController {
         let tile = UIView()
         tile.backgroundColor = GPColor.panel
         tile.layer.cornerRadius = 16
+        // UI-24: value/title wrap or shrink instead of
+        // truncating at AX sizes.
+        let valueLabel = gpLabel(value, font: GPFont.display(22, weight: .extrabold), color: GPColor.textPrimary, lines: 2)
+        valueLabel.adjustsFontSizeToFitWidth = true
+        valueLabel.minimumScaleFactor = 0.7
         let stack = UIStackView(arrangedSubviews: [
-            gpLabel(value, font: GPFont.display(22, weight: .extrabold), color: GPColor.textPrimary, lines: 1),
-            gpLabel(title, font: GPFont.body(12), color: GPColor.textSecondary, lines: 1),
+            valueLabel,
+            gpLabel(title, font: GPFont.body(12), color: GPColor.textSecondary, lines: 2),
         ])
         stack.axis = .vertical
         stack.spacing = 2

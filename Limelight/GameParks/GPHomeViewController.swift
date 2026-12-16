@@ -44,7 +44,7 @@ final class GPHomeViewController: GPBaseViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
 
-        let header = makeHeader(title: Self.greeting(), subtitle: "Ready to play, Glenda?")
+        let header = makeHeader(title: Self.greeting(), subtitle: "Ready to play, Glenda?") // UI-32 accepted: approved design-verbatim greeting
         greetingLabel = (header as? UIStackView)?.arrangedSubviews.compactMap { $0 as? UILabel }.first
         contentStack.addArrangedSubview(header)
 
@@ -250,11 +250,18 @@ final class GPHomeViewController: GPBaseViewController {
         chip.setAttributedTitle(title, for: .normal)
         chip.backgroundColor = GPColor.panelRaised
         chip.layer.cornerRadius = 18
-        chip.contentEdgeInsets = UIEdgeInsets(top: 9, left: 14, bottom: 9, right: 14)
+        // UI-01: capsule ends + wrapping title; a long PC name
+        // at AX sizes wraps inside the row (compression below)
+        // and the chip grows taller instead of truncating.
+        chip.gpCapsuleCornerRadius = true
+        chip.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        chip.contentEdgeInsets = UIEdgeInsets(top: 12, left: 14, bottom: 12, right: 14) // UI-09: >=44pt hit height
         chip.accessibilityLabel = "Current computer: \(host.gpDisplayName()), \(gpHostStatusText(host))"
         chip.accessibilityHint = "Double tap to switch computer"
         chip.addTarget(self, action: #selector(computerChipTapped), for: .touchUpInside)
-        let row = UIStackView(arrangedSubviews: [chip, UIView()])
+        let spacer = UIView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let row = UIStackView(arrangedSubviews: [chip, spacer])
         row.axis = .horizontal
         row.alignment = .center
         return row
@@ -314,7 +321,12 @@ final class GPHomeViewController: GPBaseViewController {
         playPill.backgroundColor = GPColor.accent
         playPill.layer.cornerRadius = 17
         playPill.clipsToBounds = true
-        playPill.heightAnchor.constraint(equalToConstant: 34).isActive = true
+        // UI-01: 34 is the design height, not a ceiling — the
+        // pill grows with its scaling title and stays a capsule.
+        playPill.gpCapsuleCornerRadius = true
+        playPill.contentEdgeInsets = UIEdgeInsets(top: 7, left: 0, bottom: 7, right: 0)
+        // UI-09: 44pt minimum hit height (was the 34pt design pill).
+        playPill.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
         playPill.addTarget(self, action: #selector(heroPlayTapped), for: .touchUpInside)
         // Round-31: the card is a single VoiceOver element,
         // which hid the Play pill entirely — its title was
@@ -417,7 +429,17 @@ final class GPHomeViewController: GPBaseViewController {
             poster.appKey = key
             // v2.60: tap plays; long-press offers the game
             // page and unpinning without leaving Home.
-            poster.accessibilityHint = "Double tap to play. Long press for more options."
+            poster.accessibilityHint = "Double tap to play. Long press, or use the actions rotor, for more options."
+            // UI-05: the long-press menu mirrored as VoiceOver
+            // custom actions (Switch/Voice Control too).
+            poster.accessibilityCustomActions = [
+                UIAccessibilityCustomAction(name: "Open game page") { [weak self] _ in
+                    self?.openGamePage(appKey: key); return true
+                },
+                UIAccessibilityCustomAction(name: "Unpin from Home") { [weak self] _ in
+                    self?.unpinFavourite(appKey: key); return true
+                },
+            ]
             poster.addInteraction(UIContextMenuInteraction(delegate: self))
             row.addArrangedSubview(poster)
         }
@@ -444,7 +466,13 @@ final class GPHomeViewController: GPBaseViewController {
             row.heightAnchor.constraint(equalTo: scroll.frameLayoutGuide.heightAnchor),
         ])
         scroll.translatesAutoresizingMaskIntoConstraints = false
-        scroll.heightAnchor.constraint(equalToConstant: 218).isActive = true
+        // UI-12: art is fixed (118x1.42=168) but the name/
+        // subtitle text grows with Dynamic Type — budget the
+        // text portion scaled, so AX sizes never truncate.
+        let textHeight = UIFontMetrics(forTextStyle: .body)
+            .scaledValue(for: 50)
+        scroll.heightAnchor.constraint(
+            equalToConstant: 168 + textHeight).isActive = true
         return scroll
     }
 
@@ -457,6 +485,13 @@ final class GPHomeViewController: GPBaseViewController {
     }
 
     @objc private func goToLibrary() {
+        // UI-22: land on Favourites with search cleared,
+        // like See-all — never a stale filter/search subset.
+        if let controllers = tabBarController?.viewControllers,
+           controllers.count > 1,
+           let library = controllers[1] as? GPLibraryViewController {
+            library.showFilter(named: "favourites")
+        }
         tabBarController?.selectedIndex = 1
     }
 
@@ -775,7 +810,7 @@ final class GPHostSwitcherViewController: GPBaseViewController {
         session.activateHost(host, userInitiated: false,
                              skipFastPath: false, mayPair: false)
         let onSwitched = self.onSwitched
-        dismiss(animated: true) { onSwitched?() }
+        dismiss(animated: !UIAccessibility.isReduceMotionEnabled) { onSwitched?() }
     }
 
     @objc private func manageRowTapped(_ sender: GPRow) {
@@ -787,11 +822,11 @@ final class GPHostSwitcherViewController: GPBaseViewController {
         // profile follows via selectHost: (audit R-03).
         GPSessionController.shared().selectHost(host)
         let onManageHost = self.onManageHost
-        dismiss(animated: true) { onManageHost?(host) }
+        dismiss(animated: !UIAccessibility.isReduceMotionEnabled) { onManageHost?(host) }
     }
 
     @objc private func addRowTapped() {
         let onAddByAddress = self.onAddByAddress
-        dismiss(animated: true) { onAddByAddress?() }
+        dismiss(animated: !UIAccessibility.isReduceMotionEnabled) { onAddByAddress?() }
     }
 }

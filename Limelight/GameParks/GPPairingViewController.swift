@@ -21,7 +21,8 @@ final class GPPairingViewController: UIViewController {
     private let hostMAC: String?
     private let hostAddresses: Set<String>
     private let card = UIView()
-    private let titleLabel = gpLabel("Pairing", font: GPFont.display(20, weight: .bold), color: GPColor.textPrimary, lines: 1)
+    // UI-02: a long PC name wraps (card scrolls) instead of truncating.
+    private let titleLabel = gpLabel("Pairing", font: GPFont.display(20, weight: .bold), color: GPColor.textPrimary, lines: 0)
     private let spinner = UIActivityIndicatorView(style: .medium)
     private let pinLabel = gpLabel(nil, font: GPFont.display(40, weight: .extrabold), color: GPColor.accent, lines: 1)
     private let messageLabel = gpLabel(nil, font: GPFont.body(14), color: GPColor.textSecondary, lines: 0)
@@ -102,7 +103,17 @@ final class GPPairingViewController: UIViewController {
         card.backgroundColor = GPColor.panel
         card.layer.cornerRadius = 24
         card.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(card)
+        // UI-02: the card lives in a scroll view pinned to the
+        // safe area. At AX text sizes / on a small phone the
+        // card is taller than the screen and Cancel/Done/Try
+        // again were unreachable; now it scrolls, and its
+        // width is capped so it no longer stretches across an
+        // iPad. Short content stays centred exactly as before.
+        let scrollView = GPScrollView()
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
+        scrollView.alwaysBounceVertical = false
+        view.addSubview(scrollView)
+        scrollView.addSubview(card)
 
         // Round-32: VoiceOver stays inside the pairing
         // card (it could wander to the screen behind this
@@ -129,24 +140,48 @@ final class GPPairingViewController: UIViewController {
         tryAgainButton.addTarget(self, action: #selector(tryAgainTapped), for: .touchUpInside)
         tryAgainButton.isHidden = true
 
+        // UI-02: .fill (labels are centre-aligned) so title,
+        // PIN and message wrap to the card width instead of
+        // sizing to their unwrapped intrinsic width.
+        pinLabel.adjustsFontSizeToFitWidth = true
+        pinLabel.minimumScaleFactor = 0.5
         let stack = UIStackView(arrangedSubviews: [titleLabel, spinner, pinLabel, messageLabel, cancelButton, closeButton, tryAgainButton])
         stack.axis = .vertical
         stack.spacing = 14
-        stack.alignment = .center
+        stack.alignment = .fill
         stack.translatesAutoresizingMaskIntoConstraints = false
         card.addSubview(stack)
 
+        let frame = scrollView.frameLayoutGuide
+        let content = scrollView.contentLayoutGuide
+        // As wide as the old 28pt margins allow, capped at
+        // 480; centred vertically while it fits, top-anchored
+        // and scrollable once it does not.
+        let preferredWidth = card.widthAnchor.constraint(
+            equalTo: frame.widthAnchor, constant: -56)
+        preferredWidth.priority = UILayoutPriority(999)
+        let centred = card.centerYAnchor.constraint(
+            equalTo: frame.centerYAnchor)
+        centred.priority = .defaultHigh
         NSLayoutConstraint.activate([
-            card.centerYAnchor.constraint(equalTo: view.centerYAnchor),
-            card.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 28),
-            card.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -28),
+            scrollView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            scrollView.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor),
+            scrollView.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor),
+            scrollView.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor),
+            content.widthAnchor.constraint(equalTo: frame.widthAnchor),
+            content.heightAnchor.constraint(greaterThanOrEqualTo: frame.heightAnchor),
+            card.centerXAnchor.constraint(equalTo: frame.centerXAnchor),
+            card.widthAnchor.constraint(lessThanOrEqualToConstant: 480),
+            card.leadingAnchor.constraint(greaterThanOrEqualTo: frame.leadingAnchor, constant: 28),
+            card.trailingAnchor.constraint(lessThanOrEqualTo: frame.trailingAnchor, constant: -28),
+            card.topAnchor.constraint(greaterThanOrEqualTo: content.topAnchor, constant: 20),
+            card.bottomAnchor.constraint(lessThanOrEqualTo: content.bottomAnchor, constant: -20),
+            preferredWidth,
+            centred,
             stack.topAnchor.constraint(equalTo: card.topAnchor, constant: 24),
             stack.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -24),
             stack.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 24),
             stack.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -24),
-            cancelButton.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            closeButton.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            tryAgainButton.widthAnchor.constraint(equalTo: stack.widthAnchor),
         ])
 
         let session = GPSessionController.shared()

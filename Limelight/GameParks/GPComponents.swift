@@ -488,6 +488,13 @@ class GPBaseViewController: UIViewController, UIScrollViewDelegate {
     let scrollView = GPScrollView()
     let contentStack = UIStackView()
 
+    /// UI-19: navigation/presentation animation honours
+    /// Reduce Motion everywhere the base class drives it.
+    var gpAnimated: Bool { !UIAccessibility.isReduceMotionEnabled }
+
+    // UI-26 accepted: app UI stays portrait (approved
+    // design; stream/panel/editor are landscape). Tab,
+    // filter and search now restore across relaunch.
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask { .portrait }
     override var preferredInterfaceOrientationForPresentation: UIInterfaceOrientation { .portrait }
 
@@ -495,6 +502,37 @@ class GPBaseViewController: UIViewController, UIScrollViewDelegate {
         super.viewDidLoad()
         view.backgroundColor = GPColor.background
         installScaffold()
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        // UI-25: deliver a deferred alert once, while it is
+        // still recent enough to act on.
+        if let deferred = gpDeferredAlert {
+            gpDeferredAlert = nil
+            if Date().timeIntervalSince(deferred.at) < 120 {
+                presentAlert(title: deferred.title,
+                             message: deferred.message,
+                             buttonTitle: deferred.buttonTitle)
+            }
+        }
+    }
+
+    /// UI-01: a text-size change while the app is running
+    /// rebuilds the dynamic content, so controls whose fonts
+    /// are baked in at build time (segmented titles, the
+    /// attributed computer chip, search placeholder) pick up
+    /// the new category instead of staying stale until some
+    /// unrelated refresh. Labels/buttons also scale live via
+    /// adjustsFontForContentSizeCategory; this covers the rest.
+    /// Goes through the scroll-safe path, like every other
+    /// notification-driven rebuild.
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        guard isViewLoaded,
+              previousTraitCollection?.preferredContentSizeCategory
+                != traitCollection.preferredContentSizeCategory else { return }
+        requestContentRebuild()
     }
 
     /// Pins the scroll view to the safe area and the stack inside it
@@ -523,26 +561,41 @@ class GPBaseViewController: UIViewController, UIScrollViewDelegate {
 
             contentStack.topAnchor.constraint(equalTo: scrollView.contentLayoutGuide.topAnchor, constant: 16),
             contentStack.bottomAnchor.constraint(equalTo: scrollView.contentLayoutGuide.bottomAnchor, constant: -24),
-            contentStack.leadingAnchor.constraint(equalTo: scrollView.frameLayoutGuide.leadingAnchor, constant: 20),
-            contentStack.trailingAnchor.constraint(equalTo: scrollView.frameLayoutGuide.trailingAnchor, constant: -20),
+            // UI-06: cap the content column at a readable
+            // 700pt, centred, instead of stretching the phone
+            // layout across an iPad. On a phone the high-
+            // priority width below wins and nothing changes.
+            contentStack.centerXAnchor.constraint(equalTo: scrollView.frameLayoutGuide.centerXAnchor),
+            contentStack.widthAnchor.constraint(lessThanOrEqualToConstant: 700),
+            contentStack.leadingAnchor.constraint(greaterThanOrEqualTo: scrollView.frameLayoutGuide.leadingAnchor, constant: 20),
+            contentStack.trailingAnchor.constraint(lessThanOrEqualTo: scrollView.frameLayoutGuide.trailingAnchor, constant: -20),
         ])
+        let phoneWidth = contentStack.widthAnchor.constraint(
+            equalTo: scrollView.frameLayoutGuide.widthAnchor, constant: -40)
+        phoneWidth.priority = .defaultHigh
+        phoneWidth.isActive = true
     }
 
     /// The design's screen header: big title, optional subtitle, and
     /// — on pushed screens — a visible Back button in the layout
     /// itself (the navigation bar is hidden in this app).
-    func makeHeader(title: String, subtitle: String? = nil, showsBack: Bool = false) -> UIView {
+    func makeHeader(title: String, subtitle: String? = nil, showsBack: Bool = false,
+                    backDestination: String? = nil) -> UIView {
         let container = UIStackView()
         container.axis = .vertical
         container.spacing = 4
 
         if showsBack {
             let back = GPGuardedButton(type: .system)
-            back.setTitle("‹  Back", for: .normal)
+            // UI-27: the back chevron flips in RTL layouts.
+            back.setTitle(traitCollection.layoutDirection == .rightToLeft
+                          ? "›  Back" : "‹  Back", for: .normal)
             back.setTitleColor(GPColor.accent, for: .normal)
             back.titleLabel?.font = GPFont.body(16, weight: .semibold)
             back.contentHorizontalAlignment = .left
-            back.accessibilityLabel = "Back"
+            // UI-33: name the destination when the caller
+            // knows it ("Back to Settings"), not just "Back".
+            back.accessibilityLabel = backDestination.map { "Back to \($0)" } ?? "Back"
             back.addTarget(self, action: #selector(gpGoBack), for: .touchUpInside)
             var backConstraints: [NSLayoutConstraint] = []
             back.translatesAutoresizingMaskIntoConstraints = false
@@ -551,7 +604,9 @@ class GPBaseViewController: UIViewController, UIScrollViewDelegate {
             NSLayoutConstraint.activate(backConstraints)
         }
 
-        container.addArrangedSubview(gpLabel(title, font: GPFont.display(28, weight: .extrabold), color: GPColor.textPrimary, lines: 2))
+        let titleLabel = gpLabel(title, font: GPFont.display(28, weight: .extrabold), color: GPColor.textPrimary, lines: 2)
+        titleLabel.accessibilityTraits.insert(.header) // UI-10
+        container.addArrangedSubview(titleLabel)
         if let subtitle = subtitle {
             container.addArrangedSubview(gpLabel(subtitle, font: GPFont.body(14), color: GPColor.textSecondary, lines: 2))
         }
@@ -583,8 +638,24 @@ class GPBaseViewController: UIViewController, UIScrollViewDelegate {
         return false
     }
 
+    /// UI-16: a tap refused by the push/present guards used
+    /// to vanish silently. Give a throttled haptic + spoken
+    /// note instead; internal retry loops pass feedback:
+    /// false so a sheet dismissal never buzzes repeatedly.
+    private var gpLastGuardFeedback = Date.distantPast
+    func gpGuardFeedback() {
+        guard Date().timeIntervalSince(gpLastGuardFeedback) > 1.5 else { return }
+        gpLastGuardFeedback = Date()
+        UINotificationFeedbackGenerator().notificationOccurred(.warning)
+        if UIAccessibility.isVoiceOverRunning {
+            UIAccessibility.post(notification: .announcement,
+                                 argument: "Please wait — finish what's on screen first.")
+        }
+    }
+
     @discardableResult
-    func gpPushOnce(_ viewController: UIViewController) -> Bool {
+    func gpPushOnce(_ viewController: UIViewController,
+                    feedback: Bool = true) -> Bool {
         guard let navigation = navigationController,
               gpIsVisibleContext,
               navigation.transitionCoordinator == nil,
@@ -596,9 +667,10 @@ class GPBaseViewController: UIViewController, UIScrollViewDelegate {
               tabBarController?.presentedViewController == nil,
               navigation.presentedViewController == nil,
               !isBeingDismissed else {
+            if feedback { gpGuardFeedback() } // UI-16
             return false
         }
-        navigation.pushViewController(viewController, animated: true)
+        navigation.pushViewController(viewController, animated: gpAnimated)
         return true
     }
 
@@ -631,17 +703,18 @@ class GPBaseViewController: UIViewController, UIScrollViewDelegate {
                   navigation.transitionCoordinator == nil,
                   presentedViewController == nil,
                   !isBeingDismissed else { return }
-            navigation.popViewController(animated: true)
+            navigation.popViewController(animated: gpAnimated)
         } else if presentingViewController != nil, !isBeingDismissed,
                   transitionCoordinator == nil {
-            dismiss(animated: true)
+            dismiss(animated: gpAnimated)
         }
     }
 
     /// Review-14 B-F5: present once — not while already
     /// presenting, covered, or mid-transition.
     @discardableResult
-    func gpPresentOnce(_ viewController: UIViewController) -> Bool {
+    func gpPresentOnce(_ viewController: UIViewController,
+                       feedback: Bool = true) -> Bool {
         // Round-32: containment-aware, like gpPushOnce — a
         // tab root presents while its tab bar is topmost.
         guard presentedViewController == nil,
@@ -650,8 +723,11 @@ class GPBaseViewController: UIViewController, UIScrollViewDelegate {
               !isBeingDismissed, !isBeingPresented,
               transitionCoordinator == nil,
               navigationController?.transitionCoordinator == nil,
-              gpIsVisibleContext else { return false }
-        present(viewController, animated: true)
+              gpIsVisibleContext else {
+            if feedback { gpGuardFeedback() } // UI-16
+            return false
+        }
+        present(viewController, animated: gpAnimated)
         return true
     }
 
@@ -686,6 +762,13 @@ class GPBaseViewController: UIViewController, UIScrollViewDelegate {
     /// a second identical OK tap behind it.
     private var gpPresentedAlert: (title: String, message: String)?
     private static let gpAlertExpiry: TimeInterval = 8
+    /// UI-25: an alert that would have been silently
+    /// dropped (queue full, or its context was left past
+    /// expiry) is kept here and shown once when this
+    /// screen next appears, if still recent — errors are
+    /// never just lost.
+    private var gpDeferredAlert: (title: String, message: String,
+                                  buttonTitle: String, at: Date)?
 
     /// Round-32: expiry is for a context the user has left,
     /// not for an alert merely blocked by a modal/transition
@@ -707,6 +790,13 @@ class GPBaseViewController: UIViewController, UIScrollViewDelegate {
                     now.addingTimeInterval(Self.gpAlertExpiry)
             }
         } else {
+            // UI-25: keep the first expiring alert for the
+            // next appearance instead of dropping it.
+            if gpDeferredAlert == nil,
+               let expiring = gpPendingAlerts.first(where: { $0.deadline < now }) {
+                gpDeferredAlert = (expiring.title, expiring.message,
+                                   expiring.buttonTitle, now)
+            }
             gpPendingAlerts.removeAll { $0.deadline < now }
         }
     }
@@ -731,8 +821,15 @@ class GPBaseViewController: UIViewController, UIScrollViewDelegate {
             $0.title == title && $0.message == message
         }) else { return }
         // Bound the queue by refusing new alerts, never by
-        // evicting the oldest queued one.
-        guard gpPendingAlerts.count < 3 else { return }
+        // evicting the oldest queued one. UI-25: the bound
+        // is 6, and a refused alert is deferred to the
+        // next appearance, not silently dropped.
+        guard gpPendingAlerts.count < 6 else {
+            if gpDeferredAlert == nil {
+                gpDeferredAlert = (title, message, buttonTitle, Date())
+            }
+            return
+        }
         gpPendingAlerts.append(GPPendingAlert(
             title: title, message: message,
             buttonTitle: buttonTitle,
@@ -1124,7 +1221,16 @@ class GPBaseViewController: UIViewController, UIScrollViewDelegate {
         let elements = gpAccessibilityElements(in: view)
         guard !elements.isEmpty else { return }
         var target: UIView?
-        if let identityKey = capture.identityKey {
+        // UI-18: a unique stable identifier wins (switch
+        // rows/segmented/steppers/sliders carry one now);
+        // the app/host identity key breaks identifier ties.
+        if let identifier = capture.identifier {
+            let matches = elements.filter {
+                $0.accessibilityIdentifier == identifier
+            }
+            if matches.count == 1 { target = matches.first }
+        }
+        if target == nil, let identityKey = capture.identityKey {
             target = elements.first {
                 gpFocusIdentityKey(of: $0) == identityKey
             }
@@ -1263,6 +1369,40 @@ class GPGuardedControl: UIControl {
 /// is a plain control inside a GPScrollView: a scroll gesture is
 /// withheld from it, or cancelled inside it, before it can act.
 class GPGuardedSegmentedControl: UISegmentedControl {
+    /// UI-01: segment titles cannot wrap, so their Dynamic
+    /// Type growth is capped (more segments, lower cap)
+    /// instead of truncating every title at AX sizes. The
+    /// cap is set by gpSegmented from the item count; every
+    /// other label on the screen scales without a cap.
+    var gpMaxTitlePointSize: CGFloat = 20
+
+    func gpApplyDynamicTypeTitles() {
+        setTitleTextAttributes(
+            [.foregroundColor: GPColor.textPrimary,
+             .font: capped(GPFont.body(13, weight: .semibold))],
+            for: .normal)
+        setTitleTextAttributes(
+            [.foregroundColor: GPColor.onAccent,
+             .font: capped(GPFont.body(13, weight: .bold))],
+            for: .selected)
+        invalidateIntrinsicContentSize()
+    }
+
+    private func capped(_ font: UIFont) -> UIFont {
+        font.pointSize > gpMaxTitlePointSize
+            ? font.withSize(gpMaxTitlePointSize) : font
+    }
+
+    /// Segmented controls have no adjustsFontForContentSize-
+    /// Category label to rescale, so re-apply the (capped)
+    /// title fonts when the text size changes under us.
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        if previousTraitCollection?.preferredContentSizeCategory
+            != traitCollection.preferredContentSizeCategory {
+            gpApplyDynamicTypeTitles()
+        }
+    }
 }
 
 /// The same reasoning for steppers: their value changes are
@@ -1276,11 +1416,15 @@ class GPGuardedStepper: UIStepper {
     override init(frame: CGRect) {
         super.init(frame: frame)
         isContinuous = false
+        // UI-09: 44pt hit height (the visual stepper is
+        // ~29pt); the frame grows, the glyphs do not.
+        heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
     }
 
     required init?(coder: NSCoder) {
         super.init(coder: coder)
         isContinuous = false
+        heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
     }
 }
 
@@ -1297,6 +1441,64 @@ class GPGuardedButton: UIButton {
             }
         }
     }
+
+    /// UI-01: capsule buttons (hero Play pill, computer chip,
+    /// filter chips) keep fully rounded ends when Dynamic
+    /// Type grows their height past the design height.
+    var gpCapsuleCornerRadius = false
+
+    private var gpLastLayoutWidth: CGFloat = 0
+
+    /// UI-01: every GameParks button scales with Dynamic Type
+    /// and wraps its title instead of clipping inside a fixed
+    /// height. Configured on window entry so no call site can
+    /// forget it (UIButton(type:) bypasses init(frame:)).
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        titleLabel?.adjustsFontForContentSizeCategory = true
+        titleLabel?.numberOfLines = 0
+        titleLabel?.lineBreakMode = .byWordWrapping
+        invalidateIntrinsicContentSize()
+    }
+
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        if previousTraitCollection?.preferredContentSizeCategory
+            != traitCollection.preferredContentSizeCategory {
+            invalidateIntrinsicContentSize()
+        }
+    }
+
+    /// UIButton's intrinsic height only ever budgets one title
+    /// line, so a title that wraps at AX sizes (or in a narrow
+    /// row) clipped vertically. Budget the wrapped title at
+    /// the width layout actually gave us, plus the insets.
+    override var intrinsicContentSize: CGSize {
+        var size = super.intrinsicContentSize
+        guard let titleLabel = titleLabel, bounds.width > 0 else { return size }
+        let available = bounds.width
+            - contentEdgeInsets.left - contentEdgeInsets.right
+        guard available > 0 else { return size }
+        let fitted = titleLabel.sizeThatFits(
+            CGSize(width: available, height: .greatestFiniteMagnitude))
+        size.height = max(size.height, fitted.height
+            + contentEdgeInsets.top + contentEdgeInsets.bottom)
+        return size
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if gpCapsuleCornerRadius, bounds.height > 0 {
+            layer.cornerRadius = bounds.height / 2
+        }
+        // A new width can change how many lines the title
+        // wraps to; re-budget the height for it. Terminates:
+        // the height change alone does not move the width.
+        if bounds.width > 0, abs(bounds.width - gpLastLayoutWidth) > 0.5 {
+            gpLastLayoutWidth = bounds.width
+            invalidateIntrinsicContentSize()
+        }
+    }
 }
 
 // MARK: - Buttons
@@ -1308,8 +1510,12 @@ func gpPrimaryButton(_ title: String) -> UIButton {
     button.titleLabel?.font = GPFont.display(16, weight: .bold)
     button.backgroundColor = GPColor.accent
     button.layer.cornerRadius = 14
+    // UI-01: 52 is the design height, not a ceiling — the
+    // insets give the (wrapping, scaling) title room to grow
+    // the button at large text sizes instead of clipping.
+    button.contentEdgeInsets = UIEdgeInsets(top: 12, left: 16, bottom: 12, right: 16)
     button.translatesAutoresizingMaskIntoConstraints = false
-    button.heightAnchor.constraint(equalToConstant: 52).isActive = true
+    button.heightAnchor.constraint(greaterThanOrEqualToConstant: 52).isActive = true
     return button
 }
 
@@ -1320,8 +1526,10 @@ func gpSecondaryButton(_ title: String) -> UIButton {
     button.titleLabel?.font = GPFont.body(15, weight: .semibold)
     button.backgroundColor = GPColor.panelRaised
     button.layer.cornerRadius = 14
+    // UI-01: as gpPrimaryButton — 48 minimum, grows with text.
+    button.contentEdgeInsets = UIEdgeInsets(top: 10, left: 16, bottom: 10, right: 16)
     button.translatesAutoresizingMaskIntoConstraints = false
-    button.heightAnchor.constraint(equalToConstant: 48).isActive = true
+    button.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
     return button
 }
 
@@ -1415,7 +1623,9 @@ final class GPCardButton: GPGuardedControl {
 final class GPRow: GPGuardedControl {
     let titleLabel = gpLabel(nil, font: GPFont.body(16, weight: .semibold), color: GPColor.textPrimary, lines: 2)
     let subtitleLabel = gpLabel(nil, font: GPFont.body(13), color: GPColor.textSecondary, lines: 2)
-    let valueLabel = gpLabel(nil, font: GPFont.body(14, weight: .semibold), color: GPColor.textSecondary, lines: 1)
+    // UI-13: the value wraps (2 lines) instead of
+    // truncating long summaries against the title.
+    let valueLabel = gpLabel(nil, font: GPFont.body(14, weight: .semibold), color: GPColor.textSecondary, lines: 2)
     private let chevronLabel = gpLabel("›", font: GPFont.display(20, weight: .bold), color: GPColor.textFaint, lines: 1)
     /// A-27: dedicated tap identity where a row represents an app.
     var appKey: String?
@@ -1478,9 +1688,11 @@ final class GPRow: GPGuardedControl {
             heightAnchor.constraint(greaterThanOrEqualToConstant: 56),
         ])
         subtitleLabel.isHidden = true
-        // A-82: the value wins truncation fights against the title.
+        // UI-13 (was A-82 required): neither side may crush
+        // the other — title and value both wrap.
         titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        valueLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        valueLabel.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+        valueLabel.textAlignment = .right
         isAccessibilityElement = true
         gpSetBaseAccessibilityTraits([.button])
     }
@@ -1494,6 +1706,19 @@ final class GPRow: GPGuardedControl {
         }
     }
 
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        // UI-18: stable identifier from the (stable) title,
+        // unless the caller set an app/host identity.
+        if (accessibilityIdentifier?.isEmpty ?? true),
+           let title = titleLabel.text, !title.isEmpty {
+            accessibilityIdentifier = "row:" + title
+        }
+        // UI-27: chevron points the reading direction.
+        chevronLabel.text = effectiveUserInterfaceLayoutDirection == .rightToLeft
+            ? "‹" : "›"
+    }
+
     override var isHighlighted: Bool {
         didSet { alpha = isHighlighted ? 0.75 : 1.0 }
     }
@@ -1502,7 +1727,9 @@ final class GPRow: GPGuardedControl {
 /// A row with a switch. The whole row is the control; the switch is
 /// display-only, so a tap anywhere flips it.
 final class GPSwitchRow: GPGuardedControl {
-    let titleLabel = gpLabel(nil, font: GPFont.body(16, weight: .semibold), color: GPColor.textPrimary, lines: 1)
+    // UI-01: title wraps and the row grows at AX sizes
+    // (height is already >= 56) instead of truncating.
+    let titleLabel = gpLabel(nil, font: GPFont.body(16, weight: .semibold), color: GPColor.textPrimary, lines: 0)
     let subtitleLabel = gpLabel(nil, font: GPFont.body(13), color: GPColor.textSecondary, lines: 2)
     let toggle = UISwitch()
     var onToggle: ((Bool) -> Void)?
@@ -1573,6 +1800,16 @@ final class GPSwitchRow: GPGuardedControl {
         set { toggle.isOn = newValue }
     }
 
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        // UI-18: stable identifier from the title — the
+        // subtitle/value change on toggle, the title does not.
+        if (accessibilityIdentifier?.isEmpty ?? true),
+           let title = titleLabel.text, !title.isEmpty {
+            accessibilityIdentifier = "switch:" + title
+        }
+    }
+
     @objc private func rowTapped() {
         toggle.isOn.toggle()
         onToggle?(toggle.isOn)
@@ -1589,9 +1826,12 @@ func gpSectionHeader(_ title: String, subtitle: String? = nil) -> UIView {
     let stack = UIStackView()
     stack.axis = .vertical
     stack.spacing = 2
-    stack.addArrangedSubview(gpLabel(title, font: GPFont.display(19, weight: .bold), color: GPColor.textPrimary, lines: 1))
+    // UI-01: headers wrap at AX sizes instead of truncating.
+    let titleLabel = gpLabel(title, font: GPFont.display(19, weight: .bold), color: GPColor.textPrimary, lines: 0)
+    titleLabel.accessibilityTraits.insert(.header) // UI-10: headings rotor
+    stack.addArrangedSubview(titleLabel)
     if let subtitle = subtitle {
-        stack.addArrangedSubview(gpLabel(subtitle, font: GPFont.body(13), color: GPColor.textSecondary, lines: 1))
+        stack.addArrangedSubview(gpLabel(subtitle, font: GPFont.body(13), color: GPColor.textSecondary, lines: 0))
     }
     return stack
 }
@@ -1683,7 +1923,8 @@ final class GPAppRow: GPGuardedControl {
     private let imageView = UIImageView()
     private let tileLabel = gpLabel(nil, font: GPFont.display(11, weight: .bold), color: GPColor.textPrimary, lines: 2)
     let nameLabel = gpLabel(nil, font: GPFont.body(15, weight: .semibold), color: GPColor.textPrimary, lines: 2)
-    let subtitleLabel = gpLabel(nil, font: GPFont.body(12), color: GPColor.textSecondary, lines: 1)
+    // UI-13: pinned badge + per-game + source needs 2 lines.
+    let subtitleLabel = gpLabel(nil, font: GPFont.body(12), color: GPColor.textSecondary, lines: 2)
 
     init() {
         super.init(frame: .zero)
@@ -1766,12 +2007,16 @@ final class GPChipButton: GPGuardedButton {
     var chipSelected: Bool = false {
         didSet { refreshStyle() }
     }
+    private let baseTitle: String
 
     init(title: String) {
+        baseTitle = title
         super.init(frame: .zero)
         setTitle(title, for: .normal)
+        accessibilityLabel = title
         titleLabel?.font = GPFont.body(13, weight: .semibold)
         layer.cornerRadius = 22
+        gpCapsuleCornerRadius = true // UI-01: stays a capsule as it grows
         contentEdgeInsets = UIEdgeInsets(top: 14, left: 14, bottom: 14, right: 14)
         refreshStyle()
     }
@@ -1786,6 +2031,9 @@ final class GPChipButton: GPGuardedButton {
         } else {
             accessibilityTraits.remove(.selected)
         }
+        // UI-34: selection is not colour-only — a checkmark
+        // (and the .selected trait above) marks it too.
+        setTitle(chipSelected ? "✓ " + baseTitle : baseTitle, for: .normal)
         if chipSelected {
             backgroundColor = GPColor.accent
             setTitleColor(GPColor.onAccent, for: .normal)
@@ -1830,14 +2078,99 @@ final class GPMessageView: UIView {
 
     func configure(title: String, message: String, actionTitle: String?) {
         titleLabel.text = title
+        titleLabel.accessibilityTraits.insert(.header) // UI-33
         messageLabel.text = message
         if let actionTitle = actionTitle {
             actionButton.setTitle(actionTitle, for: .normal)
+            // UI-33: the action speaks with its context, so
+            // repeated "Try again"s are distinguishable.
+            actionButton.accessibilityLabel = "\(actionTitle) — \(title)"
             actionButton.isHidden = false
         } else {
             actionButton.isHidden = true
         }
     }
+}
+
+/// UI-25: long instructions in a scrollable sheet with a
+/// copyable body and a pinned Done — not an action-sheet
+/// message that truncates at AX sizes and can't be copied.
+final class GPTextSheetViewController: GPBaseViewController {
+    private let sheetTitle: String
+    private let body: String
+    private let copyText: String?
+
+    init(title: String, body: String, copyText: String? = nil) {
+        sheetTitle = title
+        self.body = body
+        self.copyText = copyText
+        super.init(nibName: nil, bundle: nil)
+        modalPresentationStyle = .pageSheet
+        if let sheet = sheetPresentationController {
+            sheet.detents = [.medium(), .large()]
+            sheet.prefersGrabberVisible = true
+        }
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        contentStack.addArrangedSubview(makeHeader(title: sheetTitle))
+        let textView = UITextView()
+        textView.text = body
+        textView.isEditable = false
+        textView.isSelectable = true
+        textView.backgroundColor = GPColor.panel
+        textView.textColor = GPColor.textPrimary
+        textView.font = GPFont.body(15)
+        textView.adjustsFontForContentSizeCategory = true
+        textView.layer.cornerRadius = 16
+        textView.textContainerInset = UIEdgeInsets(
+            top: 14, left: 12, bottom: 14, right: 12)
+        textView.accessibilityLabel = body
+        contentStack.addArrangedSubview(textView)
+        textView.heightAnchor.constraint(
+            greaterThanOrEqualToConstant: 220).isActive = true
+        if copyText != nil {
+            let copy = gpSecondaryButton("Copy instructions")
+            copy.addTarget(self, action: #selector(copyTapped),
+                           for: .touchUpInside)
+            contentStack.addArrangedSubview(copy)
+        }
+        let done = gpPrimaryButton("Done")
+        done.addTarget(self, action: #selector(doneTapped),
+                       for: .touchUpInside)
+        // Pinned below the scroll view, always reachable:
+        // retire the scaffold's bottom pin first.
+        for constraint in view.constraints
+        where (constraint.firstItem as? UIView) === scrollView
+            && constraint.firstAttribute == .bottom {
+            constraint.isActive = false
+        }
+        done.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(done)
+        NSLayoutConstraint.activate([
+            done.leadingAnchor.constraint(
+                equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 20),
+            done.trailingAnchor.constraint(
+                equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -20),
+            done.bottomAnchor.constraint(
+                equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -12),
+            scrollView.bottomAnchor.constraint(
+                equalTo: done.topAnchor, constant: -12),
+        ])
+    }
+
+    @objc private func copyTapped() {
+        UIPasteboard.general.string = copyText ?? body
+        UIAccessibility.post(notification: .announcement,
+                             argument: "Instructions copied")
+    }
+
+    @objc private func doneTapped() { dismiss(animated: gpAnimated) }
 }
 
 // MARK: - Hidden apps & classic overrides (Round-30)
@@ -2352,12 +2685,27 @@ struct GPPerGameOverride: Equatable {
     /// Only the fields actually overridden are named.
     var summary: String {
         var parts: [String] = []
+        // UI-20: show the rate that will actually run
+        // (display-clamped), not a stored 120 on a 60Hz phone.
+        let effectiveFps = fps.map {
+            min(max($0, 1), UIScreen.main.maximumFramesPerSecond)
+        }
         if let height = height {
-            var size = height == 2160 ? "4K" : "\(height)p"
-            if let fps = fps { size += "\(fps)" }
+            // UI-04: a non-standard pair is labelled exactly
+            // (2560×1080), never as a second "1080p".
+            let standard: [(Int, Int)] = [(1280, 720), (1920, 1080),
+                                          (2560, 1440), (3840, 2160)]
+            var size: String
+            if let width = width,
+               !standard.contains(where: { $0.0 == width && $0.1 == height }) {
+                size = "\(width)×\(height)"
+            } else {
+                size = height == 2160 ? "4K" : "\(height)p"
+            }
+            if let effectiveFps = effectiveFps { size += " · \(effectiveFps) fps" }
             parts.append(size)
-        } else if let fps = fps {
-            parts.append("\(fps) fps")
+        } else if let effectiveFps = effectiveFps {
+            parts.append("\(effectiveFps) fps")
         }
         if let bitrateKbps = bitrateKbps {
             parts.append(gpFormatBitrate(bitrateKbps))
