@@ -5,12 +5,25 @@ on:
   push:
     branches: [ main ]
     # A-108: don't spend a full macOS build on docs-only pushes.
+    # B-02: the filter must list EVERY input to the GameParks IPA, or a
+    # push touching only a missing input silently produces no new IPA
+    # (the old list missed the linked libraries and the streaming
+    # engine). Deliberately excluded: codemagic.yaml (a Codemagic-only
+    # change does not change the GitHub-built IPA; Codemagic itself is
+    # manual-start only), README/docs, Screenshots/, and the tvOS-only
+    # 'Moonlight TV/**' target, which the GameParks scheme does not build.
     paths:
-      - 'Limelight/**'
-      - 'X1Kit/**'
-      - 'Moonlight.xcodeproj/**'
+      - 'Limelight/**'            # app source, assets, Info.plist
+      - 'X1Kit/**'                # vendored X1 mouse source (VENDORED.md)
+      - 'moonlight-common/**'     # streaming engine + its xcodeproj
+      - 'libs/**'                 # prebuilt FFmpeg/SDL2/opus + headers + SHA256SUMS
+      - 'Moonlight.xcodeproj/**'  # project, scheme, Package.resolved (OpenSSL pin)
+      - 'iPhone.storyboard'       # root-level Resources of the iOS target
+      - 'iPad.storyboard'
+      - 'Launch Screen.xib'
       - '.github/workflows/build-ipa.yml'
       - 'BuildScripts/check-no-self-recursion.py'
+      - 'BuildScripts/verify-prebuilt-libs.sh'
 
 # D-28: declare the least-privilege token scope explicitly — the job
 # only reads the checkout and uploads an artifact. Without this block
@@ -30,12 +43,13 @@ jobs:
         os: [macos-15, macos-15-intel]
     runs-on: ${{ matrix.os }}
     steps:
-      - name: Check out GameParks (with engine submodules)
+      # B-03: no submodules exist (zero gitlinks; engine/X1Kit are
+      # flattened vendored trees — see VENDORED.md), so there is no
+      # submodule checkout step; a plain checkout is complete.
+      - name: Check out GameParks
         # Review-30: v5 is the first Node-24 major (v4's
         # Node 20 runtime is removed from hosted runners).
         uses: actions/checkout@v5
-        with:
-          submodules: recursive
 
       # A-108: pin the toolchain explicitly instead of silently inheriting
       # the runner image's default. Constrained to the Xcode 16 line this
@@ -63,6 +77,11 @@ jobs:
       # check (gpClaimDpadSlot:/GPMemBIO crash patterns).
       - name: Check for self-recursion regressions
         run: python3 BuildScripts/check-no-self-recursion.py
+
+      # B-06: fail before building if any prebuilt library in libs/
+      # differs from the reviewed SHA-256 manifest (libs/PROVENANCE.md).
+      - name: Verify prebuilt library checksums
+        run: BuildScripts/verify-prebuilt-libs.sh
 
       - name: Build GameParks (Release, iphoneos, no signing)
         run: |

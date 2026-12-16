@@ -27,7 +27,10 @@ two-line hook in `AppDelegate.m`. The stock Moonlight UI is never shown.
 GitHub Actions workflow `.github/workflows/build-ipa.yml`
 (runs-on macos-15, matching the account's supported runners):
 
-1. Check out with submodules (the engine needs moonlight-common-c + X1Kit).
+1. Plain checkout — there are no submodules; the engine
+   (moonlight-common-c + X1Kit) is vendored in-tree (see `VENDORED.md`),
+   and prebuilt libraries are verified against `libs/SHA256SUMS`
+   (see `libs/PROVENANCE.md`).
 2. `xcodebuild -project Moonlight.xcodeproj -scheme GameParks
    -configuration Release -sdk iphoneos CODE_SIGNING_ALLOWED=NO`.
 3. Zip the `.app` into `Payload/` → `GameParks-unsigned.ipa` artifact.

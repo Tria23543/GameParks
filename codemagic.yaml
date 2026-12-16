@@ -12,8 +12,10 @@ workflows:
       # UIKit/Foundation for this project (GitHub run 45481380299).
       xcode: 16.4
     scripts:
-      - name: Check out engine submodules
-        script: git submodule update --init --recursive
+      # B-03: no submodule step — the engine/X1Kit are flattened
+      # vendored trees (see VENDORED.md); Codemagic's own checkout
+      # already contains everything. Manual start only: this file
+      # intentionally has no triggering: section.
       - name: Verify Xcode 16 (fail closed)
         script: |
           xcodebuild -version
@@ -23,6 +25,9 @@ workflows:
           }
       - name: Check for self-recursion regressions
         script: python3 BuildScripts/check-no-self-recursion.py
+      # B-06: same prebuilt-library checksum gate as the GitHub build.
+      - name: Verify prebuilt library checksums
+        script: BuildScripts/verify-prebuilt-libs.sh
       - name: Build GameParks (Release, iphoneos, no signing)
         script: |
           xcodebuild \

@@ -30,10 +30,9 @@ jobs:
             platform: tvOS
 
     steps:
+      # B-03: no submodules exist (flattened vendored trees, VENDORED.md).
       - name: Checkout
         uses: actions/checkout@v7
-        with:
-          submodules: recursive
 
       - name: Download ${{ matrix.platform }} platform
         run: xcodebuild -downloadPlatform ${{ matrix.platform }}
