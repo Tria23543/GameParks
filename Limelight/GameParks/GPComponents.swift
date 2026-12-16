@@ -2292,13 +2292,12 @@ enum GPAppPrefs {
         raw = raw.filter { !matches($0.key) }
         for (key, value) in overrides { raw[key] = value }
         UserDefaults.standard.set(raw, forKey: classicOverrideKey)
-        var order = (UserDefaults.standard.array(
+        let order = (UserDefaults.standard.array(
             forKey: "GPClassicOverrideOrderV1") ?? [])
             .compactMap { $0 as? String }
             .filter { !matches($0) }
         UserDefaults.standard.set(
             order, forKey: "GPClassicOverrideOrderV1")
-        _ = order
     }
 }
 

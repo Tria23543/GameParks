@@ -707,8 +707,7 @@ struct GPSessionRecord {
         records = records.map { record in
             guard record.appKey == oldStored else { return record }
             changed = true
-            var moved = record
-            moved = GPSessionRecord(
+            return GPSessionRecord(
                 appKey: newStored, appName: record.appName,
                 start: record.start, duration: record.duration,
                 bitrateKbps: record.bitrateKbps,
@@ -718,7 +717,6 @@ struct GPSessionRecord {
                 averageFps: record.averageFps,
                 rttSampleCount: record.rttSampleCount,
                 fpsSampleCount: record.fpsSampleCount)
-            return moved
         }
         if let entry = lifetimePerGame[oldStored] {
             lifetimePerGame.removeValue(forKey: oldStored)
