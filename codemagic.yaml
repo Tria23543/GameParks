@@ -1,0 +1,54 @@
+# GameParks unsigned IPA — Codemagic mirror of
+# .github/workflows/build-ipa.yml (kept as fallback).
+# Manual start only, to protect the free 250 macOS min/month:
+# no push triggering, so docs/small pushes never burn minutes.
+workflows:
+  gameparks-unsigned-ipa:
+    name: GameParks unsigned IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      # Xcode 16 line only — Xcode 26 SDK could not resolve
+      # UIKit/Foundation for this project (GitHub run 45481380299).
+      xcode: 16.4
+    scripts:
+      - name: Check out engine submodules
+        script: git submodule update --init --recursive
+      - name: Verify Xcode 16 (fail closed)
+        script: |
+          xcodebuild -version
+          xcodebuild -version | head -n 1 | grep -q '^Xcode 16\.' || {
+            echo "GameParks must build with Xcode 16 — refusing other toolchains." >&2
+            exit 1
+          }
+      - name: Check for self-recursion regressions
+        script: python3 BuildScripts/check-no-self-recursion.py
+      - name: Build GameParks (Release, iphoneos, no signing)
+        script: |
+          xcodebuild \
+            -project Moonlight.xcodeproj \
+            -scheme GameParks \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            build
+      - name: Package unsigned IPA
+        script: |
+          APP_PATH=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name 'GameParks.app' | head -n 1)
+          if [ -z "$APP_PATH" ] || [ ! -d "$APP_PATH" ]; then
+            echo "GameParks.app not found in build output" >&2
+            exit 1
+          fi
+          echo "Packaging $APP_PATH"
+          VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_PATH/Info.plist")
+          IPA_FILE="GameParks-unsigned-v${VERSION}.ipa"
+          rm -rf Payload
+          mkdir Payload
+          cp -R "$APP_PATH" Payload/
+          zip -r -y "$IPA_FILE" Payload
+          ls -lh "$IPA_FILE"
+    artifacts:
+      - GameParks-unsigned-v*.ipa
