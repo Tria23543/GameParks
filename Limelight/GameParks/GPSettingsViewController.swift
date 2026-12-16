@@ -27,6 +27,12 @@ enum GPSettingsStore {
     /// Review-14 B-F7: posted only after a confirmed save +
     /// read-back, so observers refresh on real persistence.
     static let savedNotification = Notification.Name("GPSettingsSaved")
+    /// Audit D-09: save() is read-modify-write of the
+    /// whole settings record; serialise it so two
+    /// near-simultaneous saves (panel + Settings, host
+    /// profile switch) cannot each preserve the other's
+    /// stale fields.
+    private static let saveLock = NSLock()
 
     static func current() -> TemporarySettings? {
         return DataManager().getSettings()
@@ -183,6 +189,8 @@ enum GPSettingsStore {
                      audioOnPC: Bool? = nil, useFramePacing: Bool? = nil,
                      enableHdr: Bool? = nil, btMouseSupport: Bool? = nil,
                      absoluteTouchMode: Bool? = nil) -> Bool {
+        saveLock.lock()
+        defer { saveLock.unlock() }
         guard let cur = current() else {
             NSLog("GPSettingsStore.save: no settings record; save dropped")
             NotificationCenter.default.post(name: saveFailedNotification, object: nil)
@@ -302,7 +310,7 @@ enum GPSettingsStore {
     static var displayAspectMode: Int {
         // Review-3 B8: clamp on read to the known mode range.
         get { min(max(UserDefaults.standard.integer(forKey: "GPDisplayAspectMode"), 0), 5) }
-        set { UserDefaults.standard.set(newValue, forKey: "GPDisplayAspectMode") }
+        set { UserDefaults.standard.set(min(max(newValue, 0), 5), forKey: "GPDisplayAspectMode") }
     }
 
     /// v2.18: the on-screen controller layout — 0 = PS5 (the
@@ -316,7 +324,7 @@ enum GPSettingsStore {
     /// Controls both write it here.
     static var controllerLayout: Int {
         get { min(max(UserDefaults.standard.integer(forKey: "GPControllerLayout"), 0), 1) }
-        set { UserDefaults.standard.set(newValue, forKey: "GPControllerLayout") }
+        set { UserDefaults.standard.set(min(max(newValue, 0), 1), forKey: "GPControllerLayout") }
     }
 
     /// v2.59: on-screen controller opacity, percent 20-100.
@@ -399,6 +407,27 @@ enum GPSettingsStore {
         }
     }
 
+    /// Audit R-19: the opt-in sliders (dead zone,
+    /// sensitivity, vibration) were one-way — once moved,
+    /// the key's presence kept the feature on with no way
+    /// back to shipped behaviour. Removing the keys is
+    /// the opt-out; every reader treats absence as
+    /// shipped exactly.
+    static func resetStickAndVibrationToDefaults() {
+        for key in ["GPControllerDeadZone",
+                    "GPControllerSensitivity",
+                    "GPVibrationIntensity"] {
+            UserDefaults.standard.removeObject(forKey: key)
+        }
+    }
+
+    static var stickOrVibrationCustomised: Bool {
+        ["GPControllerDeadZone", "GPControllerSensitivity",
+         "GPVibrationIntensity"].contains {
+            UserDefaults.standard.object(forKey: $0) != nil
+        }
+    }
+
     /// v2.60: which keyboard opens over the stream —
     /// 0 = phone keyboard, 1 = full PC keyboard. The stream
     /// view reads the same key ("GPKeyboardMode") and the
@@ -453,6 +482,9 @@ enum GPSettingsStore {
 /// so the active profile can no longer diverge from the
 /// selected host.
 enum GPHostProfiles {
+    /// Audit D-08: profile read-modify-write + globals
+    /// apply are one critical section.
+    private static let lock = NSRecursiveLock()
     private static let storeKey = "GPHostProfilesV1"
     private static let activeKeyKey = "GPHostProfileActiveKeyV1"
 
@@ -508,8 +540,20 @@ enum GPHostProfiles {
     /// shipped defaults for any field a missing settings
     /// record cannot supply (the A-18 state), so seeding
     /// still records a complete bundle.
+    /// Audit D-25: the bundle covers the whole stream/
+    /// control setup, not just size/bitrate/layout —
+    /// codec, audio, controls level, aspect, keyboard,
+    /// top-buttons and stick/vibration feel travel with
+    /// the PC too. The opt-in sliders store -1 when
+    /// unset so applying restores "never moved" exactly
+    /// (key absence), never opts a PC in by switching.
     private static func currentBundle() -> [String: Double] {
         let cur = GPSettingsStore.current()
+        let defaults = UserDefaults.standard
+        func optIn(_ key: String) -> Double {
+            defaults.object(forKey: key) == nil
+                ? -1 : defaults.double(forKey: key)
+        }
         return [
             "width": Double(cur?.width?.intValue ?? 1920),
             "height": Double(cur?.height?.intValue ?? 1080),
@@ -520,7 +564,42 @@ enum GPHostProfiles {
             "opacity": GPSettingsStore.controllerOpacityPercent,
             "size": GPSettingsStore.controllerSizePercent,
             "optimize": (cur?.optimizeGames ?? true) ? 1 : 0,
+            "codec": Double(cur.map {
+                GPSettingsStore.codecPref(of: $0) } ?? 0),
+            "audioChannels": Double(cur?.audioConfig?.intValue ?? 2),
+            "oscLevel": Double(cur?.onscreenControls?.intValue ?? 3),
+            "aspect": Double(GPSettingsStore.displayAspectMode),
+            "keyboard": Double(GPSettingsStore.keyboardMode),
+            "topButtonsHidden": GPSettingsStore.topButtonsHidden ? 1 : 0,
+            "deadZone": optIn("GPControllerDeadZone"),
+            "sensitivity": optIn("GPControllerSensitivity"),
+            "vibration": optIn("GPVibrationIntensity"),
         ]
+    }
+
+    /// Audit D-25: global control positions are part of
+    /// the profile too (nested raw field; the Double
+    /// bundle cannot hold them).
+    private static func currentPositions()
+        -> [String: [String: [Double]]] {
+        var rawPositions: [String: Any] = [:]
+        for bucket in GPPerGameSettings.positionBuckets {
+            if let stored = UserDefaults.standard.dictionary(
+                forKey: "GPControllerPositions.v1." + bucket) {
+                rawPositions[bucket] = stored
+            }
+        }
+        return GPPerGameSettings.validatedPositions(rawPositions)
+            ?? [:]
+    }
+
+    /// Merge a bundle AND the current positions into a
+    /// raw entry (snapshot/seed paths).
+    private static func mergedRawEntryWithPositions(
+        _ existing: Any?, bundle: [String: Double]) -> [String: Any] {
+        var entry = mergedRawEntry(existing, bundle: bundle)
+        entry["positions"] = currentPositions()
+        return entry
     }
 
     /// Apply a bundle to the globals, clamped to the same
@@ -543,23 +622,114 @@ enum GPHostProfiles {
                               Double(range.upperBound))
             return Int(clamped)
         }
+        // Audit R-25/D-11: validate the whole bundle
+        // before touching anything, and apply the
+        // defaults-side fields only after the settings
+        // record save confirms — a failed/partial apply
+        // must not leave half of one PC's profile in the
+        // globals to be snapshotted into another's.
+        // Fields absent from an older bundle keep the
+        // current global (partial bundles stay partial,
+        // they do not reset the rest to defaults).
+        let cur = GPSettingsStore.current()
+        func optField(_ name: String, _ range: ClosedRange<Int>)
+            -> Int? {
+            guard bundle[name] != nil else { return nil }
+            return intField(name, range.lowerBound, range)
+        }
         let saved = GPSettingsStore.save(
-            width: intField("width", 1920, 320...7680),
-            height: intField("height", 1080, 240...4320),
-            fps: intField("fps", 60, 1...240),
-            bitrateKbps: intField("bitrateKbps", 20000, 1000...200000),
-            optimizeGames: (bundle["optimize"] ?? 1) != 0,
-            absoluteTouchMode: (bundle["touchAbsolute"] ?? 0) != 0)
+            width: optField("width", 320...7680)
+                ?? cur?.width?.intValue ?? 1920,
+            height: optField("height", 240...4320)
+                ?? cur?.height?.intValue ?? 1080,
+            fps: optField("fps", 1...240)
+                ?? cur?.framerate?.intValue ?? 60,
+            bitrateKbps: optField("bitrateKbps", 1000...200000)
+                ?? cur?.bitrate?.intValue ?? 20000,
+            codec: optField("codec", 0...3).map { UInt32($0) },
+            audioChannels: optField("audioChannels", 2...8),
+            onscreenControls: optField("oscLevel", 0...3),
+            optimizeGames: bundle["optimize"].map { $0 != 0 },
+            absoluteTouchMode: bundle["touchAbsolute"].map { $0 != 0 })
         guard saved else { return false }
-        GPSettingsStore.controllerLayout =
-            intField("layout", GPSettingsStore.controllerLayout, 0...1)
+        if bundle["layout"] != nil {
+            GPSettingsStore.controllerLayout =
+                intField("layout", GPSettingsStore.controllerLayout, 0...1)
+        }
         if let opacity = bundle["opacity"], opacity.isFinite {
             GPSettingsStore.controllerOpacityPercent = opacity
         }
         if let size = bundle["size"], size.isFinite {
             GPSettingsStore.controllerSizePercent = size
         }
+        if bundle["aspect"] != nil {
+            GPSettingsStore.displayAspectMode =
+                intField("aspect", GPSettingsStore.displayAspectMode, 0...5)
+        }
+        if bundle["keyboard"] != nil {
+            GPSettingsStore.keyboardMode =
+                intField("keyboard", GPSettingsStore.keyboardMode, 0...1)
+        }
+        if let hidden = bundle["topButtonsHidden"], hidden.isFinite {
+            GPSettingsStore.topButtonsHidden = hidden != 0
+        }
+        // Opt-in sliders: -1 restores key absence.
+        func applyOptIn(_ field: String, _ key: String,
+                        _ range: ClosedRange<Double>) {
+            guard let value = bundle[field], value.isFinite
+            else { return }
+            if value < 0 {
+                UserDefaults.standard.removeObject(forKey: key)
+            } else {
+                UserDefaults.standard.set(
+                    min(max(value, range.lowerBound), range.upperBound),
+                    forKey: key)
+            }
+        }
+        applyOptIn("deadZone", "GPControllerDeadZone", 0...30)
+        applyOptIn("sensitivity", "GPControllerSensitivity", 50...150)
+        applyOptIn("vibration", "GPVibrationIntensity", 0...100)
         return true
+    }
+
+    /// Audit D-25: apply a bundle's stored positions
+    /// (only when the bundle carries the field; older
+    /// bundles leave positions as they are).
+    private static func applyPositions(fromRawEntry raw: Any?) {
+        guard let entry = raw as? [String: Any],
+              let stored = entry["positions"] else { return }
+        let positions = GPPerGameSettings.validatedPositions(stored)
+            ?? [:]
+        for bucket in GPPerGameSettings.positionBuckets {
+            let key = "GPControllerPositions.v1." + bucket
+            if let groups = positions[bucket], !groups.isEmpty {
+                UserDefaults.standard.set(groups, forKey: key)
+            } else {
+                UserDefaults.standard.removeObject(forKey: key)
+            }
+        }
+    }
+
+    /// Audit D-11: bound the profile store. Entries
+    /// beyond the cap that decode to usable bundles are
+    /// dropped oldest-key-first (deterministic); the
+    /// profile being switched to and the active one are
+    /// never dropped, and mistyped entries are preserved
+    /// (D-04) rather than evicted by the cap.
+    private static func cappedRawStore(
+        _ raw: [String: Any], keeping newKey: String)
+        -> [String: Any] {
+        let cap = 32
+        guard raw.count > cap else { return raw }
+        var result = raw
+        let protected: Set<String> = [newKey, activeProfileKey ?? ""]
+        for key in raw.keys.sorted() where result.count > cap {
+            if protected.contains(key) { continue }
+            if raw[key] is [String: Any] {
+                result.removeValue(forKey: key)
+            }
+        }
+        return result
     }
 
     /// The one switch hook, called from
@@ -574,6 +744,7 @@ enum GPHostProfiles {
     /// restore after a pre-fix divergence) and otherwise
     /// changes nothing.
     static func switchTo(host: TemporaryHost, previous: TemporaryHost?) {
+        lock.lock(); defer { lock.unlock() }
         // No settings record (the A-18 state): the globals
         // cannot be read or written, so snapshotting or
         // seeding now would overwrite a real bundle with
@@ -591,13 +762,16 @@ enum GPHostProfiles {
         let snapshotKey = active
             ?? previous.map { gpHostProfileKey($0) }
         if let snapshotKey = snapshotKey, snapshotKey != newKey {
-            raw[snapshotKey] = mergedRawEntry(
+            raw[snapshotKey] = mergedRawEntryWithPositions(
                 raw[snapshotKey], bundle: currentBundle())
         }
 
         let knownFields: Set<String> = [
             "width", "height", "fps", "bitrateKbps", "layout",
-            "touchAbsolute", "opacity", "size", "optimize"]
+            "touchAbsolute", "opacity", "size", "optimize",
+            "codec", "audioChannels", "oscLevel", "aspect",
+            "keyboard", "topButtonsHidden", "deadZone",
+            "sensitivity", "vibration"]
         func usable(_ bundle: [String: Double]?) -> [String: Double]? {
             guard let bundle = bundle,
                   !knownFields.isDisjoint(with: bundle.keys)
@@ -629,22 +803,24 @@ enum GPHostProfiles {
         }
 
         if let bundle = bundle {
-            raw[newKey] = mergedRawEntry(raw[newKey], bundle: bundle)
-            writeRawStore(raw)
+            // Keep the stored entry (incl. positions)
+            // exactly; only the snapshot above changed.
+            writeRawStore(cappedRawStore(raw, keeping: newKey))
             // Only mark the profile active once its bundle
             // actually landed; a missing settings record
             // keeps the old active key so the next switch
             // retries instead of snapshotting globals that
             // were never this host's into its profile.
             if applyBundle(bundle) {
+                applyPositions(fromRawEntry: raw[newKey])
                 UserDefaults.standard.set(newKey, forKey: activeKeyKey)
             }
         } else {
             // First switch to this host: seed from the
             // current globals, change nothing.
-            raw[newKey] = mergedRawEntry(
+            raw[newKey] = mergedRawEntryWithPositions(
                 raw[newKey], bundle: currentBundle())
-            writeRawStore(raw)
+            writeRawStore(cappedRawStore(raw, keeping: newKey))
             UserDefaults.standard.set(newKey, forKey: activeKeyKey)
         }
     }
@@ -658,17 +834,45 @@ enum GPHostProfiles {
     /// state, so re-adding the PC restores it.
     static func snapshotAndClearActiveIfRemoved(
         host: TemporaryHost) {
+        lock.lock(); defer { lock.unlock() }
         guard let active = activeProfileKey,
               active == gpHostProfileKey(host)
                 || gpHostProfileAliasKeys(host).contains(active)
         else { return }
         if GPSettingsStore.current() != nil {
             var raw = rawStore()
-            raw[active] = mergedRawEntry(
+            raw[active] = mergedRawEntryWithPositions(
                 raw[active], bundle: currentBundle())
             writeRawStore(raw)
         }
         UserDefaults.standard.removeObject(forKey: activeKeyKey)
+    }
+
+    /// Audit R-08: merge fields into one host's stored
+    /// bundle without touching the globals or the active
+    /// profile (diagnostics Apply for a PC that is not
+    /// the current one). Seeds the rest of the bundle
+    /// from the current globals only when the host has
+    /// no usable bundle yet, so a later switch does not
+    /// apply a three-field bundle's defaults.
+    static func updateBundle(host: TemporaryHost,
+                             fields: [String: Double]) {
+        lock.lock(); defer { lock.unlock() }
+        let key = gpHostProfileKey(host)
+        var raw = rawStore()
+        let existing = decoded(raw)[key]
+        let knownFields: Set<String> = [
+            "width", "height", "fps", "bitrateKbps", "layout",
+            "touchAbsolute", "opacity", "size", "optimize",
+            "codec", "audioChannels", "oscLevel", "aspect",
+            "keyboard", "topButtonsHidden", "deadZone",
+            "sensitivity", "vibration"]
+        var bundle = (existing != nil
+            && !knownFields.isDisjoint(with: existing!.keys))
+            ? existing! : currentBundle()
+        for (field, value) in fields { bundle[field] = value }
+        raw[key] = mergedRawEntry(raw[key], bundle: bundle)
+        writeRawStore(raw)
     }
 
     /// Settings note: which PC's profile the globals hold.
@@ -707,6 +911,7 @@ final class GPGroupCBridge: NSObject {
             defaults.removeObject(forKey: GPPerGameSettings.activeOpacityKey)
             defaults.removeObject(forKey: GPPerGameSettings.activeSizeKey)
             defaults.removeObject(forKey: GPPerGameSettings.activePositionsKey)
+            defaults.removeObject(forKey: GPPerGameSettings.activeTouchKey)
             return nil
         }
         defaults.set(GPCatalog.appKey(host: host, app: app),
@@ -729,6 +934,11 @@ final class GPGroupCBridge: NSObject {
         } else {
             defaults.removeObject(forKey: GPPerGameSettings.activeSizeKey)
         }
+        if let touch = override.touchAbsolute {
+            defaults.set(touch, forKey: GPPerGameSettings.activeTouchKey)
+        } else {
+            defaults.removeObject(forKey: GPPerGameSettings.activeTouchKey)
+        }
         if let positions = override.positions, override.hasPositions {
             defaults.set(positions,
                          forKey: GPPerGameSettings.activePositionsKey)
@@ -748,6 +958,9 @@ final class GPGroupCBridge: NSObject {
         }
         if let size = override.sizePercent {
             result["sizePercent"] = NSNumber(value: size)
+        }
+        if let touch = override.touchAbsolute {
+            result["touchAbsolute"] = NSNumber(value: touch)
         }
         return result as NSDictionary
     }
@@ -954,6 +1167,12 @@ enum GPControllerLayoutFile {
                           dx.isFinite, dy.isFinite else {
                         return fail("That layout file has invalid control positions.")
                     }
+                    // Audit R-23: out-of-reach offsets are
+                    // rejected, not silently clamped into a
+                    // different layout than the file describes.
+                    guard abs(dx) <= 0.6, abs(dy) <= 0.6 else {
+                        return fail("That layout file moves a control further than the editor allows.")
+                    }
                 }
             }
             positions = GPPerGameSettings.validatedPositions(buckets) ?? [:]
@@ -1052,6 +1271,11 @@ final class GPSettingsViewController: GPBaseViewController,
 
     @objc private func settingsLayoutChanged(_ sender: UISegmentedControl) {
         GPSettingsStore.controllerLayout = sender.selectedSegmentIndex
+    }
+
+    @objc private func resetStickTapped() {
+        GPSettingsStore.resetStickAndVibrationToDefaults()
+        performContentRebuild()
     }
 
     @objc private func moveControlsTapped() {
@@ -1430,6 +1654,19 @@ final class GPSettingsViewController: GPBaseViewController,
         dynamicStack.addArrangedSubview(gpVibrationIntensityCard { percent in
             GPSettingsStore.vibrationIntensityPercent = percent
         })
+        // Audit R-19: a way back to shipped stick/vibration
+        // behaviour (removes the opt-in keys).
+        if GPSettingsStore.stickOrVibrationCustomised {
+            let resetStickRow = GPRow()
+            resetStickRow.titleLabel.text =
+                "Reset stick & vibration to defaults"
+            resetStickRow.subtitle =
+                "Dead zone, sensitivity and vibration return to the original behaviour"
+            resetStickRow.addTarget(
+                self, action: #selector(resetStickTapped),
+                for: .touchUpInside)
+            dynamicStack.addArrangedSubview(resetStickRow)
+        }
 
         // v2.60: drag-to-move position editor (standalone
         // preview; the stream menu opens the same editor over
@@ -2531,7 +2768,12 @@ final class GPStreamPanelViewController: UIViewController {
         // Relative is the trackpad-style drag.
         stack.addArrangedSubview(gpSectionHeader("Touch"))
         let touchMode = gpSegmented(items: ["Relative", "Absolute"])
-        touchMode.selectedSegmentIndex = cur.absoluteTouchMode ? 1 : 0
+        // Audit D-25: show this game's touch mode when it
+        // has one (transient launch key), else global.
+        let activeTouch = UserDefaults.standard
+            .object(forKey: GPPerGameSettings.activeTouchKey) as? NSNumber
+        touchMode.selectedSegmentIndex =
+            activeTouch?.intValue ?? (cur.absoluteTouchMode ? 1 : 0)
         touchMode.addTarget(self, action: #selector(touchModeChanged(_:)), for: .valueChanged)
         stack.addArrangedSubview(gpStreamPanelCard(title: "Touchpad mode", control: touchMode))
         stack.addArrangedSubview(gpLabel(
@@ -2609,6 +2851,16 @@ final class GPStreamPanelViewController: UIViewController {
 
     @objc private func touchModeChanged(_ sender: UISegmentedControl) {
         let absolute = sender.selectedSegmentIndex == 1
+        // Audit D-25: with a per-game override running,
+        // touch mode belongs to that game.
+        if GPPerGameSettings.updateActiveStreamOverride(
+            touchAbsolute: absolute ? 1 : 0) {
+            UserDefaults.standard.set(
+                absolute ? 1 : 0,
+                forKey: GPPerGameSettings.activeTouchKey)
+            delegate?.streamPanelDidChangeTouchMode(absolute)
+            return
+        }
         guard GPSettingsStore.save(absoluteTouchMode: absolute) else {
             // Save failed: snap back to what is persisted.
             sender.selectedSegmentIndex =
@@ -3299,6 +3551,15 @@ final class GPPerGameSettingsViewController: GPBaseViewController {
         let fpsControl = gpSegmented(items: ["Global"] + rates.map { "\($0)" })
         fpsControl.selectedSegmentIndex = override.fps
             .flatMap { rates.firstIndex(of: $0) }.map { $0 + 1 } ?? 0
+        // Audit R-17: same display cap as global stream
+        // settings — rates this display cannot show are
+        // disabled (an already-stored one stays selectable
+        // so it round-trips), with the note below.
+        for (index, rate) in rates.enumerated()
+        where rate > GPSettingsStore.displayMaxFps
+            && rate != override.fps {
+            fpsControl.setEnabled(false, forSegmentAt: index + 1)
+        }
         objc_setAssociatedObject(fpsControl, &Self.ratesKey, rates,
                                  .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
         fpsControl.addTarget(self, action: #selector(fpsChanged(_:)),
@@ -3306,6 +3567,11 @@ final class GPPerGameSettingsViewController: GPBaseViewController {
         dynamicStack.addArrangedSubview(gpStreamPanelCard(
             title: "Frame rate (global: \(GPSettingsStore.fpsSummary(stored: global?.framerate?.intValue ?? 60)))",
             control: fpsControl))
+        if (override.fps ?? 0) > GPSettingsStore.displayMaxFps {
+            dynamicStack.addArrangedSubview(gpLabel(
+                "This display shows at most \(GPSettingsStore.displayMaxFps) fps, so this game runs at \(GPSettingsStore.displayMaxFps) fps even though \(override.fps ?? 0) is selected.",
+                font: GPFont.body(13), color: GPColor.textSecondary, lines: 0))
+        }
 
         // Bitrate: a Global switch plus the panel's stepper.
         let bitrateRow = GPSwitchRow()
@@ -3364,6 +3630,18 @@ final class GPPerGameSettingsViewController: GPBaseViewController {
         dynamicStack.addArrangedSubview(gpStreamPanelCard(
             title: "Controller layout (global: \(GPSettingsStore.controllerLayout == 1 ? "Xbox" : "PS5"))",
             control: layout))
+
+        // Audit D-25: per-game touch mode.
+        let touchControl = gpSegmented(
+            items: ["Global", "Relative", "Absolute"])
+        touchControl.selectedSegmentIndex =
+            override.touchAbsolute.map { $0 + 1 } ?? 0
+        touchControl.addTarget(
+            self, action: #selector(touchChanged(_:)),
+            for: .valueChanged)
+        dynamicStack.addArrangedSubview(gpStreamPanelCard(
+            title: "Touch mode (global: \((global?.absoluteTouchMode ?? false) ? "Absolute" : "Relative"))",
+            control: touchControl))
 
         // Safe-B: per-game touch controls — opacity, size
         // and moved positions for this game only, each
@@ -3485,6 +3763,13 @@ final class GPPerGameSettingsViewController: GPBaseViewController {
     @objc private func layoutChanged(_ sender: UISegmentedControl) {
         var value = current
         value.layout = sender.selectedSegmentIndex <= 0
+            ? nil : sender.selectedSegmentIndex - 1
+        save(value)
+    }
+
+    @objc private func touchChanged(_ sender: UISegmentedControl) {
+        var value = current
+        value.touchAbsolute = sender.selectedSegmentIndex <= 0
             ? nil : sender.selectedSegmentIndex - 1
         save(value)
     }
@@ -3672,8 +3957,11 @@ final class GPConnectionDiagnosticsViewController: GPBaseViewController {
         // sits below the tier's bitrate.
         if let speed = results["speedMbpsEstimate"]?.doubleValue,
            speed > 0, speed * 1000 < Double(bitrateKbps) {
+            // Audit R-07: floor is the stepper minimum
+            // (1 Mb/s), not 3 — a measured ~1 Mb/s link
+            // must not be "capped" up to 3 Mb/s.
             let capped = Int((speed * 0.8).rounded(.down)) * 1000
-            bitrateKbps = min(max(capped, 3000), bitrateKbps)
+            bitrateKbps = min(max(capped, 1000), bitrateKbps)
             if bitrateKbps < 10000 {
                 width = 1280; height = 720
             }
@@ -3683,6 +3971,24 @@ final class GPConnectionDiagnosticsViewController: GPBaseViewController {
 
     @objc private func applySuggestionTapped() {
         guard let suggestion = suggestion() else { return }
+        // Audit R-08: applying a suggestion measured on a
+        // PC that is not current must not write the
+        // globals (the current PC's profile). It lands in
+        // the tested PC's own profile bundle instead.
+        let currentHost = gpCurrentHost()
+        let isCurrentHost = currentHost === host
+            || (!(host.uuid?.isEmpty ?? true)
+                && currentHost?.uuid == host.uuid)
+        if !isCurrentHost {
+            GPHostProfiles.updateBundle(host: host, fields: [
+                "width": Double(suggestion.width),
+                "height": Double(suggestion.height),
+                "bitrateKbps": Double(suggestion.bitrateKbps),
+            ])
+            appliedSuggestion = true
+            performContentRebuild()
+            return
+        }
         // Tap-to-apply only, and only a confirmed save
         // counts as applied (the panel Apply rule).
         if GPSettingsStore.save(width: suggestion.width,
@@ -3774,13 +4080,13 @@ final class GPConnectionDiagnosticsViewController: GPBaseViewController {
                         && currentHost?.uuid == host.uuid)
                 if !isCurrentHost {
                     dynamicStack.addArrangedSubview(gpLabel(
-                        "This isn't your current PC — Apply would save to your current stream settings. Switch computer first if you want these settings kept for \(host.gpDisplayName(fallback: "this PC")).",
+                        "This isn't your current PC — Apply saves these settings to \(host.gpDisplayName(fallback: "this PC"))'s own profile, so they take effect when you switch to it. Your current PC's settings stay untouched.",
                         font: GPFont.body(13),
                         color: GPColor.textSecondary, lines: 0))
                 }
                 if appliedSuggestion {
                     dynamicStack.addArrangedSubview(gpLabel(
-                        "Applied — \(suggestedText) is saved and will be used from the next stream. Frame rate and codec were left as they are.",
+                        "Applied — \(suggestedText) is saved for \(host.gpDisplayName(fallback: "this PC")) and will be used from its next stream. Frame rate and codec were left as they are.",
                         font: GPFont.body(13, weight: .semibold),
                         color: GPColor.accent, lines: 0))
                 } else {

@@ -424,6 +424,14 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
     [UIApplication sharedApplication].idleTimerDisabled = YES;
     
     _settings = [[[DataManager alloc] init] getSettings];
+    // Audit D-25: per-game touch mode for this stream
+    // only (transient launch key; in-memory settings
+    // copy, the global record is untouched).
+    NSNumber *gpActiveTouch = [[NSUserDefaults standardUserDefaults]
+        objectForKey:@"GPActiveStreamTouchAbsolute"];
+    if ([gpActiveTouch isKindOfClass:[NSNumber class]]) {
+        _settings.absoluteTouchMode = gpActiveTouch.intValue == 1;
+    }
     
     _stageLabel = [[UILabel alloc] init];
     [_stageLabel setUserInteractionEnabled:NO];

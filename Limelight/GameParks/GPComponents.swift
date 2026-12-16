@@ -1851,6 +1851,10 @@ final class GPMessageView: UIView {
 /// the game page), and any game's classic shelf can be set
 /// per game. Neither touches Sunshine or the host.
 enum GPAppPrefs {
+    /// Audit D-08: caches + read-modify-write setters are
+    /// not thread-safe; every entry point takes this
+    /// (recursive: setters call the cached readers).
+    private static let lock = NSRecursiveLock()
     private static let shownHiddenKey = "GPShownHiddenAppKeysV1"
     private static let classicOverrideKey = "GPClassicOverrideV1"
 
@@ -2058,6 +2062,7 @@ enum GPAppPrefs {
     /// through the same alias enumeration.
     static func keyAliases(host: TemporaryHost,
                            app: TemporaryApp) -> [String] {
+        lock.lock(); defer { lock.unlock() }
         let current = GPCatalog.appKey(host: host, app: app)
         // appKey registered the enumeration (first claim
         // wins across current keys); fall back to a direct
@@ -2093,12 +2098,14 @@ enum GPAppPrefs {
     }
 
     static func isShownDespiteHidden(host: TemporaryHost, app: TemporaryApp) -> Bool {
+        lock.lock(); defer { lock.unlock() }
         _ = shownHiddenKeys() // populate the match cache
         let aliases = Set(keyAliases(host: host, app: app))
         return !aliases.isDisjoint(with: shownHiddenMatchCache ?? [])
     }
 
     static func setShownDespiteHidden(_ shown: Bool, host: TemporaryHost, app: TemporaryApp) {
+        lock.lock(); defer { lock.unlock() }
         var keys = shownHiddenKeys()
         let key = GPCatalog.appKey(host: host, app: app)
         // Round-32: drop every alias form, so toggling off
@@ -2151,6 +2158,7 @@ enum GPAppPrefs {
     /// catalog, then the known own-install classics its list
     /// misses. Exact/phrase matches only, like the catalog.
     static func isClassic(host: TemporaryHost, app: TemporaryApp) -> Bool {
+        lock.lock(); defer { lock.unlock() }
         let overrides = classicOverrides()
         let canonical = classicCanonicalCache ?? [:]
         // Most specific alias first: a current-key override
@@ -2171,6 +2179,7 @@ enum GPAppPrefs {
     }
 
     static func setClassicOverride(_ classic: Bool, host: TemporaryHost, app: TemporaryApp) {
+        lock.lock(); defer { lock.unlock() }
         var overrides = classicOverrides()
         let key = GPCatalog.appKey(host: host, app: app)
         // Round-32: migrate alias forms to the current key.
@@ -2179,17 +2188,30 @@ enum GPAppPrefs {
             !Self.matchesAlias($0.key, aliases: aliases)
         }
         overrides[key] = classic
+        // Audit D-21: recency order sidecar, so cap
+        // eviction drops the least-recently-set override
+        // instead of an arbitrary dictionary entry.
+        var order = (UserDefaults.standard.array(
+            forKey: "GPClassicOverrideOrderV1") ?? [])
+            .compactMap { $0 as? String }
+            .filter { overrides[$0] != nil && $0 != key }
+        order.append(key)
         if overrides.count > 500 {
-            // Round-31: dictionary order is arbitrary, so
-            // prefix(500) could evict the override just set.
-            // Pin it and keep 499 others.
-            var kept: [String: Bool] = [key: classic]
-            for (otherKey, value) in overrides where otherKey != key {
-                if kept.count >= 500 { break }
-                kept[otherKey] = value
+            let known = Set(order)
+            // Unknown-age entries evict first (sorted,
+            // deterministic), then oldest by recency.
+            var evictable = overrides.keys
+                .filter { $0 != key && !known.contains($0) }
+                .sorted()
+                + order.filter { $0 != key }
+            while overrides.count > 500, !evictable.isEmpty {
+                overrides.removeValue(forKey: evictable.removeFirst())
             }
-            overrides = kept
+            order = order.filter { overrides[$0] != nil }
         }
+        UserDefaults.standard.set(
+            Array(order.suffix(500)),
+            forKey: "GPClassicOverrideOrderV1")
         classicOverrideCache = overrides
         rebuildClassicCanonicalCache(overrides)
         // D-04: merge into the raw store so mistyped
@@ -2237,6 +2259,9 @@ struct GPPerGameOverride: Equatable {
     /// the global opacity/size exactly as before.
     var opacityPercent: Int?
     var sizePercent: Int?
+    /// Audit D-25: per-game touch mode (0 relative,
+    /// 1 absolute); nil follows the global touch mode.
+    var touchAbsolute: Int?
     /// Moved-control positions for this game, bucket
     /// ("full.xbox" etc.) -> group -> [dx, dy] fractions,
     /// the position editor's own shape. Stored apart from
@@ -2252,7 +2277,7 @@ struct GPPerGameOverride: Equatable {
         width == nil && height == nil && fps == nil
             && bitrateKbps == nil && layout == nil
             && opacityPercent == nil && sizePercent == nil
-            && !hasPositions
+            && touchAbsolute == nil && !hasPositions
     }
 
     /// Short badge text, e.g. "1080p60 · 10 Mb/s · Xbox".
@@ -2278,6 +2303,10 @@ struct GPPerGameOverride: Equatable {
         if let sizePercent = sizePercent {
             parts.append("Size \(sizePercent)%")
         }
+        if let touchAbsolute = touchAbsolute {
+            parts.append(touchAbsolute == 1
+                ? "Absolute touch" : "Relative touch")
+        }
         if hasPositions {
             parts.append("Moved controls")
         }
@@ -2286,6 +2315,9 @@ struct GPPerGameOverride: Equatable {
 }
 
 enum GPPerGameSettings {
+    /// Audit D-08: read-modify-write store; recursive
+    /// because clear() routes through save().
+    private static let lock = NSRecursiveLock()
     private static let storeKey = "GPPerGameSettingsV1"
     /// Safe-B: per-game moved-control positions, app key ->
     /// bucket -> group -> [dx, dy]. A separate store: the
@@ -2309,6 +2341,7 @@ enum GPPerGameSettings {
     static let activeOpacityKey = "GPActiveStreamOpacity"
     static let activeSizeKey = "GPActiveStreamSize"
     static let activePositionsKey = "GPActiveStreamPositions"
+    static let activeTouchKey = "GPActiveStreamTouchAbsolute"
 
     /// The position editor's buckets and groups — the only
     /// names a stored/imported position may use.
@@ -2419,6 +2452,7 @@ enum GPPerGameSettings {
         // Safe-B: same ranges the global sliders offer.
         result.opacityPercent = field("opacityPercent", 20...100)
         result.sizePercent = field("sizePercent", 70...130)
+        result.touchAbsolute = field("touchAbsolute", 0...1)
         return result
     }
 
@@ -2428,6 +2462,7 @@ enum GPPerGameSettings {
     /// game has no override — the common case.
     static func override(host: TemporaryHost,
                          app: TemporaryApp) -> GPPerGameOverride? {
+        lock.lock(); defer { lock.unlock() }
         let aliases = GPAppPrefs.keyAliases(host: host, app: app)
         // Safe-B: positions live in their own store; a game
         // with only moved controls still has an override.
@@ -2468,6 +2503,7 @@ enum GPPerGameSettings {
     /// a legacy-spelled entry cannot resurface.
     static func save(_ override: GPPerGameOverride,
                      host: TemporaryHost, app: TemporaryApp) {
+        lock.lock(); defer { lock.unlock() }
         var all = store()
         let key = GPCatalog.appKey(host: host, app: app)
         let aliases = Set(GPAppPrefs.keyAliases(host: host, app: app))
@@ -2477,20 +2513,40 @@ enum GPPerGameSettings {
         }
         if !override.isEmpty {
             var raw: [String: Int] = [:]
-            if let width = override.width, let height = override.height {
+            if let width = override.width, let height = override.height,
+               (320...7680).contains(width),
+               (240...4320).contains(height) {
                 raw["width"] = width
                 raw["height"] = height
             }
-            if let fps = override.fps { raw["fps"] = fps }
-            if let bitrate = override.bitrateKbps {
+            // Audit D-10: writes are validated to the same
+            // ranges reads enforce — an out-of-range field
+            // is dropped, never stored to shadow aliases
+            // or build an invalid stream config later.
+            if let fps = override.fps, (1...240).contains(fps) {
+                raw["fps"] = fps
+            }
+            if let bitrate = override.bitrateKbps,
+               (1000...200000).contains(bitrate) {
                 raw["bitrateKbps"] = bitrate
             }
-            if let layout = override.layout { raw["layout"] = layout }
+            if let layout = override.layout,
+               (0...1).contains(layout) {
+                raw["layout"] = layout
+            }
+            if let touch = override.touchAbsolute,
+               (0...1).contains(touch) {
+                raw["touchAbsolute"] = touch
+            }
             if let opacity = override.opacityPercent {
                 raw["opacityPercent"] = min(max(opacity, 20), 100)
             }
             if let size = override.sizePercent {
                 raw["sizePercent"] = min(max(size, 70), 130)
+            }
+            if !raw.isEmpty {
+                // Audit D-10: recency stamp for cap eviction.
+                raw["updatedAt"] = Int(Date().timeIntervalSince1970)
             }
             // A positions-only override writes no Int entry:
             // an empty raw dict would read back as "entry
@@ -2528,13 +2584,18 @@ enum GPPerGameSettings {
         // Bounded like the other per-app stores, pinning
         // the entry just written.
         if all.count > 500 {
-            var kept: [String: [String: Int]] = [:]
-            if let justSet = all[key] { kept[key] = justSet }
-            for (otherKey, value) in all where otherKey != key {
-                if kept.count >= 500 { break }
-                kept[otherKey] = value
+            // Audit D-10: evict least-recently-updated
+            // (missing stamp = oldest), pinning the entry
+            // just written — not dictionary order.
+            let sorted = all.keys.sorted {
+                (all[$0]?["updatedAt"] ?? 0)
+                    < (all[$1]?["updatedAt"] ?? 0)
             }
-            all = kept
+            for otherKey in sorted where all.count > 500 {
+                if otherKey != key {
+                    all.removeValue(forKey: otherKey)
+                }
+            }
         }
         // D-04: merge into the raw store. Mistyped entries
         // and unknown fields of this game's entry survive;
@@ -2564,7 +2625,8 @@ enum GPPerGameSettings {
             var merged: [String: Any] = [:]
             let knownFields: Set<String> = [
                 "width", "height", "fps", "bitrateKbps",
-                "layout", "opacityPercent", "sizePercent"]
+                "layout", "opacityPercent", "sizePercent",
+                "touchAbsolute", "updatedAt"]
             for (field, fieldValue)
             in (rawStore()[key] as? [String: Any]) ?? [:]
             where !knownFields.contains(field) {
@@ -2592,7 +2654,9 @@ enum GPPerGameSettings {
         fps: Int? = nil,
         bitrateKbps: Int? = nil, layout: Int? = nil,
         opacityPercent: Int? = nil,
-        sizePercent: Int? = nil) -> Bool {
+        sizePercent: Int? = nil,
+        touchAbsolute: Int? = nil) -> Bool {
+        lock.lock(); defer { lock.unlock() }
         guard let key = UserDefaults.standard
                 .string(forKey: activeAppKeyKey), !key.isEmpty
         else { return false }
@@ -2615,10 +2679,17 @@ enum GPPerGameSettings {
         if let fps = fps, (1...240).contains(fps) {
             value.fps = fps
         }
-        if let bitrateKbps = bitrateKbps {
+        if let bitrateKbps = bitrateKbps,
+           (1000...200000).contains(bitrateKbps) {
             value.bitrateKbps = bitrateKbps
         }
-        if let layout = layout { value.layout = layout }
+        if let layout = layout, (0...1).contains(layout) {
+            value.layout = layout
+        }
+        if let touchAbsolute = touchAbsolute,
+           (0...1).contains(touchAbsolute) {
+            value.touchAbsolute = touchAbsolute
+        }
         if let opacityPercent = opacityPercent {
             value.opacityPercent = min(max(opacityPercent, 20), 100)
         }
@@ -2641,6 +2712,12 @@ enum GPPerGameSettings {
         if let size = value.sizePercent {
             updated["sizePercent"] = size
         }
+        if let touch = value.touchAbsolute {
+            updated["touchAbsolute"] = touch
+        }
+        if !updated.isEmpty {
+            updated["updatedAt"] = Int(Date().timeIntervalSince1970)
+        }
         // D-04: merge into the raw store — other games'
         // entries (mistyped included) and this entry's
         // unknown/mistyped fields survive a panel edit.
@@ -2662,6 +2739,7 @@ enum GPPerGameSettings {
     /// Whether the running stream has a per-game override
     /// (the panel stages/labels against it).
     static var activeStreamHasOverride: Bool {
+        lock.lock(); defer { lock.unlock() }
         guard let key = UserDefaults.standard
                 .string(forKey: activeAppKeyKey), !key.isEmpty
         else { return false }

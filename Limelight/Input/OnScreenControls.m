@@ -528,6 +528,69 @@ static float L3_Y;
     return scale;
 }
 
+// Audit R-05: the intra-cluster offset a layer spreads by
+// when the size scale grows the cluster. Derived from the
+// fixed layout geometry, NEVER from current positions:
+// BACK and START are separate position-editor groups, so
+// position-derived spread treated an editor move of one
+// pill as cluster geometry and drifted it (and the guide)
+// further on every size change. ABXY/D-pad centres cancel
+// their group offset, but geometry is exact there too and
+// stays right for hidden/stale layers.
+- (CGPoint) gpClusterSpreadOffsetForLayer:(CALayer*)layer {
+    BOOL frosted = [self gpFrosted];
+    float w = layer.bounds.size.width;
+    float h = layer.bounds.size.height;
+    // ABXY diamond (swap exchanges the frames, so the
+    // offset follows the frame the layer actually sits in).
+    CALayer* aSlot = _swapABXY ? _bButton : _aButton;
+    CALayer* bSlot = _swapABXY ? _aButton : _bButton;
+    CALayer* xSlot = _swapABXY ? _yButton : _xButton;
+    CALayer* ySlot = _swapABXY ? _xButton : _yButton;
+    if (layer == aSlot) {
+        return frosted ? CGPointMake(0, 38)
+            : CGPointMake(0, BUTTON_DIST + h / 2);
+    }
+    if (layer == bSlot) {
+        return frosted ? CGPointMake(38, 0)
+            : CGPointMake(BUTTON_DIST + w / 2, 0);
+    }
+    if (layer == xSlot) {
+        return frosted ? CGPointMake(-38, 0)
+            : CGPointMake(-(BUTTON_DIST + w / 2), 0);
+    }
+    if (layer == ySlot) {
+        return frosted ? CGPointMake(0, -38)
+            : CGPointMake(0, -(BUTTON_DIST + h / 2));
+    }
+    if (layer == _upButton) {
+        return frosted ? CGPointMake(0, -38)
+            : CGPointMake(0, -(D_PAD_DIST + h / 2));
+    }
+    if (layer == _downButton) {
+        return frosted ? CGPointMake(0, 38)
+            : CGPointMake(0, D_PAD_DIST + h / 2);
+    }
+    if (layer == _leftButton) {
+        return frosted ? CGPointMake(-38, 0)
+            : CGPointMake(-(D_PAD_DIST + w / 2), 0);
+    }
+    if (layer == _rightButton) {
+        return frosted ? CGPointMake(38, 0)
+            : CGPointMake(D_PAD_DIST + w / 2, 0);
+    }
+    if (frosted && (layer == _selectButton || layer == _startButton
+                    || layer == _frostGuide)) {
+        // setupXboxControls: BACK at 42% width, START at
+        // 58%, guide at the midpoint 4pt above their line.
+        float half = _controlArea.size.width * 0.08f;
+        if (layer == _selectButton) return CGPointMake(-half, 0);
+        if (layer == _startButton) return CGPointMake(half, 0);
+        return CGPointMake(0, -4);
+    }
+    return CGPointZero;
+}
+
 - (void) gpApplySizeTransforms {
     float scale = [self gpEffectiveSizeScale];
     if (_gpStickOuterBase > 0) {
@@ -536,27 +599,10 @@ static float L3_Y;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     for (CALayer* layer in [self gpAllControlLayers]) {
-        // v2.62: derive spread from layer.position (the
-        // untransformed centre), never layer.frame — frame
-        // already includes the previous transform, so reading
-        // it compounded the offset on every re-apply.
-        float dx = 0, dy = 0;
+        CGPoint spread = [self gpClusterSpreadOffsetForLayer:layer];
+        float dx = spread.x * (scale - 1.0f);
+        float dy = spread.y * (scale - 1.0f);
         float layerScale = scale;
-        if (layer == _aButton || layer == _bButton
-            || layer == _xButton || layer == _yButton) {
-            dx = (layer.position.x - BUTTON_CENTER_X) * (scale - 1.0f);
-            dy = (layer.position.y - BUTTON_CENTER_Y) * (scale - 1.0f);
-        } else if (layer == _upButton || layer == _downButton
-                   || layer == _leftButton || layer == _rightButton) {
-            dx = (layer.position.x - D_PAD_CENTER_X) * (scale - 1.0f);
-            dy = (layer.position.y - D_PAD_CENTER_Y) * (scale - 1.0f);
-        } else if ([self gpFrosted]
-                   && (layer == _selectButton || layer == _startButton
-                       || layer == _frostGuide)) {
-            float midX = (SELECT_X + START_X) / 2;
-            dx = (layer.position.x - midX) * (scale - 1.0f);
-            dy = (layer.position.y - SELECT_Y) * (scale - 1.0f);
-        }
         // LS/RS pulse sink composes with size, never replaces it.
         if (layer == _leftStick && (_gpPulseVisualFlags & LS_CLK_FLAG)) {
             layerScale = scale * 0.92f;
@@ -736,6 +782,15 @@ static float L3_Y;
     // artwork for the next show).
     [self gpRestorePulseVisual:YES];
     [self gpRestorePulseVisual:NO];
+    // Audit R-06: gpRestorePulseVisual re-applies the size
+    // transforms, so without this the draw* calls below
+    // would set frames under a live scale transform again
+    // (the exact corruption the identity reset above
+    // prevents) whenever a pulse was showing. Back to
+    // identity for the redraw; size re-applies at the end.
+    for (CALayer* gpLayer in [self gpAllControlLayers]) {
+        gpLayer.transform = CATransform3DIdentity;
+    }
     [_gpParkedAbxyTouches removeAllObjects];
     // v2.28: pressed-state dimming never carries across a layout
     // or level change.
@@ -862,6 +917,12 @@ static float L3_Y;
     // controls. gpApplyOpacity at the end recomputes the
     // size transforms from the shifted geometry.
     [self gpApplyPositionOffsets];
+    // Audit R-15: size transforms BEFORE the resume
+    // hit-test below, so a still-down finger is tested
+    // against the scaled artwork it sees, not the
+    // unscaled frames. (Re-applied at the end as before;
+    // idempotent now that spread is geometry-derived.)
+    [self gpApplySizeTransforms];
     if (gpLatchUiPresent && (l3Set || r3Set)) {
         _l3Button.borderWidth = l3Set ? 2.0f : 0.0f;
         _r3Button.borderWidth = r3Set ? 2.0f : 0.0f;
@@ -1699,6 +1760,13 @@ static float L3_Y;
             gpSensitivity = (float)(MIN(MAX(gpSensPercent, 50.0), 150.0) / 100.0);
         }
     }
+    // Audit R-09: once either slider is opted into, the
+    // range past the dead zone rescales to 0..1 so output
+    // is continuous at the edge. Both unset keeps the
+    // shipped response bit for bit.
+    BOOL gpStickTuned =
+        [gpStickDefaults objectForKey:@"GPControllerDeadZone"] != nil
+        || [gpStickDefaults objectForKey:@"GPControllerSensitivity"] != nil;
 
     for (UITouch* touch in touches) {
         CGPoint touchLocation = [touch locationInView:_view];
@@ -1719,7 +1787,17 @@ static float L3_Y;
             float yStickVal = (yLoc - LS_CENTER_Y) / (lsMaxY - LS_CENTER_Y);
             
             if (fabsf(xStickVal) < gpDeadZone) xStickVal = 0;
+            else if (gpStickTuned && gpDeadZone < 1.0f) {
+                xStickVal = (xStickVal > 0 ? 1.0f : -1.0f)
+                    * (fabsf(xStickVal) - gpDeadZone)
+                    / (1.0f - gpDeadZone);
+            }
             if (fabsf(yStickVal) < gpDeadZone) yStickVal = 0;
+            else if (gpStickTuned && gpDeadZone < 1.0f) {
+                yStickVal = (yStickVal > 0 ? 1.0f : -1.0f)
+                    * (fabsf(yStickVal) - gpDeadZone)
+                    / (1.0f - gpDeadZone);
+            }
             xStickVal *= gpSensitivity; // Safe-B (1.0 = shipped)
             yStickVal *= gpSensitivity;
             // Review-27: unit clamp — the box clamp above
@@ -1749,7 +1827,17 @@ static float L3_Y;
             float yStickVal = (yLoc - RS_CENTER_Y) / (rsMaxY - RS_CENTER_Y);
             
             if (fabsf(xStickVal) < gpDeadZone) xStickVal = 0;
+            else if (gpStickTuned && gpDeadZone < 1.0f) {
+                xStickVal = (xStickVal > 0 ? 1.0f : -1.0f)
+                    * (fabsf(xStickVal) - gpDeadZone)
+                    / (1.0f - gpDeadZone);
+            }
             if (fabsf(yStickVal) < gpDeadZone) yStickVal = 0;
+            else if (gpStickTuned && gpDeadZone < 1.0f) {
+                yStickVal = (yStickVal > 0 ? 1.0f : -1.0f)
+                    * (fabsf(yStickVal) - gpDeadZone)
+                    / (1.0f - gpDeadZone);
+            }
             xStickVal *= gpSensitivity; // Safe-B (1.0 = shipped)
             yStickVal *= gpSensitivity;
             float rsMagnitude = hypotf(xStickVal, yStickVal); // Review-27: see left stick
@@ -2690,8 +2778,9 @@ static float L3_Y;
     NSArray* pair = working[group] ?: @[@0, @0];
     working[group] = @[@([pair[0] floatValue] + dx / _controlArea.size.width),
                        @([pair[1] floatValue] + dy / _controlArea.size.height)];
-    // Size-slider cluster spread derives from centres/frames;
-    // recompute so BACK/START/guide spread follows the drag.
+    // Re-apply size transforms after the drag; spread is
+    // geometry-derived (R-05), so this only re-asserts the
+    // scale on the moved layers, never drifts them.
     [self gpApplySizeTransforms];
     return [self gpPositionGroupCenter:group];
 }

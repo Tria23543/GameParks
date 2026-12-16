@@ -1059,6 +1059,13 @@ static BOOL gpIsTypedSource(NSString *source) {
     unsigned short _gpPhoneRumbleHigh;
     unsigned short _gpPhoneRumbleLeftTrigger;
     unsigned short _gpPhoneRumbleRightTrigger;
+    // Audit R-12: last RAW pad rumble per controller
+    // number (@[low, high, leftTrigger, rightTrigger]),
+    // so a vibration-slider change can re-apply the
+    // steady rumble at the new scale immediately instead
+    // of waiting for the host's next rumble packet.
+    NSMutableDictionary<NSNumber*, NSMutableArray<NSNumber*>*>*
+        _gpLastPadRumble;
 }
 
 // UPDATE_BUTTON_FLAG(controller, flag, pressed)
@@ -1256,6 +1263,48 @@ static BOOL gpIsTypedSource(NSString *source) {
         return;
     }
     [self gpUpdatePhoneRumble];
+    // Audit R-12: re-apply each pad's steady rumble at
+    // the new scale now; hosts often send rumble only on
+    // change, so a held vibration otherwise kept the old
+    // strength until the next packet.
+    for (NSNumber* number in _gpLastPadRumble) {
+        Controller* controller = _controllers[number];
+        if (controller == nil) continue;
+        NSArray<NSNumber*>* raw = _gpLastPadRumble[number];
+        [controller.lowFreqMotor setMotorAmplitude:
+            [self gpScaledRumbleAmplitude:raw[0].unsignedShortValue]];
+        [controller.highFreqMotor setMotorAmplitude:
+            [self gpScaledRumbleAmplitude:raw[1].unsignedShortValue]];
+        [controller.leftTriggerMotor setMotorAmplitude:
+            [self gpScaledRumbleAmplitude:raw[2].unsignedShortValue]];
+        [controller.rightTriggerMotor setMotorAmplitude:
+            [self gpScaledRumbleAmplitude:raw[3].unsignedShortValue]];
+    }
+}
+
+// Audit R-12: remember raw amplitudes for refresh.
+- (void) gpRecordPadRumble:(unsigned short)controllerNumber
+                       low:(unsigned short)low
+                      high:(unsigned short)high
+               leftTrigger:(unsigned short)leftTrigger
+              rightTrigger:(unsigned short)rightTrigger
+                mainMotors:(BOOL)mainMotors {
+    if (_gpLastPadRumble == nil) {
+        _gpLastPadRumble = [NSMutableDictionary dictionary];
+    }
+    NSNumber* key = @(controllerNumber);
+    NSMutableArray<NSNumber*>* raw = _gpLastPadRumble[key];
+    if (raw == nil) {
+        raw = [@[@0, @0, @0, @0] mutableCopy];
+        _gpLastPadRumble[key] = raw;
+    }
+    if (mainMotors) {
+        raw[0] = @(low);
+        raw[1] = @(high);
+    } else {
+        raw[2] = @(leftTrigger);
+        raw[3] = @(rightTrigger);
+    }
 }
 
 -(void) rumble:(unsigned short)controllerNumber lowFreqMotor:(unsigned short)lowFreqMotor highFreqMotor:(unsigned short)highFreqMotor
@@ -1293,6 +1342,9 @@ static BOOL gpIsTypedSource(NSString *source) {
         // A pad owns player 0 now; the phone stands down.
         [self gpStopPhoneRumble];
     }
+    [self gpRecordPadRumble:controllerNumber
+                        low:lowFreqMotor high:highFreqMotor
+                leftTrigger:0 rightTrigger:0 mainMotors:YES];
     [controller.lowFreqMotor setMotorAmplitude:
         [self gpScaledRumbleAmplitude:lowFreqMotor]];
     [controller.highFreqMotor setMotorAmplitude:
@@ -1325,6 +1377,10 @@ static BOOL gpIsTypedSource(NSString *source) {
     if (controllerNumber == 0) {
         [self gpStopPhoneRumble]; // pad owns player 0
     }
+    [self gpRecordPadRumble:controllerNumber
+                        low:0 high:0
+                leftTrigger:leftTrigger rightTrigger:rightTrigger
+                 mainMotors:NO];
     [controller.leftTriggerMotor setMotorAmplitude:
         [self gpScaledRumbleAmplitude:leftTrigger]];
     [controller.rightTriggerMotor setMotorAmplitude:
@@ -1516,8 +1572,23 @@ static BOOL gpIsTypedSource(NSString *source) {
     }
     double threshold = deadZonePercent / 100.0 * 0x7FFE;
     double scale = sensitivityPercent / 100.0;
-    double newX = fabs((double)*x) < threshold ? 0.0 : *x * scale;
-    double newY = fabs((double)*y) < threshold ? 0.0 : *y * scale;
+    // Audit R-09: rescale the range past the dead zone
+    // back to 0..full, so output rises continuously from
+    // 0 at the dead-zone edge instead of jumping straight
+    // to threshold*scale. Sensitivity then applies to the
+    // rescaled value (still continuous at the edge).
+    double range = 0x7FFE - threshold;
+    double newX = 0.0, newY = 0.0;
+    if (fabs((double)*x) >= threshold && range > 0) {
+        newX = ((*x > 0 ? 1.0 : -1.0)
+                * (fabs((double)*x) - threshold) / range
+                * 0x7FFE) * scale;
+    }
+    if (fabs((double)*y) >= threshold && range > 0) {
+        newY = ((*y > 0 ? 1.0 : -1.0)
+                * (fabs((double)*y) - threshold) / range
+                * 0x7FFE) * scale;
+    }
     *x = (short)MIN(MAX(newX, -0x7FFE), 0x7FFE);
     *y = (short)MIN(MAX(newY, -0x7FFE), 0x7FFE);
 }
