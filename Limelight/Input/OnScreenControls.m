@@ -2527,7 +2527,39 @@ static float L3_Y;
         || _controlArea.size.width <= 0 || _controlArea.size.height <= 0) {
         return;
     }
+    // Audit D-18: only known groups apply (whitelist,
+    // capped), and offsets saved at a different aspect
+    // are rescaled so a control keeps its place as a
+    // fraction of the width instead of drifting with
+    // the height fraction alone.
+    static NSSet<NSString*>* gpKnownGroups = nil;
+    static dispatch_once_t gpKnownOnce;
+    dispatch_once(&gpKnownOnce, ^{
+        gpKnownGroups = [NSSet setWithArray:@[
+            @"abxy", @"dpad", @"ls", @"rs", @"lb", @"lt",
+            @"rb", @"rt", @"back", @"start", @"l3", @"r3"]];
+    });
+    float gpAspectScale = 1.0f;
+    NSString* gpBucket = [self gpPositionBucketKey];
+    if (gpBucket != nil && !_gpEditingPositions) {
+        double savedAspect = [[NSUserDefaults standardUserDefaults]
+            doubleForKey:[@"GPControllerPositionsAspect.v1."
+                stringByAppendingString:gpBucket]];
+        double currentAspect = _controlArea.size.width
+            / _controlArea.size.height;
+        if (savedAspect > 0.2 && savedAspect < 5.0
+            && currentAspect > 0) {
+            gpAspectScale = (float)MIN(MAX(
+                currentAspect / savedAspect, 0.5), 2.0);
+        }
+    }
+    NSUInteger gpApplied = 0;
     for (NSString* group in offsets) {
+        if (![gpKnownGroups containsObject:group]
+            || gpApplied >= 12) {
+            continue;
+        }
+        gpApplied++;
         id pair = offsets[group];
         if (![pair isKindOfClass:[NSArray class]] || [pair count] != 2
             || ![pair[0] isKindOfClass:[NSNumber class]]
@@ -2538,7 +2570,7 @@ static float L3_Y;
         float fy = [pair[1] floatValue];
         if (!isfinite(fx) || !isfinite(fy)) continue;
         fx = MIN(MAX(fx, -0.6f), 0.6f);
-        fy = MIN(MAX(fy, -0.6f), 0.6f);
+        fy = MIN(MAX(fy * gpAspectScale, -0.6f), 0.6f);
         [self gpShiftPositionGroup:group
                                 dx:fx * _controlArea.size.width
                                 dy:fy * _controlArea.size.height];
@@ -2680,6 +2712,15 @@ static float L3_Y;
                     [defaults removeObjectForKey:key];
                 } else {
                     [defaults setObject:cleaned forKey:key];
+                }
+                // Audit D-18: remember the aspect these
+                // fractions were saved at.
+                if (_controlArea.size.height > 0) {
+                    [defaults setDouble:
+                        _controlArea.size.width
+                            / _controlArea.size.height
+                        forKey:[@"GPControllerPositionsAspect.v1."
+                            stringByAppendingString:bucket]];
                 }
             }
         }

@@ -2231,6 +2231,75 @@ enum GPAppPrefs {
         }
         UserDefaults.standard.set(raw, forKey: classicOverrideKey)
     }
+
+    /// Audit D-15/D-07: rename migration / removal
+    /// cleanup for shown-hidden + classic overrides.
+    /// Caches are dropped so the next read reloads.
+    static func migrateAppKey(from oldKey: String, to newKey: String) {
+        guard oldKey != newKey else { return }
+        lock.lock(); defer { lock.unlock() }
+        var shown = shownHiddenKeys()
+        if shown.contains(oldKey) {
+            shown.removeAll { $0 == oldKey }
+            if !shown.contains(newKey) { shown.append(newKey) }
+            shownHiddenCache = shown
+            shownHiddenMatchCache = Set(shown + shown.map(canonicalAppKey))
+            GPPersistedValue.quarantineIfMalformed(
+                forKey: shownHiddenKey, expectingDictionary: false)
+            UserDefaults.standard.set(
+                shown as [Any]
+                    + GPPersistedValue.preservedNonStrings(
+                        forKey: shownHiddenKey),
+                forKey: shownHiddenKey)
+        }
+        var overrides = classicOverrides()
+        if let value = overrides[oldKey] {
+            overrides.removeValue(forKey: oldKey)
+            if overrides[newKey] == nil { overrides[newKey] = value }
+            classicOverrideCache = overrides
+            rebuildClassicCanonicalCache(overrides)
+            var raw = GPPersistedValue.rawDictionary(
+                forKey: classicOverrideKey)
+            raw.removeValue(forKey: oldKey)
+            for (key, entryValue) in overrides { raw[key] = entryValue }
+            UserDefaults.standard.set(raw, forKey: classicOverrideKey)
+        }
+    }
+
+    static func removeAppKeys(matchingPrefixes prefixes: [String],
+                              exactKeys: Set<String>) {
+        lock.lock(); defer { lock.unlock() }
+        func matches(_ key: String) -> Bool {
+            exactKeys.contains(key)
+                || prefixes.contains { key.hasPrefix($0) }
+        }
+        let shown = shownHiddenKeys().filter { !matches($0) }
+        shownHiddenCache = shown
+        shownHiddenMatchCache = Set(shown + shown.map(canonicalAppKey))
+        GPPersistedValue.quarantineIfMalformed(
+            forKey: shownHiddenKey, expectingDictionary: false)
+        UserDefaults.standard.set(
+            shown as [Any]
+                + GPPersistedValue.preservedNonStrings(
+                    forKey: shownHiddenKey),
+            forKey: shownHiddenKey)
+        var overrides = classicOverrides()
+        overrides = overrides.filter { !matches($0.key) }
+        classicOverrideCache = overrides
+        rebuildClassicCanonicalCache(overrides)
+        var raw = GPPersistedValue.rawDictionary(
+            forKey: classicOverrideKey)
+        raw = raw.filter { !matches($0.key) }
+        for (key, value) in overrides { raw[key] = value }
+        UserDefaults.standard.set(raw, forKey: classicOverrideKey)
+        var order = (UserDefaults.standard.array(
+            forKey: "GPClassicOverrideOrderV1") ?? [])
+            .compactMap { $0 as? String }
+            .filter { !matches($0) }
+        UserDefaults.standard.set(
+            order, forKey: "GPClassicOverrideOrderV1")
+        _ = order
+    }
 }
 
 // MARK: - Per-game stream settings (v2.60 group C)
@@ -2734,6 +2803,42 @@ enum GPPerGameSettings {
         rawAll[key] = merged
         UserDefaults.standard.set(rawAll, forKey: storeKey)
         return true
+    }
+
+    /// Audit D-15/D-07: rename migration / removal
+    /// cleanup for per-game settings + positions.
+    static func migrateAppKey(from oldKey: String, to newKey: String) {
+        guard oldKey != newKey else { return }
+        lock.lock(); defer { lock.unlock() }
+        for key in [storeKey, positionsStoreKey] {
+            GPPersistedValue.quarantineIfMalformed(
+                forKey: key, expectingDictionary: true)
+            var raw = GPPersistedValue.rawDictionary(forKey: key)
+            if let entry = raw[oldKey] {
+                raw.removeValue(forKey: oldKey)
+                if raw[newKey] == nil { raw[newKey] = entry }
+                UserDefaults.standard.set(raw, forKey: key)
+            }
+        }
+    }
+
+    static func removeAppKeys(matchingPrefixes prefixes: [String],
+                              exactKeys: Set<String>) {
+        lock.lock(); defer { lock.unlock() }
+        func matches(_ key: String) -> Bool {
+            exactKeys.contains(key)
+                || prefixes.contains { key.hasPrefix($0) }
+        }
+        for key in [storeKey, positionsStoreKey] {
+            GPPersistedValue.quarantineIfMalformed(
+                forKey: key, expectingDictionary: true)
+            var raw = GPPersistedValue.rawDictionary(forKey: key)
+            let before = raw.count
+            raw = raw.filter { !matches($0.key) }
+            if raw.count != before {
+                UserDefaults.standard.set(raw, forKey: key)
+            }
+        }
     }
 
     /// Whether the running stream has a per-game override

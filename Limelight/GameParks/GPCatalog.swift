@@ -1610,6 +1610,46 @@ enum GPCatalog {
         persistFavouriteKeys(snapshot, version: version)
     }
 
+    /// Audit D-15/D-07: rename migration and removal
+    /// cleanup for favourites.
+    static func migrateFavouriteKey(from oldKey: String,
+                                    to newKey: String) {
+        guard oldKey != newKey else { return }
+        favouritesLock.lock()
+        loadFavouriteCacheLocked()
+        if favouriteKeyCache.contains(oldKey) {
+            removeFavouriteKeyLocked(oldKey)
+            insertFavouriteKeyLocked(newKey)
+            favouriteKeysVersion += 1
+            let snapshot = favouriteKeyOrder
+            let version = favouriteKeysVersion
+            favouritesLock.unlock()
+            persistFavouriteKeys(snapshot, version: version)
+        } else {
+            favouritesLock.unlock()
+        }
+    }
+
+    static func removeFavouriteKeys(matchingPrefixes prefixes: [String],
+                                    exactKeys: Set<String>) {
+        favouritesLock.lock()
+        loadFavouriteCacheLocked()
+        let victims = favouriteKeyOrder.filter { key in
+            exactKeys.contains(key)
+                || prefixes.contains { key.hasPrefix($0) }
+        }
+        guard !victims.isEmpty else {
+            favouritesLock.unlock()
+            return
+        }
+        for key in victims { removeFavouriteKeyLocked(key) }
+        favouriteKeysVersion += 1
+        let snapshot = favouriteKeyOrder
+        let version = favouriteKeysVersion
+        favouritesLock.unlock()
+        persistFavouriteKeys(snapshot, version: version)
+    }
+
     /// One-time decode of the stored array into the
     /// cache. Duplicates collapse; an over-cap store is
     /// NOT trimmed here — trimming blind at load could
@@ -2046,5 +2086,37 @@ enum GPGameCategories {
             }
         }
         writeAssignmentsLocked(map)
+    }
+
+    /// Audit D-15/D-07: rename migration / removal cleanup.
+    static func migrateAssignmentKey(from oldKey: String,
+                                     to newKey: String) {
+        guard oldKey != newKey else { return }
+        lock.lock(); defer { lock.unlock() }
+        var map = assignmentsLocked()
+        guard let values = map[oldKey] else { return }
+        map.removeValue(forKey: oldKey)
+        var merged = map[newKey] ?? []
+        for value in values
+        where !merged.contains(where: {
+            $0.caseInsensitiveCompare(value) == .orderedSame }) {
+            merged.append(value)
+        }
+        map[newKey] = merged
+        writeAssignmentsLocked(map)
+    }
+
+    static func removeAssignments(matchingPrefixes prefixes: [String],
+                                  exactKeys: Set<String>) {
+        lock.lock(); defer { lock.unlock() }
+        var map = assignmentsLocked()
+        let before = map.count
+        map = map.filter { key, _ in
+            !exactKeys.contains(key)
+                && !prefixes.contains { key.hasPrefix($0) }
+        }
+        if map.count != before {
+            writeAssignmentsLocked(map)
+        }
     }
 }

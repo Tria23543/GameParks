@@ -875,6 +875,24 @@ enum GPHostProfiles {
         writeRawStore(raw)
     }
 
+    /// Audit D-07: explicit PC removal forgets its
+    /// profile bundle too (the removal copy promises
+    /// the PC is forgotten on this phone).
+    static func removeProfile(host: TemporaryHost) {
+        lock.lock(); defer { lock.unlock() }
+        var raw = rawStore()
+        raw.removeValue(forKey: gpHostProfileKey(host))
+        for alias in gpHostProfileAliasKeys(host) {
+            raw.removeValue(forKey: alias)
+        }
+        writeRawStore(raw)
+        if let active = activeProfileKey,
+           active == gpHostProfileKey(host)
+            || gpHostProfileAliasKeys(host).contains(active) {
+            UserDefaults.standard.removeObject(forKey: activeKeyKey)
+        }
+    }
+
     /// Settings note: which PC's profile the globals hold.
     /// Nil before the first switch (no profile yet).
     static func activeProfileHostName(in hosts: [TemporaryHost]) -> String? {
@@ -1016,6 +1034,90 @@ final class GPGroupCBridge: NSObject {
                 GPHostProfiles.snapshotAndClearActiveIfRemoved(host: host)
             }
         }
+    }
+
+    /// Audit D-07/D-15: per-app state lifecycle.
+    /// Prefixes cover the host segment in both key
+    /// formats; exact keys cover every alias spelling
+    /// of the host's known apps.
+    private static func statePrefixes(
+        host: TemporaryHost) -> [String] {
+        var segments: Set<String> = []
+        if let uuid = host.uuid, !uuid.isEmpty {
+            segments.insert(uuid)
+        }
+        for alias in gpHostProfileAliasKeys(host) {
+            segments.insert(alias)
+        }
+        return segments.flatMap { ["v2|\($0)|", "\($0)|"] }
+    }
+
+    private static func exactStateKeys(
+        host: TemporaryHost,
+        apps: [TemporaryApp]) -> Set<String> {
+        var keys: Set<String> = []
+        for app in apps {
+            keys.insert(GPCatalog.appKey(host: host, app: app))
+            for alias in GPAppPrefs.keyAliases(host: host, app: app) {
+                keys.insert(alias)
+                keys.insert(GPAppPrefs.canonicalAppKey(alias))
+            }
+        }
+        return keys
+    }
+
+    @objc static func cleanupRemovedHostState(host: TemporaryHost) {
+        let apps = host.appList.compactMap { $0 as? TemporaryApp }
+        let prefixes = statePrefixes(host: host)
+        let exact = exactStateKeys(host: host, apps: apps)
+        GPCatalog.removeFavouriteKeys(
+            matchingPrefixes: prefixes, exactKeys: exact)
+        GPGameCategories.removeAssignments(
+            matchingPrefixes: prefixes, exactKeys: exact)
+        GPPerGameSettings.removeAppKeys(
+            matchingPrefixes: prefixes, exactKeys: exact)
+        GPAppPrefs.removeAppKeys(
+            matchingPrefixes: prefixes, exactKeys: exact)
+        GPStats.shared.removeAppKeys(
+            matchingPrefixes: prefixes, exactKeys: exact)
+        GPHostProfiles.removeProfile(host: host)
+    }
+
+    @objc static func cleanupRemovedAppState(
+        host: TemporaryHost, app: TemporaryApp) {
+        // Departed app (complete list): its per-app
+        // state goes with it. Stats history stays —
+        // playtime is a record, not configuration.
+        let exact = exactStateKeys(host: host, apps: [app])
+        GPCatalog.removeFavouriteKeys(
+            matchingPrefixes: [], exactKeys: exact)
+        GPGameCategories.removeAssignments(
+            matchingPrefixes: [], exactKeys: exact)
+        GPPerGameSettings.removeAppKeys(
+            matchingPrefixes: [], exactKeys: exact)
+        GPAppPrefs.removeAppKeys(
+            matchingPrefixes: [], exactKeys: exact)
+    }
+
+    @objc static func migrateRenamedAppState(
+        host: TemporaryHost, app: TemporaryApp,
+        oldName: String) {
+        guard !oldName.isEmpty, oldName != (app.name ?? "")
+        else { return }
+        let newKey = GPCatalog.appKey(host: host, app: app)
+        // Rebuild the old key: same host/id, old name.
+        let oldApp = TemporaryApp()
+        oldApp.id = app.id
+        oldApp.name = oldName
+        oldApp.host = host
+        let oldKey = GPCatalog.appKey(host: host, app: oldApp)
+        guard oldKey != newKey else { return }
+        GPCatalog.migrateFavouriteKey(from: oldKey, to: newKey)
+        GPGameCategories.migrateAssignmentKey(
+            from: oldKey, to: newKey)
+        GPPerGameSettings.migrateAppKey(from: oldKey, to: newKey)
+        GPAppPrefs.migrateAppKey(from: oldKey, to: newKey)
+        GPStats.shared.migrateAppKey(from: oldKey, to: newKey)
     }
 
     @objc static func isPowerCommandName(_ name: String) -> Bool {
@@ -1257,10 +1359,14 @@ final class GPSettingsViewController: GPBaseViewController,
 
     @objc private func oscLevelChanged(_ sender: UISegmentedControl) {
         guard (0...3).contains(sender.selectedSegmentIndex) else { return }
-        if sender.selectedSegmentIndex > 0 {
+        // Audit D-22: stash the previous level only once
+        // the save lands, so a failed save cannot make
+        // the toggle restore a level never in effect.
+        if GPSettingsStore.save(
+            onscreenControls: sender.selectedSegmentIndex),
+           sender.selectedSegmentIndex > 0 {
             UserDefaults.standard.set(sender.selectedSegmentIndex, forKey: "GPOscPreviousLevel")
         }
-        GPSettingsStore.save(onscreenControls: sender.selectedSegmentIndex)
         performContentRebuild()
     }
 

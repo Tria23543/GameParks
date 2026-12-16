@@ -695,6 +695,76 @@ struct GPSessionRecord {
                      clearingActiveSession: true)
     }
 
+    /// Audit D-15: an app renamed on the PC keeps its
+    /// playtime — records and per-game aggregates move
+    /// from the old name-bearing key to the new one.
+    func migrateAppKey(from oldKey: String, to newKey: String) {
+        lock.lock(); defer { lock.unlock() }
+        let oldStored = Self.storedKey(forLookupKey: oldKey)
+        let newStored = Self.storedKey(forLookupKey: newKey)
+        guard oldStored != newStored else { return }
+        var changed = false
+        records = records.map { record in
+            guard record.appKey == oldStored else { return record }
+            changed = true
+            var moved = record
+            moved = GPSessionRecord(
+                appKey: newStored, appName: record.appName,
+                start: record.start, duration: record.duration,
+                bitrateKbps: record.bitrateKbps,
+                countsAsSession: record.countsAsSession,
+                hostName: record.hostName,
+                averageRttMs: record.averageRttMs,
+                averageFps: record.averageFps,
+                rttSampleCount: record.rttSampleCount,
+                fpsSampleCount: record.fpsSampleCount)
+            return moved
+        }
+        if let entry = lifetimePerGame[oldStored] {
+            lifetimePerGame.removeValue(forKey: oldStored)
+            if var existing = lifetimePerGame[newStored] {
+                existing.seconds += entry.seconds
+                if let last = entry.lastPlayed {
+                    existing.lastPlayed = max(
+                        existing.lastPlayed ?? last, last)
+                }
+                lifetimePerGame[newStored] = existing
+            } else {
+                lifetimePerGame[newStored] = entry
+            }
+            changed = true
+        }
+        if changed {
+            saveAggregates(synchronize: false)
+            save(synchronize: false)
+        }
+    }
+
+    /// Audit D-07: explicit PC removal forgets its
+    /// per-game playtime/history too. Lifetime totals
+    /// stay (they are the phone's totals, not the PC's).
+    func removeAppKeys(matchingPrefixes prefixes: [String],
+                       exactKeys: Set<String>) {
+        lock.lock(); defer { lock.unlock() }
+        func matches(_ key: String) -> Bool {
+            exactKeys.contains(key)
+                || exactKeys.contains(
+                    Self.storedKey(forLookupKey: key))
+                || prefixes.contains { key.hasPrefix($0) }
+        }
+        let beforeRecords = records.count
+        records = records.filter { !matches($0.appKey) }
+        let beforeGames = lifetimePerGame.count
+        lifetimePerGame = lifetimePerGame.filter {
+            !matches($0.key)
+        }
+        if records.count != beforeRecords
+            || lifetimePerGame.count != beforeGames {
+            saveAggregates(synchronize: false)
+            save(synchronize: false)
+        }
+    }
+
     // MARK: - Aggregates
 
     /// Lifetime playtime (A-46): never reduced by pruning.

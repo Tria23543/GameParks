@@ -75,7 +75,10 @@
 }
 
 - (void) propagateChangesToParent:(App*)parent withHost:(Host*)host {
-    parent.id = self.id;
+    // Audit D-13: an empty id never overwrites identity.
+    if (self.id.length > 0 || parent.id.length == 0) {
+        parent.id = self.id;
+    }
     // Review-12 B-L6: never overwrite a stored name with nil/empty.
     if (self.name.length > 0 || parent.name.length == 0) {
         parent.name = self.name ?: @"";

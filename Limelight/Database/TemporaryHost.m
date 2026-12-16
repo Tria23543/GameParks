@@ -233,10 +233,12 @@ static NSString *GPPropagatedAddress(NSString *value,
     parentHost.ipv6Address = GPPropagatedAddress(
         self.ipv6Address, @"ipv6Address",
         self.gpClearedAddressFields, parentHost.ipv6Address);
-    if (self.mac != nil) {
+    // Audit D-13: empty identity values never overwrite
+    // stored ones (nil was guarded; empty was not).
+    if (self.mac.length > 0) {
         parentHost.mac = self.mac;
     }
-    if (self.serverCert != nil) {
+    if (self.serverCert.length > 0) {
         parentHost.serverCert = self.serverCert;
     }
     // Review-11 B-L2/L3: never overwrite a stored identity
@@ -247,8 +249,16 @@ static NSString *GPPropagatedAddress(NSString *value,
     if (self.uuid.length > 0) {
         parentHost.uuid = self.uuid;
     }
-    parentHost.serverCodecModeSupport = self.serverCodecModeSupport;
-    parentHost.pairState = [NSNumber numberWithInt:self.pairState];
+    // Audit D-13: unknown/zero capability and pair
+    // verdicts do not erase known stored values.
+    if (self.serverCodecModeSupport != 0
+        || parentHost.serverCodecModeSupport == 0) {
+        parentHost.serverCodecModeSupport = self.serverCodecModeSupport;
+    }
+    if (self.pairState != PairStateUnknown
+        || parentHost.pairState.intValue == PairStateUnknown) {
+        parentHost.pairState = [NSNumber numberWithInt:self.pairState];
+    }
 }
 
 - (NSComparisonResult)compareName:(TemporaryHost *)other {

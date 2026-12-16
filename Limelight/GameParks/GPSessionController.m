@@ -1110,8 +1110,13 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
     }
     // GP v2.5 (A-38): GameParks itself wrote the OSC value above;
     // record that provenance for the OSC migration.
-    [[NSUserDefaults standardUserDefaults] setBool:YES forKey:@"GPGameParksWroteOscV25"];
-    [[NSUserDefaults standardUserDefaults] setBool:YES forKey:@"GPSeededSettingsV1"];
+    // Audit D-23: both flags in one defaults batch, so
+    // a crash cannot leave one without the other.
+    [[NSUserDefaults standardUserDefaults]
+        setValuesForKeysWithDictionary:@{
+            @"GPGameParksWroteOscV25": @YES,
+            @"GPSeededSettingsV1": @YES,
+        }];
 }
 
 /// One-time migration (v2.1): GameParks v1–v2.0 seeded the on-screen
@@ -2774,8 +2779,17 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
         if (savedApp != nil) {
             // Review-12 B-L6: preserve the known name when
             // the server sent none.
-            if (app.name.length > 0) {
+            if (app.name.length > 0
+                && ![app.name isEqualToString:savedApp.name]) {
+                // Audit D-15: renamed on the PC — migrate
+                // per-app state to the new name-bearing key
+                // instead of orphaning it.
+                NSString *oldName = savedApp.name;
                 savedApp.name = app.name;
+                if (oldName.length > 0) {
+                    [GPGroupCBridge migrateRenamedAppStateWithHost:host
+                        app:savedApp oldName:oldName];
+                }
             }
             // GP v2.6 (B-21): refresh the saved app's host
             // (box-art read/write directory agreement).
@@ -2815,6 +2829,12 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
             // constraint violation with the app unlisted.
             if (![database removeApp:app]) {
                 saved = NO; // D-06
+            } else {
+                // Audit D-07: departed app's per-app
+                // state goes with it.
+                app.host = host;
+                [GPGroupCBridge cleanupRemovedAppStateWithHost:host
+                    app:app];
             }
         }
     }
@@ -2871,6 +2891,9 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
     // PC's profile and clear the active key, before a
     // replacement selection switches profiles.
     [GPGroupCBridge hostProfileHostRemovedWithHost:host];
+    // Audit D-07: explicit removal forgets the PC's
+    // per-app state and profile too (see bridge).
+    [GPGroupCBridge cleanupRemovedHostStateWithHost:host];
     [_discMan removeHostFromDiscovery:host];
     // Review-11 B-L7: stop this host's box-art retrieval —
     // in-flight retrievers otherwise completed after removal
@@ -3704,6 +3727,19 @@ launchGeneration:(NSNumber *)launchGeneration
         return;
     }
     _streamActive = NO;
+    // Audit D-22: transient active-stream keys die with
+    // the stream — a stale per-game layout/opacity/touch
+    // must never leak into the next stream or the
+    // Settings preview. (Launch republishes them.)
+    NSUserDefaults *gpDefaults = [NSUserDefaults standardUserDefaults];
+    for (NSString *key in @[@"GPActiveStreamAppKey",
+                            @"GPActiveStreamLayout",
+                            @"GPActiveStreamOpacity",
+                            @"GPActiveStreamSize",
+                            @"GPActiveStreamPositions",
+                            @"GPActiveStreamTouchAbsolute"]) {
+        [gpDefaults removeObjectForKey:key];
+    }
     if (_pairingInProgress) {
         return;
     }

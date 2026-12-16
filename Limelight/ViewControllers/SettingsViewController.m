@@ -563,11 +563,16 @@ BOOL isCustomResolution(CGSize res) {
     BOOL absoluteTouchMode = [self.touchModeSelector selectedSegmentIndex] == 1;
     BOOL statsOverlay = [self.statsOverlaySelector selectedSegmentIndex] == 1;
     BOOL enableHdr = [self.hdrSelector selectedSegmentIndex] == 1;
-    [dataMan saveSettingsWithBitrate:_bitrate
+    // Audit D-24: preserve the stored audio channel
+    // count (this screen has no audio selector; forcing
+    // stereo reset a surround choice made elsewhere),
+    // and surface a failed save instead of silence.
+    TemporarySettings *current = [dataMan getSettings];
+    BOOL saved = [dataMan saveSettingsWithBitrate:_bitrate
                            framerate:framerate
                               height:height
                                width:width
-                         audioConfig:2 // Stereo
+                         audioConfig:current.audioConfig.integerValue ?: 2
                     onscreenControls:onscreenControls
                        optimizeGames:optimizeGames
                      multiController:multiController
@@ -579,6 +584,15 @@ BOOL isCustomResolution(CGSize res) {
                       btMouseSupport:btMouseSupport
                    absoluteTouchMode:absoluteTouchMode
                         statsOverlay:statsOverlay];
+    if (!saved) {
+        UIAlertController *alert = [UIAlertController
+            alertControllerWithTitle:@"Couldn't save settings"
+            message:@"Your settings couldn't be saved. Restart the app and try again."
+            preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"OK"
+            style:UIAlertActionStyleDefault handler:nil]];
+        [self presentViewController:alert animated:YES completion:nil];
+    }
 }
 
 - (void)didReceiveMemoryWarning {

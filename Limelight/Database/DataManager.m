@@ -672,27 +672,86 @@ static NSInteger GPExactLegacyMatchScore(Host *record,
             return nil; // Review-11 B-M1: no store — callers nil-message
         }
         Settings* settings = [[Settings alloc] initWithEntity:entity insertIntoManagedObjectContext:_managedObjectContext];
-        
+        // Audit D-12: a fresh record is validated and
+        // persisted immediately — returning an unsaved
+        // record whose fields are whatever the model
+        // defaults happen to be (and which a later save
+        // failure silently drops) made every reader
+        // trust state that was never stored.
+        settings.bitrate = @10000;
+        settings.framerate = @60;
+        settings.width = @1280;
+        settings.height = @720;
+        settings.audioConfig = @2;
+        settings.onscreenControls = @1;
+        settings.optimizeGames = YES;
+        settings.multiController = YES;
+        settings.swapABXYButtons = NO;
+        settings.playAudioOnPC = NO;
+        settings.preferredCodec = 1; // model factory (useHevc rename)
+        settings.useFramePacing = NO;
+        settings.enableHdr = NO;
+        settings.btMouseSupport = NO;
+        settings.absoluteTouchMode = NO;
+        settings.statsOverlay = NO;
+        if (![self saveData]) {
+            [_managedObjectContext deleteObject:settings];
+            return nil;
+        }
         return settings;
     } else {
         // We should only ever have 1 settings object stored.
         // Review-13 B-L5: delete duplicates instead of
         // ignoring them — a later fetch could return a
         // different first record and settings would flip.
+        // Audit D-12: the keeper is the record carrying
+        // the most deliberate state (uniqueId + fields
+        // off factory), not an arbitrary fetch-order
+        // first; a uniqueId only a duplicate holds is
+        // merged onto the keeper before deletion.
+        Settings *keeper = fetchedRecords[0];
+        NSInteger keeperScore = -1;
+        for (Settings *record in fetchedRecords) {
+            NSInteger score = 0;
+            if (record.uniqueId.length > 0) score += 4;
+            if (record.bitrate.intValue != 10000) score++;
+            if (record.width.intValue != 1280
+                || record.height.intValue != 720) score++;
+            if (record.framerate.intValue != 60) score++;
+            if (record.audioConfig.intValue != 2) score++;
+            if (record.onscreenControls.intValue != 1) score++;
+            if (record.statsOverlay) score++;
+            if (score > keeperScore) {
+                keeperScore = score;
+                keeper = record;
+            }
+        }
         if (fetchedRecords.count > 1) {
-            for (NSUInteger i = 1; i < fetchedRecords.count; i++) {
-                [_managedObjectContext deleteObject:fetchedRecords[i]];
+            for (Settings *record in fetchedRecords) {
+                if (record == keeper) continue;
+                if (keeper.uniqueId.length == 0
+                    && record.uniqueId.length > 0) {
+                    keeper.uniqueId = record.uniqueId;
+                }
+                [_managedObjectContext deleteObject:record];
             }
             [self saveData];
         }
-        return [fetchedRecords objectAtIndex:0];
+        return keeper;
     }
 }
 
 - (BOOL) removeApp:(TemporaryApp*)app {
     __block BOOL gpSaved = NO;
     [_managedObjectContext performBlockAndWait:^{
-        NSArray *records = [self fetchRecords:@"App"];
+        // D-14: predicate fetch for just this app.
+        NSArray *records = (app.id.length > 0
+                && app.host.uuid.length > 0)
+            ? [self fetchRecords:@"App" predicate:
+                [NSPredicate predicateWithFormat:
+                    @"id == %@ AND host.uuid == %@",
+                    app.id, app.host.uuid]]
+            : @[];
         if (records == nil) {
             return; // D-06: fetch failed — delete nothing
         }
@@ -937,6 +996,29 @@ static NSInteger GPExactLegacyMatchScore(Host *record,
     }
 
     return nil;
+}
+
+// Audit D-14: predicate fetch so single-record paths
+// do not materialise whole entities.
+- (NSArray*) fetchRecords:(NSString*)entityName
+                predicate:(NSPredicate*)predicate {
+    NSFetchRequest* fetchRequest = [[NSFetchRequest alloc] init];
+    NSEntityDescription* entity = [NSEntityDescription
+        entityForName:entityName
+        inManagedObjectContext:_managedObjectContext];
+    if (entity == nil) {
+        return nil;
+    }
+    [fetchRequest setEntity:entity];
+    [fetchRequest setPredicate:predicate];
+    NSError* error = nil;
+    NSArray* fetchedRecords = [_managedObjectContext
+        executeFetchRequest:fetchRequest error:&error];
+    if (fetchedRecords == nil) {
+        Log(LOG_E, @"DataManager: fetch of %@ failed: %@",
+            entityName, error);
+    }
+    return fetchedRecords;
 }
 
 - (NSArray*) fetchRecords:(NSString*)entityName {

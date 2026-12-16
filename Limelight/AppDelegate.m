@@ -211,9 +211,12 @@ static NSString* DB_NAME = @"Limelight_iOS.sqlite";
 
 - (BOOL)saveContext // Review-14 B-F7
 {
-    __block BOOL gpSaved = YES;
+    // Audit D-12: no context = nothing was saved;
+    // reporting success hid a dead store.
+    __block BOOL gpSaved = NO;
     NSManagedObjectContext *managedObjectContext = [self managedObjectContext];
     if (managedObjectContext != nil) {
+        gpSaved = YES;
         // Review-13 B-L18: synchronous parent save. The async
         // performBlock meant DataManager's saveData returned
         // before anything reached disk — a kill in that window
@@ -301,9 +304,17 @@ static NSString* DB_NAME = @"Limelight_iOS.sqlite";
         Log(LOG_E, @"Critical database error: no managed object model");
         return nil;
     }
+    // Audit D-26: explicit file protection for the
+    // store (it holds pairing certs): readable after
+    // first unlock, matching background-refresh needs.
+    // Backup inclusion stays: hosts/settings are user
+    // data a restore should bring back; caches (box
+    // art) already live outside backup.
     NSDictionary *options = [NSDictionary dictionaryWithObjectsAndKeys:
                              [NSNumber numberWithBool:YES], NSMigratePersistentStoresAutomaticallyOption,
-                             [NSNumber numberWithBool:YES], NSInferMappingModelAutomaticallyOption, nil];
+                             [NSNumber numberWithBool:YES], NSInferMappingModelAutomaticallyOption,
+                             NSFileProtectionCompleteUntilFirstUserAuthentication,
+                             NSPersistentStoreFileProtectionKey, nil];
     NSString* storeType;
 
 #if TARGET_OS_TV

@@ -62,13 +62,17 @@ static const int MAX_REQUEST_COUNT = 4;
 // 2166136261, prime 16777619), matching the name. Filenames derived
 // from it change once versus v2.5, so each cover is re-fetched once.
 + (NSUInteger) stableHashOfString:(NSString*)string {
-    uint32_t hash = 2166136261u;
+    // Audit D-20: FNV-1a-64 (was 32-bit): signature and
+    // filename collisions at 32 bits could serve another
+    // game's art / skip a needed refresh. Cache files
+    // re-fetch once under the longer names.
+    uint64_t hash = 1469598103934665603ull;
     const char *bytes = [string UTF8String];
     for (NSUInteger i = 0; bytes[i] != '\0'; i++) {
         hash ^= (unsigned char)bytes[i];
-        hash *= 16777619u;
+        hash *= 1099511628211ull;
     }
-    return hash;
+    return (NSUInteger)hash;
 }
 
 // Review-7: the host UUID and app ID come from the server and
@@ -87,7 +91,7 @@ static const int MAX_REQUEST_COUNT = 4;
             ? [NSString stringWithCharacters:&c length:1] : @"_"];
     }
     if (safe.length == 0) {
-        return [NSString stringWithFormat:@"%08lx",
+        return [NSString stringWithFormat:@"%016lx",
                 (unsigned long)[AppAssetManager stableHashOfString:component ?: @""]];
     }
     // Review-13 B-L15: sanitising must not COLLIDE distinct
@@ -97,7 +101,7 @@ static const int MAX_REQUEST_COUNT = 4;
     // Real UUIDs / numeric ids pass through unchanged, so the
     // existing cache survives.
     if (![safe isEqualToString:component]) {
-        return [NSString stringWithFormat:@"%@-%08lx", safe,
+        return [NSString stringWithFormat:@"%@-%016lx", safe,
                 (unsigned long)[AppAssetManager stableHashOfString:component ?: @""]];
     }
     return safe;
@@ -131,7 +135,7 @@ static const int MAX_REQUEST_COUNT = 4;
     // GP v2.5 (A-06): the file name is the app ID plus a stable hash
     // of the app name, so if Sunshine reassigns an ID to a different
     // game the old file is a cache miss, not the wrong game's art.
-    NSString *fileName = [NSString stringWithFormat:@"%@-%08lx",
+    NSString *fileName = [NSString stringWithFormat:@"%@-%016lx",
                           [AppAssetManager safePathComponent:app.id ?: @""],
                           (unsigned long)[AppAssetManager stableHashOfString:app.name ?: @""]];
     filePath = [filePath stringByAppendingPathComponent:fileName];
@@ -439,7 +443,7 @@ static NSString * const GPBoxArtSignatureDefaultsKey = @"GPBoxArtListSignaturesV
         [parts addObject:[NSString stringWithFormat:@"%@=%@", app.id ?: @"", app.name ?: @""]];
     }
     [parts sortUsingSelector:@selector(compare:)];
-    return [NSString stringWithFormat:@"%08lx",
+    return [NSString stringWithFormat:@"%016lx",
             (unsigned long)[AppAssetManager stableHashOfString:[parts componentsJoinedByString:@"|"]]];
 }
 
@@ -457,7 +461,19 @@ static NSString * const GPBoxArtSignatureDefaultsKey = @"GPBoxArtListSignaturesV
 - (void) persistSignature:(NSString*)signature forHostKey:(NSString*)hostKey {
     @synchronized (_signatureLock) {
         NSMutableDictionary *signatures = [[[NSUserDefaults standardUserDefaults] dictionaryForKey:GPBoxArtSignatureDefaultsKey] mutableCopy] ?: [NSMutableDictionary dictionary];
+        // Audit D-20: prune mistyped/oversized entries.
+        for (id key in [signatures allKeys]) {
+            if (![key isKindOfClass:[NSString class]]
+                || ![signatures[key] isKindOfClass:[NSString class]]) {
+                [signatures removeObjectForKey:key];
+            }
+        }
         signatures[hostKey] = signature;
+        while (signatures.count > 64) {
+            [signatures removeObjectForKey:
+                [[signatures allKeys] sortedArrayUsingSelector:
+                    @selector(compare:)].firstObject];
+        }
         [[NSUserDefaults standardUserDefaults] setObject:signatures forKey:GPBoxArtSignatureDefaultsKey];
     }
 }
@@ -478,7 +494,12 @@ static NSString * const GPBoxArtSignatureDefaultsKey = @"GPBoxArtListSignaturesV
     // GP v2.7 (C-12): the read is taken under the signature lock,
     // and the write is deferred (see the end of this method).
     NSString *signature = [self appListSignatureForHost:host];
-    NSString *storedSignature = [self mutableSignatureDictionary][hostKey];
+    // Audit D-20: type-check the persisted signature —
+    // a mistyped defaults entry must not crash or be
+    // trusted as a signature.
+    id storedRaw = [self mutableSignatureDictionary][hostKey];
+    NSString *storedSignature =
+        [storedRaw isKindOfClass:[NSString class]] ? storedRaw : nil;
     BOOL signatureChanged = storedSignature != nil && ![storedSignature isEqualToString:signature];
     if (signatureChanged) {
         // GP v2.7 (C-01): bump the host's art epoch FIRST, before
@@ -556,7 +577,7 @@ static NSString * const GPBoxArtSignatureDefaultsKey = @"GPBoxArtListSignaturesV
         }
         // Review-13 B-L15: length-prefix the host key so a
         // '|' inside it cannot alias another host/app pair.
-        NSString *key = [NSString stringWithFormat:@"%lu:%@|%@|%08lx",
+        NSString *key = [NSString stringWithFormat:@"%lu:%@|%@|%016lx",
             (unsigned long)hostKey.length, hostKey, app.id ?: @"",
                          (unsigned long)[AppAssetManager stableHashOfString:app.name ?: @""]];
         if (signatureChanged) {
