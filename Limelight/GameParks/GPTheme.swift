@@ -18,6 +18,9 @@ extension UIColor {
     }
 }
 
+// UI-19 note: the approved design is dark-only; Reduce
+// Motion, Bold Text and Increase Contrast are honoured,
+// light mode is accepted as out of design scope.
 enum GPColor {
     static let background = UIColor(gpHex: 0x05060A)
     static let panel = UIColor(gpHex: 0x10131D)
@@ -25,8 +28,19 @@ enum GPColor {
     static let accent = UIColor(gpHex: 0x3FD8F2)
     static let onAccent = UIColor(gpHex: 0x04222B)
     static let textPrimary = UIColor.white
-    static let textSecondary = UIColor(gpHex: 0x9AA7BD)
-    static let textFaint = UIColor(gpHex: 0x5D6B82)
+    // UI-08: textFaint lightened from 0x5D6B82 (~3.5:1 on
+    // panel) to 0x8494AD (>=4.5:1 on panel/background) so
+    // 12-13pt hints and placeholders stay readable.
+    // UI-19: Increase Contrast lightens both secondary tones
+    // further via a dynamic provider.
+    static let textSecondary = UIColor { traits in
+        UIColor(gpHex: traits.accessibilityContrast == .high
+            ? 0xC3CEDF : 0x9AA7BD)
+    }
+    static let textFaint = UIColor { traits in
+        UIColor(gpHex: traits.accessibilityContrast == .high
+            ? 0xA9BAD2 : 0x8494AD)
+    }
     static let success = UIColor(gpHex: 0x3DDC84)
     static let warning = UIColor(gpHex: 0xFFC24B)
     static let danger = UIColor(gpHex: 0xFF6B6B)
@@ -47,7 +61,19 @@ enum GPFont {
         }
     }
 
+    // UI-19: Bold Text bumps every weight one step (custom
+    // fonts ignore the setting otherwise).
+    static func effectiveWeight(_ weight: Weight) -> Weight {
+        guard UIAccessibility.isBoldTextEnabled else { return weight }
+        switch weight {
+        case .regular: return .semibold
+        case .semibold: return .bold
+        case .bold, .extrabold: return .extrabold
+        }
+    }
+
     static func display(_ size: CGFloat, weight: Weight = .bold) -> UIFont {
+        let weight = effectiveWeight(weight)
         let name: String
         switch weight {
         // A-84: no Sora-Regular is bundled; the lightest Sora that
@@ -65,6 +91,7 @@ enum GPFont {
     }
 
     static func body(_ size: CGFloat, weight: Weight = .regular) -> UIFont {
+        let weight = effectiveWeight(weight)
         let name: String
         switch weight {
         case .regular: name = "Manrope-Regular"

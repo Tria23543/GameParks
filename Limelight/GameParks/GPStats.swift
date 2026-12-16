@@ -1408,6 +1408,7 @@ func gpFormatLastPlayed(_ date: Date?) -> String {
         return "\(days) days ago"
     }
     let formatter = DateFormatter()
-    formatter.dateFormat = "d MMM yyyy"
+    formatter.locale = .current // UI-27
+    formatter.setLocalizedDateFormatFromTemplate("dMMMyyyy")
     return formatter.string(from: date)
 }

@@ -11,7 +11,7 @@
 
 import UIKit
 
-final class GPLibraryViewController: GPBaseViewController {
+final class GPLibraryViewController: GPBaseViewController, UITextFieldDelegate {
     private var session: GPSessionController { GPSessionController.shared() }
 
     private enum Filter {
@@ -31,6 +31,13 @@ final class GPLibraryViewController: GPBaseViewController {
     /// Round-32: the Hidden section's header, so the
     /// hidden-apps route can scroll to it.
     private weak var hiddenSectionHeader: UIView?
+    /// UI-17: rendered-row cap (Show-all raises it); reset
+    /// whenever the filter/search/host changes.
+    private var visibleRowLimit = 100
+    /// UI-36: host the last render belonged to.
+    private var lastHostKey: String?
+    /// UI-36: switch-computer chip in the header.
+    private let hostChip = GPGuardedButton(type: .system)
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -40,8 +47,25 @@ final class GPLibraryViewController: GPBaseViewController {
         let header = UIStackView()
         header.axis = .vertical
         header.spacing = 4
-        header.addArrangedSubview(gpLabel("Library", font: GPFont.display(28, weight: .extrabold), color: GPColor.textPrimary, lines: 1))
+        let libraryTitle = gpLabel("Library", font: GPFont.display(28, weight: .extrabold), color: GPColor.textPrimary, lines: 1)
+        libraryTitle.accessibilityTraits.insert(.header) // UI-10
+        header.addArrangedSubview(libraryTitle)
         header.addArrangedSubview(subtitleLabel)
+        // UI-36: switch computer without leaving Library.
+        hostChip.setTitleColor(GPColor.textPrimary, for: .normal)
+        hostChip.titleLabel?.font = GPFont.body(13, weight: .semibold)
+        hostChip.backgroundColor = GPColor.panelRaised
+        hostChip.layer.cornerRadius = 18
+        hostChip.gpCapsuleCornerRadius = true
+        hostChip.contentEdgeInsets = UIEdgeInsets(top: 12, left: 14, bottom: 12, right: 14)
+        hostChip.accessibilityHint = "Double tap to switch computer"
+        hostChip.addTarget(self, action: #selector(hostChipTapped), for: .touchUpInside)
+        let chipSpacer = UIView()
+        chipSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let hostChipRow = UIStackView(arrangedSubviews: [hostChip, chipSpacer])
+        hostChipRow.axis = .horizontal
+        hostChipRow.alignment = .center
+        header.addArrangedSubview(hostChipRow)
         contentStack.addArrangedSubview(header)
 
         // Search
@@ -60,6 +84,10 @@ final class GPLibraryViewController: GPBaseViewController {
         searchField.autocorrectionType = .no
         searchField.autocapitalizationType = .none
         searchField.returnKeyType = .search
+        // UI-11: clear button, spoken label, Return works.
+        searchField.clearButtonMode = .whileEditing
+        searchField.accessibilityLabel = "Search your games"
+        searchField.delegate = self
         searchField.translatesAutoresizingMaskIntoConstraints = false
         searchField.addTarget(self, action: #selector(searchChanged), for: .editingChanged)
         searchContainer.addSubview(searchField)
@@ -82,8 +110,24 @@ final class GPLibraryViewController: GPBaseViewController {
             chips[value] = chip
             chipRow.addArrangedSubview(chip)
         }
-        chipRow.addArrangedSubview(UIView())
-        contentStack.addArrangedSubview(chipRow)
+        // UI-11: chips scroll horizontally instead of
+        // compressing/truncating at AX sizes or small widths.
+        let chipScroll = UIScrollView()
+        chipScroll.showsHorizontalScrollIndicator = false
+        chipRow.translatesAutoresizingMaskIntoConstraints = false
+        chipScroll.addSubview(chipRow)
+        NSLayoutConstraint.activate([
+            chipRow.topAnchor.constraint(equalTo: chipScroll.topAnchor),
+            chipRow.bottomAnchor.constraint(equalTo: chipScroll.bottomAnchor),
+            chipRow.leadingAnchor.constraint(equalTo: chipScroll.leadingAnchor),
+            chipRow.trailingAnchor.constraint(equalTo: chipScroll.trailingAnchor),
+            chipRow.heightAnchor.constraint(equalTo: chipScroll.heightAnchor),
+        ])
+        contentStack.addArrangedSubview(chipScroll)
+        // UI-29: what the shelves mean, and where Desktop lives.
+        contentStack.addArrangedSubview(gpLabel(
+            "Big games are full-size titles; Classics are older games. Desktop appears in All and Favourites.",
+            font: GPFont.body(12), color: GPColor.textSecondary, lines: 0))
 
         dynamicStack.axis = .vertical
         dynamicStack.spacing = 10
@@ -93,6 +137,15 @@ final class GPLibraryViewController: GPBaseViewController {
                                                name: .GPHostsChanged, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(stateChanged),
                                                name: .GPAppListChanged, object: nil)
+        // UI-26: restore the last filter/search across
+        // relaunch instead of always starting at All/empty.
+        switch UserDefaults.standard.string(forKey: "GPLibraryFilter") {
+        case "big": filter = .big
+        case "classics": filter = .classics
+        case "favourites": filter = .favourites
+        default: filter = .all
+        }
+        searchField.text = UserDefaults.standard.string(forKey: "GPLibrarySearch") ?? ""
         refreshChips()
         // A-73: chips take the scroll-safe path too.
         requestContentRebuild()
@@ -122,7 +175,25 @@ final class GPLibraryViewController: GPBaseViewController {
         requestContentRebuild()
     }
 
+    func textFieldShouldReturn(_ textField: UITextField) -> Bool {
+        textField.resignFirstResponder() // UI-11
+        return true
+    }
+
+    @objc private func hostChipTapped() {
+        gpPresentHostSwitcher(from: self) { [weak self] in
+            // UI-36: a new PC starts with a clean search.
+            self?.searchField.text = ""
+            self?.selectedCategory = nil
+            self?.visibleRowLimit = 100
+            self?.performContentRebuild()
+        }
+    }
+
     @objc private func searchChanged() {
+        visibleRowLimit = 100 // UI-17
+        UserDefaults.standard.set(searchField.text ?? "",
+                                  forKey: "GPLibrarySearch") // UI-26
         // A-73: debounce keystrokes, then take the scroll-safe path.
         searchWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.requestContentRebuild() }
@@ -492,8 +563,22 @@ final class GPLibraryViewController: GPBaseViewController {
         searchWorkItem?.cancel()
         searchWorkItem = nil
         searchField.text = ""
+        visibleRowLimit = 100 // UI-17
+        persistFilter() // UI-26
+        UserDefaults.standard.set("", forKey: "GPLibrarySearch")
         refreshChips()
         requestContentRebuild()
+    }
+
+    private func persistFilter() {
+        let name: String
+        switch filter {
+        case .big: name = "big"
+        case .classics: name = "classics"
+        case .favourites: name = "favourites"
+        case .all: name = "all"
+        }
+        UserDefaults.standard.set(name, forKey: "GPLibraryFilter")
     }
 
     private func filterTag(_ value: Filter) -> Int {
@@ -512,6 +597,8 @@ final class GPLibraryViewController: GPBaseViewController {
         case 3: filter = .favourites
         default: filter = .all
         }
+        visibleRowLimit = 100 // UI-17
+        persistFilter() // UI-26
         refreshChips()
         // A-73: chips take the scroll-safe path too.
         requestContentRebuild()
@@ -531,6 +618,7 @@ final class GPLibraryViewController: GPBaseViewController {
 
         guard let host = gpCurrentHost() else { // Review-14 membership
             renderingHost = nil
+            hostChip.isHidden = true
             subtitleLabel.text = "No PC yet"
             let message = GPMessageView()
             message.configure(title: "No PC found yet",
@@ -542,6 +630,22 @@ final class GPLibraryViewController: GPBaseViewController {
         }
 
         renderingHost = host
+        hostChip.isHidden = false
+        hostChip.setTitle("\(host.gpDisplayName(fallback: "Your PC")) · Switch computer  ⌄",
+                          for: .normal)
+        hostChip.accessibilityLabel =
+            "Current computer: \(host.gpDisplayName(fallback: "your PC"))"
+        // UI-36: switching PC clears the retained search/
+        // category so it cannot empty the new library.
+        let hostKey = (host.uuid?.isEmpty ?? true)
+            ? (host.name as String? ?? "") : host.uuid!
+        if let lastHostKey = lastHostKey, lastHostKey != hostKey {
+            searchField.text = ""
+            selectedCategory = nil
+            visibleRowLimit = 100
+            UserDefaults.standard.set("", forKey: "GPLibrarySearch")
+        }
+        lastHostKey = hostKey
         let allApps = GPAppPrefs.visibleApps(for: host) // Round-30
         let hiddenApps = GPAppPrefs.hiddenApps(for: host)
 
@@ -642,8 +746,15 @@ final class GPLibraryViewController: GPBaseViewController {
         if apps.isEmpty {
             // A-103: blame the search only when there is one.
             let emptyText: String
-            if !query.isEmpty {
+            if !query.isEmpty && filter != .all {
+                // UI-29: blame search AND filter when both apply.
+                emptyText = "No games match your search in this filter — try another search, or switch to All."
+            } else if !query.isEmpty {
                 emptyText = "No games match — try another search."
+            } else if filter == .big {
+                emptyText = "No big games here — full-size titles appear on this shelf; older games are under Classics."
+            } else if filter == .classics {
+                emptyText = "No classics yet — older games appear here, and any game's page can add it to this shelf."
             } else if filter == .favourites {
                 emptyText = "No favourites yet — long-press a game to pin it on Home, or turn on Favourite on its game page."
             } else {
@@ -661,7 +772,10 @@ final class GPLibraryViewController: GPBaseViewController {
             return
         }
 
-        for app in apps {
+        // UI-17: render at most visibleRowLimit rows; the
+        // rest are one tap away instead of hundreds of
+        // views rebuilt per keystroke/notification.
+        for app in apps.prefix(visibleRowLimit) {
             let row = GPAppRow()
             let info = GPCatalog.info(for: app)
             // v2.60: a pinned favourite says so in the list;
@@ -683,10 +797,30 @@ final class GPLibraryViewController: GPBaseViewController {
                           cover: GPCatalog.coverImage(for: app, host: host))
             row.accessibilityIdentifier = GPCatalog.appKey(host: host, app: app)
             row.appKey = GPCatalog.appKey(host: host, app: app)
-            row.accessibilityHint = "Double tap to open. Long press to pin or unpin on Home, or set per-game settings."
+            row.accessibilityHint = "Double tap to open. Long press, or use the actions rotor, to pin or unpin on Home, or set per-game settings."
+            // UI-05: long-press menu mirrored as VO actions.
+            let rowKey = GPCatalog.appKey(host: host, app: app)
+            row.accessibilityCustomActions = [
+                UIAccessibilityCustomAction(
+                    name: isFavourite ? "Unpin from Home" : "Pin on Home") { [weak self] _ in
+                    self?.toggleFavourite(appKey: rowKey); return true
+                },
+                UIAccessibilityCustomAction(name: "Per-game settings") { [weak self] _ in
+                    self?.openPerGameSettings(appKey: rowKey); return true
+                },
+            ]
             row.addInteraction(UIContextMenuInteraction(delegate: self))
             row.addTarget(self, action: #selector(appRowTapped(_:)), for: .touchUpInside)
             dynamicStack.addArrangedSubview(row)
+        }
+        if apps.count > visibleRowLimit {
+            let showAll = gpSecondaryButton(
+                "Show all \(apps.count) games")
+            showAll.addAction(UIAction { [weak self] _ in
+                self?.visibleRowLimit = Int.max
+                self?.performContentRebuild()
+            }, for: .touchUpInside)
+            dynamicStack.addArrangedSubview(showAll)
         }
         if filter == .all && query.isEmpty {
             addHiddenSection(host: host, hiddenApps: hiddenApps)
@@ -959,6 +1093,12 @@ final class GPLibraryViewController: GPBaseViewController {
         let sheet = GPPerGameSettingsViewController(host: host, app: app)
         sheet.onChange = { [weak self] in
             self?.performContentRebuild()
+        }
+        // UI-14: discoverable sheet — grabber + detents.
+        sheet.modalPresentationStyle = .pageSheet
+        if let sheetController = sheet.sheetPresentationController {
+            sheetController.detents = [.medium(), .large()]
+            sheetController.prefersGrabberVisible = true
         }
         gpPresentOnce(sheet)
     }
