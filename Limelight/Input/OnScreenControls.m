@@ -141,6 +141,9 @@
     // [dx, dy] fractions); nil unless editing.
     NSMutableDictionary* _gpEditOffsets;
     BOOL _gpEditingPositions;
+    // Safe-B: per-game positions owner (see header); nil
+    // in-stream / standalone-global editing.
+    NSString* _gpPositionsAppKey;
 }
 
 static const float EDGE_WIDTH = .05;
@@ -1674,7 +1677,29 @@ static float L3_Y;
     float lsMaxY = LS_CENTER_Y + STICK_OUTER_SIZE / 2;
     float lsMinX = LS_CENTER_X - STICK_OUTER_SIZE / 2;
     float lsMinY = LS_CENTER_Y - STICK_OUTER_SIZE / 2;
-    
+    // Safe-B: dead zone + sensitivity, read live so the
+    // Settings / stream-menu sliders apply without a
+    // restart. Unset keys are the shipped behaviour
+    // exactly: STICK_DEAD_ZONE per axis, sensitivity 1.
+    // Sensitivity scales after the dead zone and before
+    // the unit clamp, so >100% reaches full deflection
+    // sooner without ever passing a real stick's gate.
+    NSUserDefaults* gpStickDefaults = [NSUserDefaults standardUserDefaults];
+    float gpDeadZone = STICK_DEAD_ZONE;
+    if ([gpStickDefaults objectForKey:@"GPControllerDeadZone"] != nil) {
+        double gpDzPercent = [gpStickDefaults doubleForKey:@"GPControllerDeadZone"];
+        if (isfinite(gpDzPercent)) {
+            gpDeadZone = (float)(MIN(MAX(gpDzPercent, 0.0), 30.0) / 100.0);
+        }
+    }
+    float gpSensitivity = 1.0f;
+    if ([gpStickDefaults objectForKey:@"GPControllerSensitivity"] != nil) {
+        double gpSensPercent = [gpStickDefaults doubleForKey:@"GPControllerSensitivity"];
+        if (isfinite(gpSensPercent)) {
+            gpSensitivity = (float)(MIN(MAX(gpSensPercent, 50.0), 150.0) / 100.0);
+        }
+    }
+
     for (UITouch* touch in touches) {
         CGPoint touchLocation = [touch locationInView:_view];
         float xLoc = touchLocation.x;
@@ -1693,8 +1718,10 @@ static float L3_Y;
             float xStickVal = (xLoc - LS_CENTER_X) / (lsMaxX - LS_CENTER_X);
             float yStickVal = (yLoc - LS_CENTER_Y) / (lsMaxY - LS_CENTER_Y);
             
-            if (fabsf(xStickVal) < STICK_DEAD_ZONE) xStickVal = 0;
-            if (fabsf(yStickVal) < STICK_DEAD_ZONE) yStickVal = 0;
+            if (fabsf(xStickVal) < gpDeadZone) xStickVal = 0;
+            if (fabsf(yStickVal) < gpDeadZone) yStickVal = 0;
+            xStickVal *= gpSensitivity; // Safe-B (1.0 = shipped)
+            yStickVal *= gpSensitivity;
             // Review-27: unit clamp — the box clamp above
             // lets a corner reach magnitude sqrt(2), past a
             // real stick's gate; scale the vector to 1.
@@ -1721,8 +1748,10 @@ static float L3_Y;
             float xStickVal = (xLoc - RS_CENTER_X) / (rsMaxX - RS_CENTER_X);
             float yStickVal = (yLoc - RS_CENTER_Y) / (rsMaxY - RS_CENTER_Y);
             
-            if (fabsf(xStickVal) < STICK_DEAD_ZONE) xStickVal = 0;
-            if (fabsf(yStickVal) < STICK_DEAD_ZONE) yStickVal = 0;
+            if (fabsf(xStickVal) < gpDeadZone) xStickVal = 0;
+            if (fabsf(yStickVal) < gpDeadZone) yStickVal = 0;
+            xStickVal *= gpSensitivity; // Safe-B (1.0 = shipped)
+            yStickVal *= gpSensitivity;
             float rsMagnitude = hypotf(xStickVal, yStickVal); // Review-27: see left stick
             if (rsMagnitude > 1.0f) {
                 xStickVal /= rsMagnitude;
@@ -2208,8 +2237,43 @@ static float L3_Y;
             _controllerLayout == 1 ? @"xbox" : @"ps5"];
 }
 
+- (void) gpSetPositionsAppKey:(NSString*)appKey {
+    _gpPositionsAppKey = [appKey copy];
+}
+
+// Safe-B: which positions a bucket shows. The per-game
+// sheet's editor names its game explicitly; in-stream,
+// the launch-published per-game positions win per
+// bucket; every other case (including the standalone
+// Settings preview, which has no controller support
+// and must never show a stale stream's positions) is
+// the global bucket exactly as shipped. A bucket the
+// game never moved falls back to the global bucket.
 - (NSDictionary*) gpPersistedOffsetsForBucket:(NSString*)bucket {
-    id stored = [[NSUserDefaults standardUserDefaults]
+    NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
+    if (_gpPositionsAppKey.length > 0) {
+        NSDictionary* all =
+            [defaults dictionaryForKey:@"GPPerGameTouchPositionsV1"];
+        id game = [all isKindOfClass:[NSDictionary class]]
+            ? all[_gpPositionsAppKey] : nil;
+        id stored = [game isKindOfClass:[NSDictionary class]]
+            ? ((NSDictionary*)game)[bucket] : nil;
+        if ([stored isKindOfClass:[NSDictionary class]]) {
+            return stored;
+        }
+        // This game never moved this bucket: fall through
+        // to the global bucket it currently follows, so
+        // the editor starts from what the game shows.
+    } else if (_controllerSupport != nil) {
+        NSDictionary* active =
+            [defaults dictionaryForKey:@"GPActiveStreamPositions"];
+        id stored = [active isKindOfClass:[NSDictionary class]]
+            ? active[bucket] : nil;
+        if ([stored isKindOfClass:[NSDictionary class]]) {
+            return stored;
+        }
+    }
+    id stored = [defaults
         dictionaryForKey:[@"GPControllerPositions.v1."
             stringByAppendingString:bucket]];
     return [stored isKindOfClass:[NSDictionary class]] ? stored : @{};
@@ -2397,6 +2461,31 @@ static float L3_Y;
 - (void) gpEndPositionEditingSave:(BOOL)save {
     if (save && _gpEditingPositions) {
         NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
+        // Safe-B: where this Save lands. The per-game
+        // sheet's editor names its game; in-stream, a
+        // running per-game override absorbs the positions
+        // (the layout precedent) so the globals every
+        // other game uses stay untouched. The standalone
+        // Settings preview (no controller support, no
+        // game named) writes the globals as shipped —
+        // a stale active-stream key must never redirect it.
+        NSString* gpAppKey = _gpPositionsAppKey;
+        if (gpAppKey.length == 0 && _controllerSupport != nil) {
+            gpAppKey = [defaults stringForKey:@"GPActiveStreamAppKey"];
+        }
+        NSMutableDictionary* gpGamePositions = nil;
+        NSMutableDictionary* gpAllPositions = nil;
+        if (gpAppKey.length > 0) {
+            id storedAll = [defaults
+                dictionaryForKey:@"GPPerGameTouchPositionsV1"];
+            gpAllPositions = [storedAll isKindOfClass:[NSDictionary class]]
+                ? [storedAll mutableCopy]
+                : [NSMutableDictionary dictionary];
+            id storedGame = gpAllPositions[gpAppKey];
+            gpGamePositions = [storedGame isKindOfClass:[NSDictionary class]]
+                ? [storedGame mutableCopy]
+                : [NSMutableDictionary dictionary];
+        }
         for (NSString* bucket in _gpEditOffsets) {
             NSMutableDictionary* cleaned = [NSMutableDictionary dictionary];
             NSDictionary* working = _gpEditOffsets[bucket];
@@ -2408,12 +2497,43 @@ static float L3_Y;
                     cleaned[group] = pair;
                 }
             }
-            NSString* key = [@"GPControllerPositions.v1."
-                stringByAppendingString:bucket];
-            if (cleaned.count == 0) {
-                [defaults removeObjectForKey:key];
+            if (gpGamePositions != nil) {
+                // Merge per bucket: buckets this edit never
+                // visited keep the game's saved positions;
+                // an emptied bucket drops back to global.
+                if (cleaned.count == 0) {
+                    [gpGamePositions removeObjectForKey:bucket];
+                } else {
+                    gpGamePositions[bucket] = cleaned;
+                }
             } else {
-                [defaults setObject:cleaned forKey:key];
+                NSString* key = [@"GPControllerPositions.v1."
+                    stringByAppendingString:bucket];
+                if (cleaned.count == 0) {
+                    [defaults removeObjectForKey:key];
+                } else {
+                    [defaults setObject:cleaned forKey:key];
+                }
+            }
+        }
+        if (gpGamePositions != nil) {
+            if (gpGamePositions.count == 0) {
+                [gpAllPositions removeObjectForKey:gpAppKey];
+            } else {
+                gpAllPositions[gpAppKey] = gpGamePositions;
+            }
+            [defaults setObject:gpAllPositions
+                         forKey:@"GPPerGameTouchPositionsV1"];
+            if (_controllerSupport != nil) {
+                // The rebuild after the editor reads the
+                // transient key; keep it describing the
+                // positions just saved for this stream.
+                if (gpGamePositions.count == 0) {
+                    [defaults removeObjectForKey:@"GPActiveStreamPositions"];
+                } else {
+                    [defaults setObject:gpGamePositions
+                                 forKey:@"GPActiveStreamPositions"];
+                }
             }
         }
     }

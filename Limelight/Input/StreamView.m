@@ -871,11 +871,25 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
     // when unset); the stream menu changes it live via
     // setOnScreenControlsOpacityPercent:.
     NSUserDefaults* gpDefaults = [NSUserDefaults standardUserDefaults];
-    CGFloat gpOpacity = [gpDefaults objectForKey:@"GPControllerOpacity"] != nil
-        ? [gpDefaults doubleForKey:@"GPControllerOpacity"] : 70.0;
+    // Safe-B: a per-game opacity/size published at stream
+    // build wins over the global for this stream only
+    // (the layout rule above); absent, the global rules
+    // exactly as before. Opacity and size are applied
+    // through their own setters, separately — v2.62:
+    // opacity must never touch geometry.
+    NSNumber* gpPerGameOpacity =
+        [gpDefaults objectForKey:@"GPActiveStreamOpacity"];
+    CGFloat gpOpacity = [gpPerGameOpacity isKindOfClass:[NSNumber class]]
+        ? gpPerGameOpacity.doubleValue
+        : ([gpDefaults objectForKey:@"GPControllerOpacity"] != nil
+            ? [gpDefaults doubleForKey:@"GPControllerOpacity"] : 70.0);
     [onScreenControls setControlsOpacityPercent:MIN(MAX(gpOpacity, 20.0), 100.0)];
-    CGFloat gpSize = [gpDefaults objectForKey:@"GPControllerSize"] != nil
-        ? [gpDefaults doubleForKey:@"GPControllerSize"] : 100.0;
+    NSNumber* gpPerGameSize =
+        [gpDefaults objectForKey:@"GPActiveStreamSize"];
+    CGFloat gpSize = [gpPerGameSize isKindOfClass:[NSNumber class]]
+        ? gpPerGameSize.doubleValue
+        : ([gpDefaults objectForKey:@"GPControllerSize"] != nil
+            ? [gpDefaults doubleForKey:@"GPControllerSize"] : 100.0);
     [onScreenControls setControlsSizePercent:MIN(MAX(gpSize, 70.0), 130.0)];
     OnScreenControlsLevel level = (OnScreenControlsLevel)[settings.onscreenControls integerValue];
     if (settings.absoluteTouchMode) {

@@ -18,6 +18,7 @@ import UIKit
 import GameController
 import AVFoundation // Round-30: HDR display capability
 import VideoToolbox // Round-30: AV1 hardware-decode capability
+import UniformTypeIdentifiers // Safe-B: layout import picker
 
 enum GPSettingsStore {
     /// Posted when a save finds no settings record (A-18), so the
@@ -343,6 +344,61 @@ enum GPSettingsStore {
         set { UserDefaults.standard.set(min(max(newValue, 70), 130), forKey: "GPControllerSize") }
     }
 
+    /// Safe-B: stick dead zone, percent 0-30. 10 is the
+    /// on-screen sticks' shipped per-axis dead zone, so
+    /// the default changes nothing there. Physical pads
+    /// shipped with no dead zone: they adopt this value
+    /// only once the user actually moves the slider (the
+    /// key's presence is the opt-in; ControllerSupport
+    /// reads the same key), never by default.
+    static var controllerDeadZonePercent: Double {
+        get {
+            guard UserDefaults.standard.object(
+                forKey: "GPControllerDeadZone") != nil else { return 10 }
+            return min(max(UserDefaults.standard.double(
+                forKey: "GPControllerDeadZone"), 0), 30)
+        }
+        set {
+            UserDefaults.standard.set(min(max(newValue, 0), 30),
+                                      forKey: "GPControllerDeadZone")
+        }
+    }
+
+    /// Safe-B: stick sensitivity, percent 50-150.
+    /// 100 is the shipped response exactly, on-screen
+    /// and physical alike.
+    static var controllerSensitivityPercent: Double {
+        get {
+            guard UserDefaults.standard.object(
+                forKey: "GPControllerSensitivity") != nil else { return 100 }
+            return min(max(UserDefaults.standard.double(
+                forKey: "GPControllerSensitivity"), 50), 150)
+        }
+        set {
+            UserDefaults.standard.set(min(max(newValue, 50), 150),
+                                      forKey: "GPControllerSensitivity")
+        }
+    }
+
+    /// Safe-B: vibration intensity, percent 0-100.
+    /// 100 is the shipped pad-rumble strength. The phone
+    /// itself never vibrated for on-screen play, so phone
+    /// rumble is opt-in the same way as the physical-pad
+    /// dead zone: moving this slider turns it on at the
+    /// chosen strength, 0 turns vibration off.
+    static var vibrationIntensityPercent: Double {
+        get {
+            guard UserDefaults.standard.object(
+                forKey: "GPVibrationIntensity") != nil else { return 100 }
+            return min(max(UserDefaults.standard.double(
+                forKey: "GPVibrationIntensity"), 0), 100)
+        }
+        set {
+            UserDefaults.standard.set(min(max(newValue, 0), 100),
+                                      forKey: "GPVibrationIntensity")
+        }
+    }
+
     /// v2.60: which keyboard opens over the stream —
     /// 0 = phone keyboard, 1 = full PC keyboard. The stream
     /// view reads the same key ("GPKeyboardMode") and the
@@ -565,6 +621,9 @@ final class GPGroupCBridge: NSObject {
         else {
             defaults.removeObject(forKey: GPPerGameSettings.activeAppKeyKey)
             defaults.removeObject(forKey: GPPerGameSettings.activeLayoutKey)
+            defaults.removeObject(forKey: GPPerGameSettings.activeOpacityKey)
+            defaults.removeObject(forKey: GPPerGameSettings.activeSizeKey)
+            defaults.removeObject(forKey: GPPerGameSettings.activePositionsKey)
             return nil
         }
         defaults.set(GPCatalog.appKey(host: host, app: app),
@@ -574,6 +633,25 @@ final class GPGroupCBridge: NSObject {
         } else {
             defaults.removeObject(forKey: GPPerGameSettings.activeLayoutKey)
         }
+        // Safe-B: per-game touch controls for this stream
+        // only; absent fields clear their key so the
+        // global opacity/size/positions rule (fallback).
+        if let opacity = override.opacityPercent {
+            defaults.set(opacity, forKey: GPPerGameSettings.activeOpacityKey)
+        } else {
+            defaults.removeObject(forKey: GPPerGameSettings.activeOpacityKey)
+        }
+        if let size = override.sizePercent {
+            defaults.set(size, forKey: GPPerGameSettings.activeSizeKey)
+        } else {
+            defaults.removeObject(forKey: GPPerGameSettings.activeSizeKey)
+        }
+        if let positions = override.positions, override.hasPositions {
+            defaults.set(positions,
+                         forKey: GPPerGameSettings.activePositionsKey)
+        } else {
+            defaults.removeObject(forKey: GPPerGameSettings.activePositionsKey)
+        }
         var result: [String: NSNumber] = [:]
         if let width = override.width { result["width"] = NSNumber(value: width) }
         if let height = override.height { result["height"] = NSNumber(value: height) }
@@ -582,6 +660,12 @@ final class GPGroupCBridge: NSObject {
             result["bitrateKbps"] = NSNumber(value: bitrate)
         }
         if let layout = override.layout { result["layout"] = NSNumber(value: layout) }
+        if let opacity = override.opacityPercent {
+            result["opacityPercent"] = NSNumber(value: opacity)
+        }
+        if let size = override.sizePercent {
+            result["sizePercent"] = NSNumber(value: size)
+        }
         return result as NSDictionary
     }
 
@@ -617,7 +701,183 @@ final class GPGroupCBridge: NSObject {
     }
 }
 
-final class GPSettingsViewController: GPBaseViewController {
+/// Safe-B: controller layout export/import. One JSON
+/// snapshot of the global touch layout — positions
+/// (every arrangement bucket), size, opacity, layout
+/// and controls level. Export writes it to a file for
+/// the share sheet; import validates the whole file
+/// first and changes nothing until the user confirms
+/// the summary, so a wrong or corrupt file can never
+/// half-apply. Per-game touch controls are not part
+/// of the snapshot (they belong to their games).
+struct GPImportedControllerLayout {
+    var layout: Int
+    var level: Int
+    var opacityPercent: Double
+    var sizePercent: Double
+    var positions: [String: [String: [Double]]]
+
+    var summary: String {
+        let layoutName = layout == 1 ? "Xbox" : "PS5"
+        let levelName = ["Off", "Auto", "Simple", "Full"][level]
+        let moved = positions.values.reduce(0) { $0 + $1.count }
+        return "\(layoutName) layout · \(levelName) controls · "
+            + "opacity \(Int(opacityPercent.rounded()))% · "
+            + "size \(Int(sizePercent.rounded()))% · "
+            + (moved == 0 ? "default positions"
+               : "\(moved) moved control\(moved == 1 ? "" : "s")")
+    }
+}
+
+struct GPLayoutImportFailure: Error {
+    let message: String
+}
+
+enum GPControllerLayoutFile {
+    static let formatName = "gameparks-controller-layout"
+    static let formatVersion = 1
+    private static let maxImportBytes = 256 * 1024
+
+    static func exportData() -> Data? {
+        var rawPositions: [String: Any] = [:]
+        for bucket in GPPerGameSettings.positionBuckets {
+            if let stored = UserDefaults.standard.dictionary(
+                forKey: "GPControllerPositions.v1." + bucket) {
+                rawPositions[bucket] = stored
+            }
+        }
+        // Validated (and clamped to the editor's reach)
+        // so an export always re-imports cleanly.
+        let positions = GPPerGameSettings.validatedPositions(rawPositions)
+            ?? [:]
+        let level = GPSettingsStore.current()?.onscreenControls?.intValue
+            ?? 3
+        let snapshot: [String: Any] = [
+            "format": formatName,
+            "version": formatVersion,
+            "layout": GPSettingsStore.controllerLayout,
+            "level": min(max(level, 0), 3),
+            "opacityPercent": GPSettingsStore.controllerOpacityPercent,
+            "sizePercent": GPSettingsStore.controllerSizePercent,
+            "positions": positions,
+        ]
+        return try? JSONSerialization.data(
+            withJSONObject: snapshot,
+            options: [.prettyPrinted, .sortedKeys])
+    }
+
+    static func parse(
+        _ data: Data) -> Result<GPImportedControllerLayout,
+                                 GPLayoutImportFailure> {
+        func fail(_ message: String)
+            -> Result<GPImportedControllerLayout, GPLayoutImportFailure> {
+            .failure(GPLayoutImportFailure(message: message))
+        }
+        guard data.count <= maxImportBytes else {
+            return fail("That file is too large to be a controller layout.")
+        }
+        guard let object = try? JSONSerialization.jsonObject(with: data),
+              let root = object as? [String: Any] else {
+            return fail("That file isn't a GameParks controller layout (not JSON).")
+        }
+        guard root["format"] as? String == formatName else {
+            return fail("That file isn't a GameParks controller layout.")
+        }
+        // JSON booleans bridge to NSNumber; they are not
+        // numbers for this format.
+        func number(_ raw: Any?) -> Double? {
+            guard let value = raw as? NSNumber,
+                  CFGetTypeID(value) != CFBooleanGetTypeID()
+            else { return nil }
+            return value.doubleValue
+        }
+        guard let version = number(root["version"]),
+              version == Double(formatVersion) else {
+            return fail("That layout file is from a different GameParks version and can't be imported here.")
+        }
+        func intField(_ name: String, _ range: ClosedRange<Int>) -> Int? {
+            guard let value = number(root[name]),
+                  value.isFinite, value == value.rounded(),
+                  value >= Double(range.lowerBound),
+                  value <= Double(range.upperBound)
+            else { return nil }
+            return Int(value)
+        }
+        func percentField(_ name: String,
+                          _ range: ClosedRange<Double>) -> Double? {
+            guard let value = number(root[name]),
+                  value.isFinite, range.contains(value)
+            else { return nil }
+            return value
+        }
+        guard let layout = intField("layout", 0...1) else {
+            return fail("That layout file has an invalid controller layout.")
+        }
+        guard let level = intField("level", 0...3) else {
+            return fail("That layout file has an invalid controls level.")
+        }
+        guard let opacity = percentField("opacityPercent", 20...100) else {
+            return fail("That layout file has an invalid opacity (20-100%).")
+        }
+        guard let size = percentField("sizePercent", 70...130) else {
+            return fail("That layout file has an invalid size (70-130%).")
+        }
+        var positions: [String: [String: [Double]]] = [:]
+        if let rawPositions = root["positions"] {
+            guard let buckets = rawPositions as? [String: Any] else {
+                return fail("That layout file has invalid control positions.")
+            }
+            for (bucket, rawGroups) in buckets {
+                guard GPPerGameSettings.positionBuckets.contains(bucket),
+                      let groups = rawGroups as? [String: Any] else {
+                    return fail("That layout file has invalid control positions.")
+                }
+                for (group, rawPair) in groups {
+                    guard GPPerGameSettings.positionGroups.contains(group),
+                          let pair = rawPair as? [Any], pair.count == 2,
+                          let dx = number(pair[0]),
+                          let dy = number(pair[1]),
+                          dx.isFinite, dy.isFinite else {
+                        return fail("That layout file has invalid control positions.")
+                    }
+                }
+            }
+            positions = GPPerGameSettings.validatedPositions(buckets) ?? [:]
+        }
+        return .success(GPImportedControllerLayout(
+            layout: layout, level: level,
+            opacityPercent: opacity, sizePercent: size,
+            positions: positions))
+    }
+
+    /// Apply a validated snapshot. The level goes through
+    /// the settings record first; if that save cannot
+    /// land, nothing else is applied either.
+    static func apply(_ imported: GPImportedControllerLayout) -> Bool {
+        guard GPSettingsStore.current() != nil,
+              GPSettingsStore.save(onscreenControls: imported.level)
+        else { return false }
+        if imported.level > 0 {
+            UserDefaults.standard.set(imported.level,
+                                      forKey: "GPOscPreviousLevel")
+        }
+        GPSettingsStore.controllerLayout = imported.layout
+        GPSettingsStore.controllerOpacityPercent = imported.opacityPercent
+        GPSettingsStore.controllerSizePercent = imported.sizePercent
+        for bucket in GPPerGameSettings.positionBuckets {
+            let key = "GPControllerPositions.v1." + bucket
+            if let groups = imported.positions[bucket], !groups.isEmpty {
+                UserDefaults.standard.set(groups, forKey: key)
+            } else {
+                UserDefaults.standard.removeObject(forKey: key)
+            }
+        }
+        return true
+    }
+}
+
+final class GPSettingsViewController: GPBaseViewController,
+    UIDocumentPickerDelegate {
     private var session: GPSessionController { GPSessionController.shared() }
 
     private let dynamicStack = UIStackView()
@@ -688,6 +948,113 @@ final class GPSettingsViewController: GPBaseViewController {
         editor.initialLevel = level == 2 ? 2 : 3
         editor.modalPresentationStyle = .fullScreen
         gpPresentOnce(editor)
+    }
+
+    // Safe-B: layout export — a JSON file through the
+    // share sheet (Files, AirDrop, …). In LiveContainer
+    // the sheet is the system's, so it works the same;
+    // a write failure is reported, never silent.
+    @objc private func exportLayoutTapped() {
+        guard let data = GPControllerLayoutFile.exportData() else {
+            presentAlert(title: "Couldn't export layout",
+                         message: "The controller layout couldn't be prepared. Nothing was changed.")
+            return
+        }
+        let fileURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GameParks-Controller-Layout.json")
+        do {
+            try data.write(to: fileURL, options: .atomic)
+        } catch {
+            presentAlert(title: "Couldn't export layout",
+                         message: "The layout file couldn't be written. Nothing was changed.")
+            return
+        }
+        let share = UIActivityViewController(
+            activityItems: [fileURL], applicationActivities: nil)
+        // iPad (and wide iPhone) popover anchor.
+        share.popoverPresentationController?.sourceView = view
+        share.popoverPresentationController?.sourceRect = CGRect(
+            x: view.bounds.midX, y: view.bounds.midY, width: 1, height: 1)
+        share.completionWithItemsHandler = { _, _, _, _ in
+            try? FileManager.default.removeItem(at: fileURL)
+        }
+        if !gpPresentOnce(share) {
+            try? FileManager.default.removeItem(at: fileURL)
+        }
+    }
+
+    // Safe-B: layout import — document picker, copied
+    // into the app (asCopy, so no security-scoped access
+    // to manage and LiveContainer containers behave),
+    // validated whole, confirmed before anything changes.
+    @objc private func importLayoutTapped() {
+        let picker: UIDocumentPickerViewController
+        if #available(iOS 14.0, *) {
+            picker = UIDocumentPickerViewController(
+                forOpeningContentTypes: [.json], asCopy: true)
+        } else {
+            picker = UIDocumentPickerViewController(
+                documentTypes: ["public.json"], in: .import)
+        }
+        picker.delegate = self
+        picker.allowsMultipleSelection = false
+        gpPresentOnce(picker)
+    }
+
+    func documentPicker(_ controller: UIDocumentPickerViewController,
+                        didPickDocumentsAt urls: [URL]) {
+        guard let url = urls.first else { return }
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer {
+            if scoped { url.stopAccessingSecurityScopedResource() }
+        }
+        let data: Data
+        do {
+            data = try Data(contentsOf: url)
+        } catch {
+            presentAlert(title: "Couldn't import layout",
+                         message: "That file couldn't be read. Nothing was changed.")
+            return
+        }
+        switch GPControllerLayoutFile.parse(data) {
+        case .failure(let failure):
+            presentAlert(title: "Couldn't import layout",
+                         message: failure.message + " Nothing was changed.")
+        case .success(let imported):
+            let alert = UIAlertController(
+                title: "Import controller layout?",
+                message: imported.summary
+                    + "\n\nThis replaces your current global positions, size, opacity, layout and controls level. Per-game touch controls are not changed.",
+                preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+            alert.addAction(UIAlertAction(title: "Import", style: .default) {
+                [weak self] _ in
+                guard let self = self else { return }
+                if GPControllerLayoutFile.apply(imported) {
+                    self.performContentRebuild()
+                    self.presentAlert(
+                        title: "Layout imported",
+                        message: imported.summary)
+                } else {
+                    self.presentAlert(
+                        title: "Couldn't import layout",
+                        message: "Your settings couldn't be saved, so nothing was changed. Restart the app and try again.")
+                }
+            })
+            gpPresentImportConfirm(alert, attempts: 3)
+        }
+    }
+
+    /// The picker may still be dismissing when its
+    /// delegate runs; retry the confirm briefly rather
+    /// than dropping it (gpPresentOnce refuses mid-
+    /// transition by design).
+    private func gpPresentImportConfirm(_ alert: UIAlertController,
+                                        attempts: Int) {
+        if gpPresentOnce(alert) || attempts <= 0 { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+            self?.gpPresentImportConfirm(alert, attempts: attempts - 1)
+        }
     }
 
     override func rebuildContent() {
@@ -938,6 +1305,18 @@ final class GPSettingsViewController: GPBaseViewController {
             GPSettingsStore.controllerSizePercent = percent
         })
 
+        // Safe-B: stick feel + vibration, same sliders
+        // the stream menu offers, writing the same store.
+        dynamicStack.addArrangedSubview(gpControllerDeadZoneCard { percent in
+            GPSettingsStore.controllerDeadZonePercent = percent
+        })
+        dynamicStack.addArrangedSubview(gpControllerSensitivityCard { percent in
+            GPSettingsStore.controllerSensitivityPercent = percent
+        })
+        dynamicStack.addArrangedSubview(gpVibrationIntensityCard { percent in
+            GPSettingsStore.vibrationIntensityPercent = percent
+        })
+
         // v2.60: drag-to-move position editor (standalone
         // preview; the stream menu opens the same editor over
         // the live stream).
@@ -946,6 +1325,21 @@ final class GPSettingsViewController: GPBaseViewController {
         moveRow.subtitle = "Drag buttons, sticks and clusters to where you want them"
         moveRow.addTarget(self, action: #selector(moveControlsTapped), for: .touchUpInside)
         dynamicStack.addArrangedSubview(moveRow)
+
+        // Safe-B: controller layout export/import (JSON
+        // file via the share sheet / document picker).
+        let exportRow = GPRow()
+        exportRow.titleLabel.text = "Export controller layout"
+        exportRow.subtitle = "Save positions, size, opacity, layout and level as a JSON file"
+        exportRow.addTarget(self, action: #selector(exportLayoutTapped),
+                            for: .touchUpInside)
+        dynamicStack.addArrangedSubview(exportRow)
+        let importRow = GPRow()
+        importRow.titleLabel.text = "Import controller layout"
+        importRow.subtitle = "Load a layout JSON file — you confirm before anything changes"
+        importRow.addTarget(self, action: #selector(importLayoutTapped),
+                            for: .touchUpInside)
+        dynamicStack.addArrangedSubview(importRow)
 
         let statsRow = GPSwitchRow()
         statsRow.titleLabel.text = "Stats overlay"
@@ -1464,6 +1858,9 @@ func gpSegmented(items: [String]) -> UISegmentedControl {    let segmented = GPG
     func streamPanelDidChangeControllerLayout(_ layout: Int)
     func streamPanelDidChangeControllerOpacity(_ percent: Double)
     func streamPanelDidChangeControllerSize(_ percent: Double)
+    /// Safe-B: vibration slider moved; re-apply any held
+    /// rumble at the new intensity.
+    func streamPanelDidChangeVibrationIntensity(_ percent: Double)
     func streamPanelRequestsKeyboard()
     func streamPanelRequestsPaste()
     /// v2.60 group C: copy the PC clipboard to this phone
@@ -1674,13 +2071,53 @@ final class GPStreamPanelViewController: UIViewController {
         // v2.59: controller opacity applies live while the
         // panel is open, so she can judge it against the game
         // behind the panel and after closing it.
-        stack.addArrangedSubview(gpControllerOpacityCard { [weak self] percent in
-            GPSettingsStore.controllerOpacityPercent = percent
+        // Safe-B: with a per-game override running, opacity
+        // and size belong to that game (the layout rule):
+        // the sliders show the effective per-game value and
+        // edits update the game, not the globals. Without
+        // an override they write the globals as before.
+        let activeOpacity = UserDefaults.standard
+            .object(forKey: GPPerGameSettings.activeOpacityKey) as? NSNumber
+        stack.addArrangedSubview(gpControllerOpacityCard(
+            value: activeOpacity?.doubleValue) { [weak self] percent in
+            if GPPerGameSettings.updateActiveStreamOverride(
+                opacityPercent: Int(percent.rounded())) {
+                UserDefaults.standard.set(
+                    Int(percent.rounded()),
+                    forKey: GPPerGameSettings.activeOpacityKey)
+            } else {
+                GPSettingsStore.controllerOpacityPercent = percent
+            }
             self?.delegate?.streamPanelDidChangeControllerOpacity(percent)
         })
-        stack.addArrangedSubview(gpControllerSizeCard { [weak self] percent in
-            GPSettingsStore.controllerSizePercent = percent
+        let activeSize = UserDefaults.standard
+            .object(forKey: GPPerGameSettings.activeSizeKey) as? NSNumber
+        stack.addArrangedSubview(gpControllerSizeCard(
+            value: activeSize?.doubleValue) { [weak self] percent in
+            if GPPerGameSettings.updateActiveStreamOverride(
+                sizePercent: Int(percent.rounded())) {
+                UserDefaults.standard.set(
+                    Int(percent.rounded()),
+                    forKey: GPPerGameSettings.activeSizeKey)
+            } else {
+                GPSettingsStore.controllerSizePercent = percent
+            }
             self?.delegate?.streamPanelDidChangeControllerSize(percent)
+        })
+
+        // Safe-B: stick feel + vibration apply live (the
+        // input paths read the store on every event) and
+        // stay global — per-game touch controls are
+        // layout/opacity/size/positions only.
+        stack.addArrangedSubview(gpControllerDeadZoneCard { percent in
+            GPSettingsStore.controllerDeadZonePercent = percent
+        })
+        stack.addArrangedSubview(gpControllerSensitivityCard { percent in
+            GPSettingsStore.controllerSensitivityPercent = percent
+        })
+        stack.addArrangedSubview(gpVibrationIntensityCard { [weak self] percent in
+            GPSettingsStore.vibrationIntensityPercent = percent
+            self?.delegate?.streamPanelDidChangeVibrationIntensity(percent)
         })
 
         // v2.60: position editor over the live stream.
@@ -1808,7 +2245,7 @@ final class GPStreamPanelViewController: UIViewController {
         stack.addArrangedSubview(gpSectionHeader("Stream"))
         if perGameActive {
             stack.addArrangedSubview(gpLabel(
-                "Per-game settings are active for this game — resolution, frame rate and bitrate changes here update this game's settings, not the global ones.",
+                "Per-game settings are active for this game — resolution, frame rate, bitrate, layout, opacity, size and moved controls here update this game's settings, not the global ones.",
                 font: GPFont.body(13, weight: .semibold),
                 color: GPColor.accent, lines: 0))
         }
@@ -2248,22 +2685,62 @@ func gpPercentSliderCard(title: String, subtitle: String,
 
 /// Controller opacity: 70% is the shipped look; higher
 /// strengthens the translucent artwork, lower fades it.
-func gpControllerOpacityCard(onChange: @escaping (Double) -> Void) -> UIView {
+/// `value` lets the stream menu show a per-game opacity
+/// instead of the global (Safe-B); nil is the global.
+func gpControllerOpacityCard(value: Double? = nil,
+                             onChange: @escaping (Double) -> Void) -> UIView {
     gpPercentSliderCard(
         title: "Controller opacity",
         subtitle: "70% is the current look — higher makes the controller stronger over the game, lower makes it fainter.",
         minimum: 20, maximum: 100,
-        value: GPSettingsStore.controllerOpacityPercent,
+        value: value ?? GPSettingsStore.controllerOpacityPercent,
         onChange: onChange)
 }
 
 /// Controller size: 100% is the shipped layout exactly.
-func gpControllerSizeCard(onChange: @escaping (Double) -> Void) -> UIView {
+func gpControllerSizeCard(value: Double? = nil,
+                          onChange: @escaping (Double) -> Void) -> UIView {
     gpPercentSliderCard(
         title: "Controller size",
         subtitle: "100% is the current size — higher makes every button and stick bigger, lower makes them smaller.",
         minimum: 70, maximum: 130,
-        value: GPSettingsStore.controllerSizePercent,
+        value: value ?? GPSettingsStore.controllerSizePercent,
+        onChange: onChange)
+}
+
+/// Safe-B: stick dead zone. 10% is the on-screen
+/// sticks' shipped dead zone; a physical pad adopts
+/// the value once this slider is moved (it shipped
+/// with none, and the default must not change it).
+func gpControllerDeadZoneCard(onChange: @escaping (Double) -> Void) -> UIView {
+    gpPercentSliderCard(
+        title: "Stick dead zone",
+        subtitle: "10% is the current on-screen dead zone — higher ignores more small stick movement, lower reacts sooner. A connected controller uses this too once you move it.",
+        minimum: 0, maximum: 30,
+        value: GPSettingsStore.controllerDeadZonePercent,
+        onChange: onChange)
+}
+
+/// Safe-B: stick sensitivity, 100% shipped exactly.
+func gpControllerSensitivityCard(onChange: @escaping (Double) -> Void) -> UIView {
+    gpPercentSliderCard(
+        title: "Stick sensitivity",
+        subtitle: "100% is the current response — higher reaches full stick sooner, lower is gentler. Applies to the on-screen sticks and a connected controller.",
+        minimum: 50, maximum: 150,
+        value: GPSettingsStore.controllerSensitivityPercent,
+        onChange: onChange)
+}
+
+/// Safe-B: vibration intensity, 100% shipped pad
+/// strength; moving it also turns on phone vibration
+/// for on-screen play (the phone never vibrated
+/// before), 0% turns vibration off.
+func gpVibrationIntensityCard(onChange: @escaping (Double) -> Void) -> UIView {
+    gpPercentSliderCard(
+        title: "Vibration intensity",
+        subtitle: "100% is the current controller vibration. Moving this also turns on phone vibration for on-screen play at this strength; 0% turns vibration off.",
+        minimum: 0, maximum: 100,
+        value: GPSettingsStore.vibrationIntensityPercent,
         onChange: onChange)
 }
 
@@ -2303,6 +2780,15 @@ final class GPPositionEditorViewController: UIViewController,
     @objc var standalonePreview = true
     @objc var initialLayout = 0 // 0 PS5, 1 Xbox
     @objc var initialLevel = 3 // engine level: 2 Simple, 3 Full
+    /// Safe-B: per-game editor (from the per-game sheet).
+    /// Positions read/write that game's entry, Save does
+    /// not touch the global layout (the sheet records the
+    /// shown layout as the game's own via gpFinished),
+    /// and the preview shows the game's effective
+    /// opacity/size when the sheet passes them (>= 0).
+    @objc var gpPerGameAppKey: String?
+    @objc var initialOpacityPercent = -1.0
+    @objc var initialSizePercent = -1.0
 
     // In-stream hooks, set by the stream screen before
     // presenting. Standalone mode ignores them and drives
@@ -2355,11 +2841,16 @@ final class GPPositionEditorViewController: UIViewController,
                 view: preview,
                 swapABXY: GPSettingsStore.current()?.swapABXYButtons ?? false)
             previewControls = controls
+            controls.gpSetPositionsAppKey(gpPerGameAppKey)
             controls.setControllerLayout(initialLayout)
-            controls.setControlsOpacityPercent(
-                CGFloat(GPSettingsStore.controllerOpacityPercent))
-            controls.setControlsSizePercent(
-                CGFloat(GPSettingsStore.controllerSizePercent))
+            controls.setControlsOpacityPercent(CGFloat(
+                initialOpacityPercent >= 0
+                    ? initialOpacityPercent
+                    : GPSettingsStore.controllerOpacityPercent))
+            controls.setControlsSizePercent(CGFloat(
+                initialSizePercent >= 0
+                    ? initialSizePercent
+                    : GPSettingsStore.controllerSizePercent))
             controls.gpSetLevelRaw(initialLevel == 2 ? 2 : 3)
             controls.show()
         }
@@ -2405,7 +2896,9 @@ final class GPPositionEditorViewController: UIViewController,
         bar.addSubview(row)
 
         let hint = gpLabel(
-            "Drag any button, stick or cluster. Positions save for the layout + level shown.",
+            gpPerGameAppKey != nil
+                ? "Drag any button, stick or cluster. Positions save for this game only (layout + level shown); Reset returns this arrangement to the global positions."
+                : "Drag any button, stick or cluster. Positions save for the layout + level shown.",
             font: GPFont.body(12), color: GPColor.textSecondary, lines: 1)
         hint.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(hint)
@@ -2501,9 +2994,12 @@ final class GPPositionEditorViewController: UIViewController,
         let layout = shownLayout
         if standalonePreview {
             previewControls?.gpEndPositionEditing(save: save)
-            if save {
+            if save && gpPerGameAppKey == nil {
                 GPSettingsStore.controllerLayout = layout
             }
+            // Safe-B per-game: the sheet's gpFinished
+            // records the shown layout for that game;
+            // the global layout stays untouched.
         } else {
             gpEndEditing?(save)
         }
@@ -2612,6 +3108,14 @@ final class GPPerGameSettingsViewController: GPBaseViewController {
         GPPerGameSettings.save(override, host: host, app: app)
         onChange?()
         performContentRebuild()
+    }
+
+    /// Safe-B: slider drags save without rebuilding —
+    /// rebuilding would replace the slider mid-drag.
+    /// The badge still refreshes via onChange.
+    private func saveQuietly(_ override: GPPerGameOverride) {
+        GPPerGameSettings.save(override, host: host, app: app)
+        onChange?()
     }
 
     override func rebuildContent() {
@@ -2734,6 +3238,79 @@ final class GPPerGameSettingsViewController: GPBaseViewController {
             title: "Controller layout (global: \(GPSettingsStore.controllerLayout == 1 ? "Xbox" : "PS5"))",
             control: layout))
 
+        // Safe-B: per-game touch controls — opacity, size
+        // and moved positions for this game only, each
+        // falling back to the global value until set.
+        dynamicStack.addArrangedSubview(
+            gpSectionHeader("Touch controls for this game"))
+
+        let opacityRow = GPSwitchRow()
+        opacityRow.titleLabel.text = "Use global opacity"
+        opacityRow.subtitle = "Global is \(Int(GPSettingsStore.controllerOpacityPercent.rounded()))%"
+        opacityRow.isOn = override.opacityPercent == nil
+        opacityRow.onToggle = { [weak self] useGlobal in
+            guard let self = self else { return }
+            var value = self.current
+            value.opacityPercent = useGlobal
+                ? nil
+                : Int(GPSettingsStore.controllerOpacityPercent.rounded())
+            self.save(value)
+        }
+        dynamicStack.addArrangedSubview(opacityRow)
+        if let opacityPercent = override.opacityPercent {
+            dynamicStack.addArrangedSubview(gpControllerOpacityCard(
+                value: Double(opacityPercent)) { [weak self] percent in
+                guard let self = self else { return }
+                var value = self.current
+                value.opacityPercent = Int(percent.rounded())
+                self.saveQuietly(value)
+            })
+        }
+
+        let sizeRow = GPSwitchRow()
+        sizeRow.titleLabel.text = "Use global size"
+        sizeRow.subtitle = "Global is \(Int(GPSettingsStore.controllerSizePercent.rounded()))%"
+        sizeRow.isOn = override.sizePercent == nil
+        sizeRow.onToggle = { [weak self] useGlobal in
+            guard let self = self else { return }
+            var value = self.current
+            value.sizePercent = useGlobal
+                ? nil
+                : Int(GPSettingsStore.controllerSizePercent.rounded())
+            self.save(value)
+        }
+        dynamicStack.addArrangedSubview(sizeRow)
+        if let sizePercent = override.sizePercent {
+            dynamicStack.addArrangedSubview(gpControllerSizeCard(
+                value: Double(sizePercent)) { [weak self] percent in
+                guard let self = self else { return }
+                var value = self.current
+                value.sizePercent = Int(percent.rounded())
+                self.saveQuietly(value)
+            })
+        }
+
+        let moveButton = gpSecondaryButton(
+            override.hasPositions
+                ? "Move controls for this game… (custom positions set)"
+                : "Move controls for this game…")
+        moveButton.addTarget(self, action: #selector(moveControlsTapped),
+                             for: .touchUpInside)
+        dynamicStack.addArrangedSubview(moveButton)
+        dynamicStack.addArrangedSubview(gpLabel(
+            override.hasPositions
+                ? "This game has its own control positions; arrangements it never moved follow the global positions."
+                : "Until you move them here, this game follows the global control positions.",
+            font: GPFont.body(13), color: GPColor.textSecondary, lines: 0))
+        if override.hasPositions {
+            let resetPositions = gpSecondaryButton(
+                "Reset this game's positions to global")
+            resetPositions.addTarget(
+                self, action: #selector(resetPositionsTapped),
+                for: .touchUpInside)
+            dynamicStack.addArrangedSubview(resetPositions)
+        }
+
         if !override.isEmpty {
             let reset = gpSecondaryButton("Reset to global settings")
             reset.addTarget(self, action: #selector(resetTapped),
@@ -2789,6 +3366,47 @@ final class GPPerGameSettingsViewController: GPBaseViewController {
         GPPerGameSettings.clear(host: host, app: app)
         onChange?()
         performContentRebuild()
+    }
+
+    /// Safe-B: the position editor, scoped to this game.
+    /// It starts from the game's effective layout/opacity/
+    /// size; Save records the shown layout as the game's
+    /// own (positions are saved by the editor itself),
+    /// Cancel changes nothing.
+    @objc private func moveControlsTapped() {
+        let override = current
+        let editor = GPPositionEditorViewController()
+        editor.standalonePreview = true
+        editor.gpPerGameAppKey = GPCatalog.appKey(host: host, app: app)
+        editor.initialLayout = override.layout
+            ?? GPSettingsStore.controllerLayout
+        let level = GPSettingsStore.current()?.onscreenControls?.intValue ?? 3
+        editor.initialLevel = level == 2 ? 2 : 3
+        editor.initialOpacityPercent = override.opacityPercent
+            .map { Double($0) } ?? GPSettingsStore.controllerOpacityPercent
+        editor.initialSizePercent = override.sizePercent
+            .map { Double($0) } ?? GPSettingsStore.controllerSizePercent
+        let effectiveLayout = editor.initialLayout
+        editor.gpFinished = { [weak self] saved, layout in
+            guard let self = self, saved else { return }
+            var value = self.current
+            // Only a layout the user actually changed in
+            // the editor becomes this game's own; merely
+            // moving positions must not pin the layout
+            // and cut the game off from global changes.
+            if layout != effectiveLayout {
+                value.layout = layout
+            }
+            self.save(value)
+        }
+        editor.modalPresentationStyle = .fullScreen
+        gpPresentOnce(editor)
+    }
+
+    @objc private func resetPositionsTapped() {
+        var value = current
+        value.positions = nil
+        save(value)
     }
 }
 
