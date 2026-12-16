@@ -16,6 +16,8 @@
 @implementation DiscoveryWorker {
     TemporaryHost* _host;
     NSString* _uniqueId;
+    NSUInteger _gpPollRound;      // audit-net V11 cadence
+    NSUInteger _gpOfflineRounds;  // audit-net V11 backoff
 }
 
 static const float POLL_RATE = 2.0f; // Poll every 2 seconds
@@ -318,18 +320,39 @@ static BOOL GPFieldEqual(id a, id b) {
 - (void)main {
     while (!self.cancelled) {
         [self discoverHost];
-        // Audit M17: interruptible sleep — a stopped worker
-        // exits within 100 ms instead of lingering a full
-        // poll interval into stream start.
-        NSTimeInterval gpSlept = 0;
-        while (!self.cancelled && gpSlept < POLL_RATE) {
-            [NSThread sleepForTimeInterval:0.1];
-            gpSlept += 0.1;
+        if (!self.cancelled) {
+            // Audit-net V11: back off offline hosts instead
+            // of polling every address every 2 s forever.
+            // Online/unknown keeps the responsive 2 s;
+            // offline doubles to a 30 s cap (60 s for a
+            // never-paired sighting). A wake/activation/
+            // mDNS sighting still kicks an immediate poll
+            // through the manager, so recovery is not
+            // delayed by the backoff in practice.
+            NSTimeInterval delay = POLL_RATE;
+            if (_host.state == StateOffline) {
+                _gpOfflineRounds += 1;
+                NSUInteger shift = MIN(_gpOfflineRounds, (NSUInteger)4);
+                delay = MIN(POLL_RATE * (1 << shift),
+                            _host.serverCert.length > 0 ? 30.0 : 60.0);
+            } else {
+                _gpOfflineRounds = 0;
+            }
+            // Audit M17: interruptible sleep — a stopped worker
+            // exits within 100 ms instead of lingering the
+            // whole (possibly backed-off) interval into
+            // stream start.
+            NSTimeInterval gpSlept = 0;
+            while (!self.cancelled && gpSlept < delay) {
+                [NSThread sleepForTimeInterval:0.1];
+                gpSlept += 0.1;
+            }
         }
     }
 }
 
 - (NSArray*) getHostAddressList {
+    _gpPollRound += 1; // audit-net V11
     NSMutableArray *array = [[NSMutableArray alloc] initWithCapacity:6];
 
     // Review-31: the active address first — it is the last
@@ -357,12 +380,21 @@ static BOOL GPFieldEqual(id a, id b) {
     }
     // Review-20 B1: ranked mDNS candidates next (dedupe
     // below collapses the localAddress repeat).
-    for (NSString *candidate in _host.gpLocalAddressCandidates) {
+    for (NSString *candidate in (_host.gpUnverifiedDiscovery
+            ? @[] : _host.gpLocalAddressCandidates)) {
         if (candidate.length > 0) {
             [array addObject:[Utils gpAddressPortStringByStrippingNonLinkLocalZone:candidate]];
         }
     }
-    if (_host.externalAddress.length > 0) {
+    // Audit-net V11/V4: WAN/external address is polled
+    // every 5th round (local paths first, and an
+    // unverified sighting's external address — which may
+    // be attacker-planted — is not polled at all until
+    // pairing/pinned HTTPS verifies the record). If it
+    // is the only address, it is always polled.
+    if (_host.externalAddress.length > 0
+        && !_host.gpUnverifiedDiscovery
+        && (_gpPollRound % 5 == 1 || array.count == 0)) {
         [array addObject:[Utils gpAddressPortStringByStrippingNonLinkLocalZone:_host.externalAddress]];
     }
     if (_host.ipv6Address.length > 0) {
@@ -760,7 +792,7 @@ static BOOL GPFieldEqual(id a, id b) {
         if ([response gpIsForHostUUID:knownUUID]) { // Review-26 shared guard
             return YES;
         } else {
-            Log(LOG_I, @"Received response from incorrect host: %@ expected: %@", [response getStringTag:TAG_UNIQUE_ID], knownUUID);
+            Log(LOG_D, @"Received response from incorrect host (UUID mismatch)"); // audit-net V15
         }
     }
     return NO;

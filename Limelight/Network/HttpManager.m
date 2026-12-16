@@ -49,7 +49,7 @@ static NSTimeInterval GPOverallDeadline(NSURLRequest *request) {
     if ([path hasSuffix:@"/applist"] || [path hasSuffix:@"/appasset"]) {
         return 45;
     }
-    if ([path hasSuffix:@"/pair"] && idle >= EXTRA_LONG_TIMEOUT_SEC) {
+    if ([path hasSuffix:@"/pair"] && idle >= 120) {
         // getservercert holds the response while the user types
         // the PIN on the PC; the deadline must stay past the
         // idle timeout or it eats the PIN-entry window.
@@ -74,6 +74,13 @@ static NSTimeInterval GPOverallDeadline(NSURLRequest *request) {
 // waits against an overall deadline.
 @interface GPHttpTaskDelegate : NSObject <NSURLSessionDataDelegate>
 @property (nonatomic, strong) NSMutableData *data;
+// Audit-net P7/V19: per-endpoint body cap (serverinfo/
+// pairing/clipboard are small; only applist/box-art may
+// be large) instead of 16 MiB for everything.
+@property (nonatomic) NSUInteger gpMaxBodyBytes;
+// Audit-net P8: YES only when the TLS handler verified
+// the leaf against the pin for this request.
+@property (nonatomic) BOOL gpPinVerified;
 @property (nonatomic, strong) NSError *error;
 @property (nonatomic) NSInteger httpStatusCode;
 @property (nonatomic, copy) NSString *httpStatusMessage;
@@ -123,7 +130,8 @@ didReceiveResponse:(NSURLResponse *)response
         self.httpStatusCode = [(NSHTTPURLResponse *)response statusCode];
         self.httpStatusMessage = [NSHTTPURLResponse localizedStringForStatusCode:self.httpStatusCode];
     }
-    if (response.expectedContentLength > 16 * 1024 * 1024) {
+    NSUInteger gpCap = self.gpMaxBodyBytes > 0 ? self.gpMaxBodyBytes : 16 * 1024 * 1024;
+    if (response.expectedContentLength > (long long)gpCap) {
         self.error = [NSError errorWithDomain:NSURLErrorDomain
                                          code:NSURLErrorDataLengthExceedsMaximum
                                      userInfo:nil];
@@ -135,7 +143,8 @@ didReceiveResponse:(NSURLResponse *)response
 - (void)URLSession:(NSURLSession *)session
           dataTask:(NSURLSessionDataTask *)dataTask
     didReceiveData:(NSData *)data {
-    if (self.data.length + data.length > 16 * 1024 * 1024) {
+    NSUInteger gpCap = self.gpMaxBodyBytes > 0 ? self.gpMaxBodyBytes : 16 * 1024 * 1024;
+    if (self.data.length + data.length > gpCap) {
         self.error = [NSError errorWithDomain:NSURLErrorDomain
                                          code:NSURLErrorDataLengthExceedsMaximum
                                      userInfo:nil];
@@ -191,6 +200,57 @@ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
 }
 @end
 
+// Audit-net P7: global in-flight HTTP body budget.
+// Each request reserves its endpoint cap; the total
+// reserved across discovery/scanner/box-art/clipboard
+// can never exceed 32 MiB, so concurrent hostile/broken
+// servers cannot each buffer a maximal body at once.
+// Waiters are bounded by their own request deadline.
+static NSCondition *GPHttpBudgetCondition(void) {
+    static NSCondition *condition;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ condition = [[NSCondition alloc] init]; });
+    return condition;
+}
+static NSUInteger GPHttpBudgetReserved = 0;
+static BOOL GPHttpBudgetAcquire(NSUInteger bytes, NSTimeInterval timeout) {
+    const NSUInteger budget = 32 * 1024 * 1024;
+    if (bytes > budget) return NO;
+    NSCondition *condition = GPHttpBudgetCondition();
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:timeout];
+    [condition lock];
+    while (GPHttpBudgetReserved + bytes > budget) {
+        if (![condition waitUntilDate:deadline]) {
+            [condition unlock];
+            return NO;
+        }
+    }
+    GPHttpBudgetReserved += bytes;
+    [condition unlock];
+    return YES;
+}
+static void GPHttpBudgetRelease(NSUInteger bytes) {
+    NSCondition *condition = GPHttpBudgetCondition();
+    [condition lock];
+    GPHttpBudgetReserved = bytes >= GPHttpBudgetReserved
+        ? 0 : GPHttpBudgetReserved - bytes;
+    [condition broadcast];
+    [condition unlock];
+}
+static NSUInteger GPHttpBodyCapForRequest(NSURLRequest *request, id response) {
+    NSString *path = request.URL.path.lowercaseString ?: @"";
+    if ([path hasSuffix:@"/applist"] || [path hasSuffix:@"/appasset"]) {
+        return 16 * 1024 * 1024;
+    }
+    if ([response isKindOfClass:[GPClipboardResponse class]]) {
+        return 256 * 1024; // clipboard cap applies at the wire now
+    }
+    // serverinfo/pair/unpair/launch/resume/cancel/clipboard
+    // metadata: plaincert + XML is a few KiB; 256 KiB is
+    // generous and bounds scanner validation memory.
+    return 256 * 1024;
+}
+
 @implementation HttpManager {
     NSString* _urlSafeHostName;
     NSString* _baseHTTPURL;
@@ -200,6 +260,10 @@ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
     
     TemporaryHost *_host; // May be nil
     NSString* _baseHTTPSURL;
+    // Audit-net P8/V9: delegate of the in-flight request
+    // (executeRequestSynchronously: is synchronous, and a
+    // manager serves one request at a time per caller).
+    __weak GPHttpTaskDelegate *_gpCurrentDelegate;
 }
 
 + (NSData*) fixXmlVersion:(NSData*) xmlData {
@@ -359,6 +423,10 @@ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
     return [_host.uuid copy];
 }
 
+- (NSInteger) gpHostKnownServerMajorVersion {
+    return _host.gpKnownServerMajorVersion;
+}
+
 - (id) initWithAddress:(NSString*) hostAddressPortString httpsPort:(unsigned short)httpsPort serverCert:(NSData*) serverCert {
     self = [super init];
     // Use the same UID for all Moonlight clients to allow them
@@ -485,6 +553,9 @@ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
         request.request.URL.scheme, request.request.URL.host, request.request.URL.path);
     GPHttpTaskDelegate *taskDelegate = [[GPHttpTaskDelegate alloc] init];
     taskDelegate.manager = self;
+    _gpCurrentDelegate = taskDelegate;
+    taskDelegate.gpMaxBodyBytes =
+        GPHttpBodyCapForRequest(request.request, request.response);
     // Review-13 B-M2: overall deadline per request type (see
     // GPOverallDeadline) — never forever, and no 10 s floor
     // defeating fast-fail polls or capping large transfers.
@@ -492,6 +563,16 @@ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
     // as the semaphore wait below (which also bounds a task
     // stuck before the resource clock starts).
     NSTimeInterval deadline = GPOverallDeadline(request.request);
+    // Audit-net P7: reserve this request's body cap from
+    // the global budget (bounded wait; see above). The
+    // pairing getservercert wait reserves only 256 KiB.
+    if (!GPHttpBudgetAcquire(taskDelegate.gpMaxBodyBytes, deadline)) {
+        if (request.response) {
+            request.response.statusCode = NSURLErrorTimedOut;
+            request.response.statusMessage = @"Host is unreachable";
+        }
+        return;
+    }
     // Audit M9: one shared ephemeral session (connection
     // reuse across polls) with a per-task delegate; the
     // semaphore deadline below still bounds every request
@@ -543,13 +624,16 @@ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
     }
     // Shared session stays alive for reuse (Audit M9);
     // a timed-out task was cancelled above.
+    GPHttpBudgetRelease(taskDelegate.gpMaxBodyBytes);
 
     if (!respError && request.response) {
         // v2.60 group C: Apollo fields are trusted only
         // from cert-pinned HTTPS (see ServerInfoResponse).
         if ([request.response isKindOfClass:[ServerInfoResponse class]]) {
-            ((ServerInfoResponse*)request.response).gpFromHttps =
-                [request.request.URL.scheme isEqualToString:@"https"];
+            // Audit-net P8: proof is the TLS handler's pin
+            // verification for THIS request, not the scheme.
+            ((ServerInfoResponse*)request.response).gpFromPinnedHttps =
+                taskDelegate.gpPinVerified;
         }
         [request.response populateWithData:requestResp];
 
@@ -576,6 +660,11 @@ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
             request.request = request.fallbackRequest;
             request.fallbackError = 0;
             request.fallbackRequest = NULL;
+            // Audit-net P8: pin proof never carries into a
+            // fallback answer.
+            if ([request.response isKindOfClass:[ServerInfoResponse class]]) {
+                ((ServerInfoResponse*)request.response).gpFromPinnedHttps = NO;
+            }
             [self executeRequestSynchronously:request];
         }
     }
@@ -597,6 +686,11 @@ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
             request.request = request.fallbackRequest;
             request.fallbackError = 0;
             request.fallbackRequest = NULL;
+            // Audit-net P8: pin proof never carries into a
+            // fallback answer.
+            if ([request.response isKindOfClass:[ServerInfoResponse class]]) {
+                ((ServerInfoResponse*)request.response).gpFromPinnedHttps = NO;
+            }
             [self executeRequestSynchronously:request];
         } else if (request.response) {
             // Normalized: pin failures surface as the
@@ -646,8 +740,11 @@ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
 - (NSURLRequest*) newPairRequest:(NSData*)salt clientCert:(NSData*)clientCert {
     NSString* urlString = [NSString stringWithFormat:@"%@/pair?uniqueid=%@&devicename=%@&updateState=1&phrase=getservercert&salt=%@&clientcert=%@",
                            _baseHTTPURL, _uniqueId, [self gpEncodedQueryValue:_deviceName], [self bytesToHex:salt], [self bytesToHex:clientCert]];
-    // This call blocks while waiting for the user to input the PIN on the PC
-    return [self createRequestFromString:urlString timeout:EXTRA_LONG_TIMEOUT_SEC];
+    // This call blocks while waiting for the user to input
+    // the PIN on the PC. Audit-net V17: aligned with the
+    // pairing sheet's 120 s PIN window (was 180 s, so the
+    // attempt outlived the displayed PIN).
+    return [self createRequestFromString:urlString timeout:120];
 }
 
 - (NSURLRequest*) newUnpairRequest {
@@ -857,9 +954,11 @@ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
 
         // Review-8: CFEqual with a NULL pinned cert crashes; no
         // pinned cert is simply a mismatch.
+        // Audit-net P10: constant-time pin comparison.
         BOOL pinMatches = actualCertData != nil
             && _serverCert.length > 0
-            && CFEqual(actualCertData, (__bridge CFDataRef)_serverCert);
+            && [Utils gpConstantTimeEqualData:(__bridge NSData*)actualCertData
+                                       toData:_serverCert];
         if (actualCertData != nil) {
             CFRelease(actualCertData);
         }
@@ -870,28 +969,54 @@ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
         }
 
         // Leaf matches the pin: allow the TLS handshake.
+        _gpCurrentDelegate.gpPinVerified = YES; // P8 proof
         completionHandler(NSURLSessionAuthChallengeUseCredential,
                           [NSURLCredential credentialForTrust: serverTrust]);
     }
     // Respond to client certificate challenge with our certificate
     else if ([challenge.protectionSpace.authenticationMethod isEqualToString:NSURLAuthenticationMethodClientCertificate])
     {
+        // Audit-net V9: present the phone identity only to
+        // the intended pinned host:port. (Not gated on
+        // gpPinVerified: challenge ordering between server
+        // trust and client cert is not guaranteed, and the
+        // pin check still gates the connection itself.)
+        // Any other server asking learns nothing.
+        NSString *expectedHost = _urlSafeHostName;
+        if ([expectedHost hasPrefix:@"["] && [expectedHost hasSuffix:@"]"]) {
+            expectedHost = [expectedHost substringWithRange:
+                NSMakeRange(1, expectedHost.length - 2)];
+        }
+        expectedHost = [expectedHost stringByReplacingOccurrencesOfString:@"%25"
+                                                               withString:@"%"];
+        NSURL *httpsURL = [NSURL URLWithString:_baseHTTPSURL ?: @""];
+        BOOL expectedPeer = _serverCert.length > 0
+            && expectedHost.length > 0
+            && [challenge.protectionSpace.host caseInsensitiveCompare:expectedHost] == NSOrderedSame
+            && challenge.protectionSpace.port == httpsURL.port.integerValue;
+        if (!expectedPeer) {
+            Log(LOG_W, @"Refusing client-certificate challenge from unexpected peer");
+            completionHandler(NSURLSessionAuthChallengeCancelAuthenticationChallenge, NULL);
+            return;
+        }
         SecIdentityRef identity = [self getClientCertificate];
         // Review-8: no identity (corrupt/missing p12) — decline
         // cleanly instead of CFRelease(NULL) / a nil-identity
         // credential.
         if (identity == nil) {
-            completionHandler(NSURLSessionAuthChallengePerformDefaultHandling, NULL);
+            completionHandler(NSURLSessionAuthChallengeCancelAuthenticationChallenge, NULL);
             return;
         }
         NSArray* certArray = [self getCertificate:identity];
-        NSURLCredential* newCredential = [NSURLCredential credentialWithIdentity:identity certificates:certArray persistence:NSURLCredentialPersistencePermanent];
+        NSURLCredential* newCredential = [NSURLCredential credentialWithIdentity:identity certificates:certArray persistence:NSURLCredentialPersistenceNone];
         CFRelease(identity);
         completionHandler(NSURLSessionAuthChallengeUseCredential, newCredential);
     }
     else
     {
-        completionHandler(NSURLSessionAuthChallengePerformDefaultHandling, NULL);
+        // Audit-net V9: never answer unknown auth methods
+        // (e.g. HTTP Basic from stored credentials).
+        completionHandler(NSURLSessionAuthChallengeCancelAuthenticationChallenge, NULL);
     }
 }
 

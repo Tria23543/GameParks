@@ -26,6 +26,9 @@
 // address-only manager. Lets PairManager snapshot the
 // expected identity before it starts.
 - (NSString*) gpHostUUID;
+// Audit-net V3: authenticated server major version of the
+// host this manager was built for (0 = never authenticated).
+- (NSInteger) gpHostKnownServerMajorVersion;
 - (void) setServerCert:(NSData*) serverCert;
 - (NSURLRequest*) newPairRequest:(NSData*)salt clientCert:(NSData*)clientCert;
 - (NSURLRequest*) newUnpairRequest;

@@ -41,14 +41,14 @@ import Foundation
     /// 10 s HttpManager deadline; this bound only abandons work
     /// that has exceeded every legitimate wait inside discoverHost.
     private static let validationTimeout: TimeInterval = 28
-    private static let maxConcurrentProbes = 40
+    private static let maxConcurrentProbes = 12 // audit-net V10/P7: gentler sweep, bounded validation memory
 
     /// Total in-flight discoverHost validations, INCLUDING
     /// abandoned ones. The probe queue bounds probe operations,
     /// but validate() runs discoverHost on a side queue: on the
     /// old design a timed-out validation's orphan kept running
     /// while its probe slot moved on and started another, so
-    /// orphans accumulated well past the 40-probe bound (each
+    /// orphans accumulated well past the 12-probe bound (each
     /// orphan lives up to the derived bound above). A validation
     /// now holds one of these slots from dispatch until
     /// discoverHost actually returns — abandonment frees the
@@ -283,7 +283,7 @@ import Foundation
     /// (nil) so one hung host cannot stall the sweep, but the
     /// orphan keeps its validation slot (see validationSlots)
     /// until discoverHost actually returns, so abandoned work is
-    /// inside the same 40-validation cap as live work.
+    /// inside the same 12-validation cap as live work.
     private func validate(address: String, discoveryManager: DiscoveryManager,
                           removalGenerationsAtStart: [String: NSNumber],
                           isCurrent: @escaping () -> Bool) -> TemporaryHost? {
@@ -410,8 +410,8 @@ import Foundation
             }
         }
         guard let chosen = best, chosen.addr != 0 else { return nil }
-        NSLog("GPSubnetScanner: sweeping from en0 address %@ mask %@",
-              ipString(chosen.addr), ipString(chosen.mask))
+        // Audit-net V15: no subnet/address in logs.
+        NSLog("GPSubnetScanner: sweeping local subnet")
         // Review-32: work in prefix lengths, validated
         // contiguous above (a missing/zero mask defaults
         // to /24). The span is capped at /24 by flooring

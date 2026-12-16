@@ -8,6 +8,8 @@
 
 #import "CryptoManager.h"
 #import "mkcert.h"
+#import <Security/Security.h> // audit-net V7 tvOS Keychain
+#include <time.h>
 
 #include <openssl/sha.h>
 #include <openssl/x509.h>
@@ -159,6 +161,50 @@ static void GPUpdateCryptoCache(NSString *item, NSData *data) {
     return ret;
 }
 
++ (BOOL) gpServerCertIsAcceptable:(NSData*)pemCertBytes {
+    BIO* bio = GPMemBIO(pemCertBytes);
+    X509* x509 = bio != NULL ? PEM_read_bio_X509(bio, NULL, NULL, NULL) : NULL;
+    BIO_free(bio);
+    if (x509 == NULL) {
+        return NO;
+    }
+    BOOL ok = NO;
+    EVP_PKEY* pubKey = X509_get_pubkey(x509);
+    if (pubKey != NULL) {
+        int baseId = EVP_PKEY_base_id(pubKey);
+        if (baseId == EVP_PKEY_RSA || baseId == EVP_PKEY_RSA_PSS) {
+            ok = EVP_PKEY_bits(pubKey) >= 2048;
+        } else if (baseId == EVP_PKEY_EC) {
+            ok = EVP_PKEY_bits(pubKey) >= 256;
+        } else if (baseId == EVP_PKEY_ED25519) {
+            ok = YES;
+        }
+        EVP_PKEY_free(pubKey);
+    }
+    if (ok) {
+        // Validity sanity with 30 days of clock-skew slack.
+        // X509_cmp_time(ctm, &t): -1 ctm<t, 0 equal, 1 ctm>t,
+        // -2 error.
+        const ASN1_TIME *notBefore = X509_get0_notBefore(x509);
+        const ASN1_TIME *notAfter = X509_get0_notAfter(x509);
+        if (notBefore == NULL || notAfter == NULL) {
+            ok = NO;
+        } else {
+            time_t skew = 30 * 24 * 60 * 60;
+            time_t now = time(NULL);
+            time_t beforeLimit = now + skew;
+            time_t afterLimit = now - skew;
+            int beforeCmp = X509_cmp_time(notBefore, &beforeLimit);
+            int afterCmp = X509_cmp_time(notAfter, &afterLimit);
+            if (beforeCmp > 0 || beforeCmp == -2 || afterCmp < 0) {
+                ok = NO;
+            }
+        }
+    }
+    X509_free(x509);
+    return ok;
+}
+
 - (bool) verifySignature:(NSData *)data withSignature:(NSData*)signature andCert:(NSData*)cert {
     X509* x509;
     BIO* bio = GPMemBIO(cert);
@@ -232,15 +278,153 @@ static void GPUpdateCryptoCache(NSString *item, NSData *data) {
     return signedData;
 }
 
+// Audit-net V7/V16: identity storage. iOS files move
+// from Documents to Application Support (not user-visible,
+// backup-excluded + file-protected as before), migrating
+// existing installs in place. tvOS moves from
+// NSUserDefaults to the Keychain (this-device-only,
+// after-first-unlock), migrating and deleting the
+// defaults copy; defaults remain only as a fallback if
+// the Keychain is unavailable. The plaintext client.key
+// is never persisted any more: the key is derived from
+// the P12 in memory (readKeyFromFile) and any legacy
+// stored copy is deleted once the P12 proves itself.
++ (NSString*) gpIdentityDirectory {
+#if TARGET_OS_TV
+    return nil;
+#else
+    NSArray *paths = NSSearchPathForDirectoriesInDomains(
+        NSApplicationSupportDirectory, NSUserDomainMask, YES);
+    if (paths.count == 0) return nil;
+    NSString *dir = [[paths objectAtIndex:0]
+        stringByAppendingPathComponent:@"GameParksIdentity"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir
+        withIntermediateDirectories:YES attributes:nil error:nil];
+    // Migrate legacy Documents copies.
+    NSArray *docPaths = NSSearchPathForDirectoriesInDomains(
+        NSDocumentDirectory, NSUserDomainMask, YES);
+    if (docPaths.count > 0) {
+        NSString *docs = [docPaths objectAtIndex:0];
+        for (NSString *item in @[@"client.crt", @"client.p12"]) {
+            NSString *legacy = [docs stringByAppendingPathComponent:item];
+            NSString *dest = [dir stringByAppendingPathComponent:item];
+            if ([[NSFileManager defaultManager] fileExistsAtPath:legacy]
+                && ![[NSFileManager defaultManager] fileExistsAtPath:dest]) {
+                if ([[NSFileManager defaultManager] copyItemAtPath:legacy
+                                                             toPath:dest
+                                                              error:nil]) {
+                    [[NSFileManager defaultManager] removeItemAtPath:legacy error:nil];
+                }
+            }
+        }
+        // Legacy plaintext key: deleted once the P12-derived
+        // key validates (keyPairExists/generate); until then
+        // it stays protected in place as the fallback.
+    }
+    return dir;
+#endif
+}
++ (NSData*) gpKeychainRead:(NSString*)item {
+    NSDictionary *query = @{
+        (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+        (__bridge id)kSecAttrService: @"com.gameparks.identity",
+        (__bridge id)kSecAttrAccount: item,
+        (__bridge id)kSecReturnData: @YES,
+        (__bridge id)kSecMatchLimit: (__bridge id)kSecMatchLimitOne,
+    };
+    CFTypeRef result = NULL;
+    OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &result);
+    if (status != errSecSuccess || result == NULL) {
+        return nil;
+    }
+    return (__bridge_transfer NSData*)result;
+}
++ (BOOL) gpKeychainWrite:(NSString*)item data:(NSData*)data {
+    NSDictionary *query = @{
+        (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+        (__bridge id)kSecAttrService: @"com.gameparks.identity",
+        (__bridge id)kSecAttrAccount: item,
+    };
+    SecItemDelete((__bridge CFDictionaryRef)query);
+    NSMutableDictionary *attrs = [query mutableCopy];
+    attrs[(__bridge id)kSecValueData] = data;
+    attrs[(__bridge id)kSecAttrAccessible] =
+        (__bridge id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly;
+    return SecItemAdd((__bridge CFDictionaryRef)attrs, NULL) == errSecSuccess;
+}
++ (void) gpDeleteStoredCryptoObject:(NSString*)item {
+#if TARGET_OS_TV
+    NSDictionary *query = @{
+        (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+        (__bridge id)kSecAttrService: @"com.gameparks.identity",
+        (__bridge id)kSecAttrAccount: item,
+    };
+    SecItemDelete((__bridge CFDictionaryRef)query);
+    [[NSUserDefaults standardUserDefaults] removeObjectForKey:item];
+#else
+    NSString *dir = [CryptoManager gpIdentityDirectory];
+    if (dir != nil) {
+        [[NSFileManager defaultManager]
+            removeItemAtPath:[dir stringByAppendingPathComponent:item] error:nil];
+    }
+    NSArray *docPaths = NSSearchPathForDirectoriesInDomains(
+        NSDocumentDirectory, NSUserDomainMask, YES);
+    if (docPaths.count > 0) {
+        [[NSFileManager defaultManager] removeItemAtPath:
+            [[docPaths objectAtIndex:0] stringByAppendingPathComponent:item]
+                                                   error:nil];
+    }
+#endif
+}
+// Derive the private-key PEM from the stored P12 in
+// memory only. Nil when the P12 is missing/corrupt.
++ (NSData*) gpDerivedKeyFromP12 {
+    NSData *p12Data = [CryptoManager readP12FromFile];
+    if (p12Data.length == 0) return nil;
+    const unsigned char *bytes = [p12Data bytes];
+    PKCS12 *p12 = d2i_PKCS12(NULL, &bytes, (long)[p12Data length]);
+    if (p12 == NULL) return nil;
+    EVP_PKEY *pkey = NULL;
+    X509 *cert = NULL;
+    STACK_OF(X509) *ca = NULL;
+    NSData *result = nil;
+    if (PKCS12_parse(p12, "limelight", &pkey, &cert, &ca) == 1
+        && pkey != NULL) {
+        BIO *bio = BIO_new(BIO_s_mem());
+        if (bio != NULL
+            && PEM_write_bio_PrivateKey_traditional(bio, pkey, NULL, NULL, 0, NULL, NULL) > 0) {
+            BUF_MEM *mem = NULL;
+            BIO_get_mem_ptr(bio, &mem);
+            if (mem != NULL && mem->data != NULL && mem->length > 0) {
+                result = [NSData dataWithBytes:mem->data length:mem->length];
+            }
+        }
+        BIO_free(bio);
+    }
+    EVP_PKEY_free(pkey);
+    X509_free(cert);
+    sk_X509_pop_free(ca, X509_free);
+    PKCS12_free(p12);
+    return result;
+}
+
 + (NSData*) readCryptoObject:(NSString*)item {
 #if TARGET_OS_TV
-    return [[NSUserDefaults standardUserDefaults] dataForKey:item];
+    NSData *keychain = [CryptoManager gpKeychainRead:item];
+    if (keychain.length > 0) {
+        return keychain;
+    }
+    NSData *legacy = [[NSUserDefaults standardUserDefaults] dataForKey:item];
+    if (legacy.length > 0
+        && [CryptoManager gpKeychainWrite:item data:legacy]) {
+        [[NSUserDefaults standardUserDefaults] removeObjectForKey:item];
+    }
+    return legacy;
 #else
-    NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
-    if (paths.count == 0) return nil;
-    NSString *documentsDirectory = [paths objectAtIndex:0];
-    NSString *file = [documentsDirectory stringByAppendingPathComponent:item];
-    return [NSData dataWithContentsOfFile:file];
+    NSString *dir = [CryptoManager gpIdentityDirectory];
+    if (dir == nil) return nil;
+    return [NSData dataWithContentsOfFile:
+        [dir stringByAppendingPathComponent:item]];
 #endif
 }
 
@@ -295,12 +479,10 @@ static void GPUpdateCryptoCache(NSString *item, NSData *data) {
 #if TARGET_OS_TV
     return YES;
 #else
-    NSArray *paths = NSSearchPathForDirectoriesInDomains(
-        NSDocumentDirectory, NSUserDomainMask, YES);
-    if (paths.count == 0) return NO;
-    NSString *documentsDirectory = [paths objectAtIndex:0];
+    NSString *documentsDirectory = [CryptoManager gpIdentityDirectory];
+    if (documentsDirectory == nil) return NO;
     BOOL ok = YES;
-    for (NSString *item in @[@"client.crt", @"client.p12", @"client.key"]) {
+    for (NSString *item in @[@"client.crt", @"client.p12"]) {
         NSString *file = [documentsDirectory
             stringByAppendingPathComponent:item];
         if ([[NSFileManager defaultManager] fileExistsAtPath:file]) {
@@ -316,7 +498,19 @@ static void GPUpdateCryptoCache(NSString *item, NSData *data) {
         return NO; // Review-9 B-L5: never persist an empty identity part
     }
     @synchronized ([CryptoManager class]) {
+    if ([item isEqualToString:@"client.key"]) {
+        // Audit-net V7: plaintext key is memory-only now.
+        GPUpdateCryptoCache(item, data);
+        [CryptoManager gpDeleteStoredCryptoObject:item];
+        return YES;
+    }
 #if TARGET_OS_TV
+    if ([CryptoManager gpKeychainWrite:item data:data]) {
+        GPUpdateCryptoCache(item, data);
+        [[NSUserDefaults standardUserDefaults] removeObjectForKey:item];
+        return [[CryptoManager gpKeychainRead:item] isEqualToData:data];
+    }
+    // Keychain unavailable: defaults fallback (documented).
     [[NSUserDefaults standardUserDefaults] setObject:data forKey:item];
     // The defaults store now holds this part in memory even
     // if the synchronize/read-back below reports failure;
@@ -326,9 +520,8 @@ static void GPUpdateCryptoCache(NSString *item, NSData *data) {
     return [[NSUserDefaults standardUserDefaults] synchronize]
         && [[[NSUserDefaults standardUserDefaults] dataForKey:item] isEqualToData:data];
 #else
-    NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
-    if (paths.count == 0) return NO;
-    NSString *documentsDirectory = [paths objectAtIndex:0];
+    NSString *documentsDirectory = [CryptoManager gpIdentityDirectory];
+    if (documentsDirectory == nil) return NO;
     NSString *file = [documentsDirectory stringByAppendingPathComponent:item];
     // Pre-protect the file being replaced: if the write
     // fails, the old identity part must not sit unprotected
@@ -393,16 +586,29 @@ static void GPUpdateCryptoCache(NSString *item, NSData *data) {
 + (NSData*) readKeyFromFile {
     @synchronized ([CryptoManager class]) {
         if (key == nil) {
-            key = [CryptoManager readCryptoObject:@"client.key"];
+            // Audit-net V7: derive from the P12; only a
+            // legacy install whose P12 cannot be read
+            // falls back to a stored plaintext key.
+            key = [CryptoManager gpDerivedKeyFromP12];
+            if (key.length > 0) {
+                [CryptoManager gpDeleteStoredCryptoObject:@"client.key"];
+            } else {
+                key = [CryptoManager readCryptoObject:@"client.key"];
+            }
         }
         return key;
     }
 }
 
 + (bool) keyPairExists {
-    NSData* keyData = [CryptoManager readCryptoObject:@"client.key"];
     NSData* p12Data = [CryptoManager readCryptoObject:@"client.p12"];
     NSData* certData = [CryptoManager readCryptoObject:@"client.crt"];
+    // Audit-net V7: the key comes from the P12 (legacy
+    // stored key only as fallback during migration).
+    NSData* keyData = [CryptoManager gpDerivedKeyFromP12];
+    if (keyData.length == 0) {
+        keyData = [CryptoManager readCryptoObject:@"client.key"];
+    }
     if (keyData.length == 0 || p12Data.length == 0 || certData.length == 0) {
         return false;
     }
@@ -468,6 +674,10 @@ static void GPUpdateCryptoCache(NSString *item, NSData *data) {
     }
     X509_free(x509);
     EVP_PKEY_free(pkey);
+    if (valid) {
+        // P12 proved itself: no plaintext key copy remains.
+        [CryptoManager gpDeleteStoredCryptoObject:@"client.key"];
+    }
     return valid;
 }
 
@@ -591,7 +801,7 @@ static void GPUpdateCryptoCache(NSString *item, NSData *data) {
             // corrupt part read earlier may still be cached.
             cert = [CryptoManager readCryptoObject:@"client.crt"];
             p12 = [CryptoManager readCryptoObject:@"client.p12"];
-            key = [CryptoManager readCryptoObject:@"client.key"];
+            key = [CryptoManager gpDerivedKeyFromP12]; // audit-net V7
             // Latch only once protection actually applied;
             // on failure the next call retries protection
             // (identity stays usable, pairing preserved).

@@ -15,3 +15,14 @@ Payload/
 *.ipa.sha256
 *.xcuserstate
 .swiftpm/
+
+# Audit-net V18: never commit identity/signing material
+*.p12
+*.key
+*.pem
+*.mobileprovision
+*.p8
+*.cer
+*.crt
+.env
+*.env

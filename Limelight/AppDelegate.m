@@ -537,10 +537,58 @@ static NSString* DB_NAME = @"Limelight_iOS.sqlite";
 
 - (NSURL*) getStoreURL {
 #if TARGET_OS_TV
-    // We use the cache folder to store our database on tvOS
+    // We use the cache folder to store our database on tvOS.
+    // (tvOS has no persistent Application Support; the
+    // NSUserDefaults copy in saveContext is the persistence
+    // mechanism there — see SECURITY.md, audit-net V16.)
     return [[[[NSFileManager defaultManager] URLsForDirectory:NSCachesDirectory inDomains:NSUserDomainMask] lastObject] URLByAppendingPathComponent:DB_NAME];
 #else
-    return [[self applicationDocumentsDirectory] URLByAppendingPathComponent:DB_NAME];
+    // Audit-net V16: Application Support, not backed-up
+    // Documents. Migrate an existing Documents store
+    // (with WAL/SHM sidecars) on first use, then protect
+    // and backup-exclude the new location.
+    NSURL *support = [[[NSFileManager defaultManager]
+        URLsForDirectory:NSApplicationSupportDirectory
+               inDomains:NSUserDomainMask] lastObject];
+    if (support == nil) {
+        return [[self applicationDocumentsDirectory] URLByAppendingPathComponent:DB_NAME];
+    }
+    [[NSFileManager defaultManager] createDirectoryAtURL:support
+        withIntermediateDirectories:YES attributes:nil error:nil];
+    NSURL *storeURL = [support URLByAppendingPathComponent:DB_NAME];
+    NSURL *legacyURL = [[self applicationDocumentsDirectory]
+        URLByAppendingPathComponent:DB_NAME];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if (![fm fileExistsAtPath:storeURL.path]
+        && [fm fileExistsAtPath:legacyURL.path]) {
+        BOOL moved = [fm copyItemAtURL:legacyURL toURL:storeURL error:nil];
+        if (moved) {
+            for (NSString *suffix in @[@"-wal", @"-shm", @"-journal"]) {
+                NSURL *legacySide = [NSURL fileURLWithPath:
+                    [legacyURL.path stringByAppendingString:suffix]];
+                NSURL *newSide = [NSURL fileURLWithPath:
+                    [storeURL.path stringByAppendingString:suffix]];
+                if ([fm fileExistsAtPath:legacySide.path]) {
+                    [fm copyItemAtURL:legacySide toURL:newSide error:nil];
+                }
+            }
+            [fm removeItemAtURL:legacyURL error:nil];
+            for (NSString *suffix in @[@"-wal", @"-shm", @"-journal"]) {
+                [fm removeItemAtPath:[legacyURL.path stringByAppendingString:suffix]
+                               error:nil];
+            }
+        } else {
+            return legacyURL; // migration failed: keep working store
+        }
+    }
+    if ([fm fileExistsAtPath:storeURL.path]) {
+        [storeURL setResourceValue:@YES
+                            forKey:NSURLIsExcludedFromBackupKey error:nil];
+        [fm setAttributes:@{NSFileProtectionKey:
+            NSFileProtectionCompleteUntilFirstUserAuthentication}
+             ofItemAtPath:storeURL.path error:nil];
+    }
+    return storeURL;
 #endif
 }
 

@@ -226,6 +226,57 @@
 // This ensures that only RFC 1918 IPv4 addresses can be passed to
 // the Add PC dialog. This is required to comply with Apple App Store
 // Guideline 4.2.7a.
++ (BOOL) gpHostnameResolvesOnlyUsable:(NSString*)hostAddress {
+    NSString *bare = [Utils addressPortStringToAddress:hostAddress]
+        ?: hostAddress;
+    if (bare.length == 0) return NO;
+    // IP literal: usable-rank check, no DNS. Cloud
+    // metadata addresses are never a Sunshine PC.
+    if ([bare isEqualToString:@"169.254.169.254"]
+        || [bare.lowercaseString isEqualToString:@"fd00:ec2::254"]) {
+        return NO;
+    }
+    struct in_addr v4;
+    struct in6_addr v6;
+    NSString *literal = [bare componentsSeparatedByString:@"%"].firstObject;
+    if (inet_pton(AF_INET, [bare UTF8String], &v4) == 1
+        || inet_pton(AF_INET6, [literal UTF8String], &v6) == 1) {
+        return [Utils gpLocalRankForAddressPortString:hostAddress] >= 0;
+    }
+    struct addrinfo *result = NULL;
+    if (!GPBoundedGetAddrInfo(bare, nil, AF_UNSPEC, SOCK_STREAM, 0, 2.0, &result)
+        || result == NULL) {
+        return NO;
+    }
+    BOOL saw = NO;
+    BOOL ok = YES;
+    for (struct addrinfo *cur = result; cur != NULL; cur = cur->ai_next) {
+        char text[INET6_ADDRSTRLEN];
+        const void *addrPtr = NULL;
+        if (cur->ai_family == AF_INET && cur->ai_addr != NULL) {
+            addrPtr = &((struct sockaddr_in*)cur->ai_addr)->sin_addr;
+        } else if (cur->ai_family == AF_INET6 && cur->ai_addr != NULL) {
+            addrPtr = &((struct sockaddr_in6*)cur->ai_addr)->sin6_addr;
+        } else {
+            continue;
+        }
+        if (inet_ntop(cur->ai_family, addrPtr, text, sizeof(text)) == NULL) {
+            ok = NO;
+            break;
+        }
+        saw = YES;
+        NSString *resolved = [NSString stringWithUTF8String:text];
+        if ([resolved isEqualToString:@"169.254.169.254"]
+            || [resolved.lowercaseString isEqualToString:@"fd00:ec2::254"]
+            || [Utils gpLocalRankForAddressPortString:resolved] < 0) {
+            ok = NO;
+            break;
+        }
+    }
+    freeaddrinfo(result);
+    return saw && ok;
+}
+
 + (BOOL) isProhibitedAddress:(NSString*)address {
 #ifdef ENABLE_APP_STORE_RESTRICTIONS
     struct addrinfo* result = NULL;
@@ -249,19 +300,24 @@
         return NO;
     }
     
-    if (result->ai_family != AF_INET || result->ai_addr == NULL
-        || result->ai_addrlen < sizeof(struct sockaddr_in)) {
-        // Review-13 B-L14: family/length checked before the
-        // sockaddr_in cast (assert compiled out in Release).
-        Log(LOG_W, @"Unexpected address family: %d", result->ai_family);
-        freeaddrinfo(result);
-        return NO;
+    // Audit-net P5: EVERY resolved address must be LAN,
+    // not just the first — a mixed answer must not wave
+    // a public/rebinding address through.
+    BOOL ret = NO;
+    BOOL saw = NO;
+    for (struct addrinfo *cur = result; cur != NULL; cur = cur->ai_next) {
+        if (cur->ai_family != AF_INET || cur->ai_addr == NULL
+            || cur->ai_addrlen < sizeof(struct sockaddr_in)) {
+            continue;
+        }
+        saw = YES;
+        if (![DiscoveryManager isAddressLAN:((struct sockaddr_in*)cur->ai_addr)->sin_addr.s_addr]) {
+            ret = YES;
+            break;
+        }
     }
-    
-    BOOL ret = ![DiscoveryManager isAddressLAN:((struct sockaddr_in*)result->ai_addr)->sin_addr.s_addr];
     freeaddrinfo(result);
-
-    return ret;
+    return saw && ret;
 #else
     return NO;
 #endif
@@ -318,7 +374,7 @@
             && ![relocated isEqualToString:queued.activeAddress]) {
             queued.activeAddress = relocated;
             [self gpBumpDataVersionForUUIDLocked:uuid];
-            Log(LOG_I, @"Known paired host %@ sighted at %@; "
+            Log(LOG_D, @"Known paired host %@ sighted at %@; "
                 @"relocating activeAddress in memory pending "
                 @"pinned-HTTPS poll", uuid, relocated);
             // Publish the move: the consumer's instance of
@@ -375,6 +431,16 @@
     // before the discover" and the sweep re-queued the PC.
     NSDictionary *removalBaseline =
         removalGenerationsAtStart ?: [self gpRemovalGenerationsSnapshot];
+    // Audit-net P5: a hostname must resolve only to usable
+    // addresses (no loopback/special/multicast results)
+    // before we speak HTTP pairing/discovery to it. This
+    // does not fully pin DNS (NSURLSession re-resolves;
+    // see SECURITY.md), but a rebinding answer that
+    // already points at loopback/metadata is refused.
+    if (![DiscoveryManager gpHostnameResolvesOnlyUsable:hostAddress]) {
+        callback(nil, @"That address resolves to an unusable network address. Check the address, then try again.");
+        return;
+    }
     ServerInfoResponse* serverInfoResponse = [self getServerInfoResponseForAddress:hostAddress];
     
     TemporaryHost* host = nil;
@@ -489,7 +555,11 @@
             else if (lanProven) {
                 // Don't send a STUN request if we're connected to a VPN. We'll likely get the VPN
                 // gateway's external address rather than the external address of the LAN.
-                if (![Utils isActiveNetworkVPN]) {
+                // Audit-net P6: STUN user-disableable.
+                BOOL gpStunEnabled =
+                    [[NSUserDefaults standardUserDefaults] objectForKey:@"GPStunEnabled"] == nil
+                    || [[NSUserDefaults standardUserDefaults] boolForKey:@"GPStunEnabled"];
+                if (gpStunEnabled && ![Utils isActiveNetworkVPN]) {
                     // This host was discovered over a permissible LAN address, so we can update our
                     // external address for this host.
                     struct in_addr wanAddr = {0}; // Review-20 B2
@@ -849,7 +919,7 @@
             if (relocated != nil
                 && ![relocated isEqualToString:existingHost.activeAddress]) {
                 existingHost.activeAddress = relocated;
-                Log(LOG_I, @"Known paired host %@ sighted at %@; "
+                Log(LOG_D, @"Known paired host %@ sighted at %@; "
                     @"relocating activeAddress in memory pending "
                     @"pinned-HTTPS poll", existingHost.uuid, relocated);
             }
@@ -1423,7 +1493,7 @@
                 // Identified as a DIFFERENT PC now at a known
                 // address: fall through to the poll below, which
                 // adds it as itself. The known host is untouched.
-                Log(LOG_I, @"mDNS sighting at %@ is a different host than %@",
+                Log(LOG_D, @"mDNS sighting at %@ is a different host than %@",
                     address, knownUUIDToValidate);
                 identifiedAsDifferentHost = YES;
                 break;
@@ -1437,7 +1507,7 @@
         // host's worker (or its resume) still polls the
         // matched address and validates identity there.
         if (!identifiedAsDifferentHost) {
-            Log(LOG_I, @"mDNS sighting at %@ not validated as %@; not merging",
+            Log(LOG_D, @"mDNS sighting at %@ not validated as %@; not merging",
                 probeAddresses.firstObject, knownUUIDToValidate);
             return;
         }
@@ -1472,7 +1542,7 @@
             return;
         }
         if ([self addHostToDiscovery:host]) {
-            Log(LOG_I, @"Found new host through MDNS: %@:", host.name);
+            Log(LOG_D, @"Found new host through MDNS: %@:", host.name);
             // Review-16 H1: snapshot under the lock, call
             // back outside it — no callback (which may
             // synchronously touch the main queue / Core

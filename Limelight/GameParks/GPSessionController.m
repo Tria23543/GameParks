@@ -134,6 +134,7 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
 
     GPSubnetScanner *_scanner;
     BOOL _scanInProgress;
+    BOOL _gpDidInitialAutoScan; // audit-net V10
     NSDate *_lastScanStart;
 
     AppAssetManager *_assetManager;
@@ -302,7 +303,9 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
     _assetManager = [[AppAssetManager alloc] initWithCallback:self];
 
     _scanner = [[GPSubnetScanner alloc] init];
-    [self scanLocalNetworkForce:YES];
+    // Audit-net V10: startup sweep is automatic, not
+    // explicit — it honours the auto-scan setting/gate.
+    [self scanLocalNetworkForce:NO];
 
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(appDidBecomeActive)
@@ -1450,6 +1453,31 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
         }
         return;
     }
+    // Audit-net V10: automatic sweeps are gated. The
+    // user setting can disable them entirely (explicit
+    // Search again still works); a non-forced sweep
+    // (foreground/stream-end) runs only when a known PC
+    // exists to look for, or once per launch for first
+    // discovery — not on every Wi-Fi the phone joins.
+    NSUserDefaults *gpDefaults = [NSUserDefaults standardUserDefaults];
+    BOOL gpAutoScanEnabled =
+        [gpDefaults objectForKey:@"GPAutoScanEnabled"] == nil
+        || [gpDefaults boolForKey:@"GPAutoScanEnabled"];
+    if (!gpAutoScanEnabled && !force) {
+        if (completion != nil) {
+            dispatch_async(dispatch_get_main_queue(), completion);
+        }
+        return;
+    }
+    if (!force && _hosts.count == 0 && _gpDidInitialAutoScan) {
+        if (completion != nil) {
+            dispatch_async(dispatch_get_main_queue(), completion);
+        }
+        return;
+    }
+    if (!force) {
+        _gpDidInitialAutoScan = YES;
+    }
     if (_scanInProgress) {
         // Round-32: join the sweep already running instead
         // of completing before it (or never).
@@ -1461,7 +1489,7 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
         return;
     }
     if (!force && _lastScanStart != nil
-        && [[NSDate date] timeIntervalSinceDate:_lastScanStart] < 20) {
+        && [[NSDate date] timeIntervalSinceDate:_lastScanStart] < 120) {
         if (completion != nil) {
             dispatch_async(dispatch_get_main_queue(), completion);
         }
@@ -2392,6 +2420,7 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
         if (host != nil) {
             host.serverCert = serverCert;
             host.pairState = PairStatePaired;
+            host.gpUnverifiedDiscovery = NO; // audit-net V4
             // GP: persist immediately instead of waiting for the
             // next discovery poll to save the host.
             DataManager *dataMan = [[DataManager alloc] init];
@@ -2900,6 +2929,27 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
     // Audit D-07: explicit removal forgets the PC's
     // per-app state and profile too (see bridge).
     [GPGroupCBridge cleanupRemovedHostStateWithHost:host];
+    // Audit-net V14: best-effort server-side unpair before
+    // forgetting the host, so Sunshine stops trusting this
+    // phone's certificate. Fire-and-forget on a background
+    // queue (removal itself must not wait on a dead PC);
+    // the remove alert tells the user to also remove the
+    // phone in Sunshine if the PC was unreachable. The
+    // snapshot carries only address/cert/UUID.
+    if (host.serverCert.length > 0 && host.activeAddress.length > 0) {
+        TemporaryHost *snapshot = [[TemporaryHost alloc] init];
+        snapshot.activeAddress = host.activeAddress;
+        snapshot.address = host.address;
+        snapshot.httpsPort = host.httpsPort;
+        snapshot.serverCert = host.serverCert;
+        snapshot.uuid = host.uuid;
+        snapshot.name = host.name;
+        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+            HttpManager *hMan = [[HttpManager alloc] initWithHost:snapshot];
+            [hMan executeRequestSynchronously:
+                [HttpRequest requestWithUrlRequest:[hMan newUnpairRequest]]];
+        });
+    }
     [_discMan removeHostFromDiscovery:host];
     // Review-11 B-L7: stop this host's box-art retrieval —
     // in-flight retrievers otherwise completed after removal

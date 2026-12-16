@@ -260,11 +260,30 @@ static const int dynamicPorts[numDynamicPorts] = {
     // as a successful wake below (it is dropped by some
     // routers/interfaces, so sendto succeeding proved
     // nothing about delivery to the PC's subnet).
-    [candidates addObjectsFromArray:
-        GPDirectedBroadcastCandidates(candidates)];
+    NSArray<NSString*> *gpBroadcasts =
+        GPDirectedBroadcastCandidates(candidates);
+    [candidates addObjectsFromArray:gpBroadcasts];
     [candidates addObject:@"255.255.255.255"];
+    NSSet<NSString*> *gpBroadcastSet =
+        [NSSet setWithArray:gpBroadcasts];
     NSMutableSet<NSString*> *seenCandidates = [NSMutableSet set];
+    // Audit-net V12: directed unicast first; broadcasts
+    // only as fallback when no unicast packet went out.
+    // Pass 0 = unicast candidates, pass 1 = broadcasts.
+    for (int gpWakePass = 0; gpWakePass < 2; gpWakePass++) {
+    if (gpWakePass == 1 && sentAny) {
+        break;
+    }
     for (NSString* address in candidates) {
+        BOOL gpIsBroadcast =
+            [address isEqualToString:@"255.255.255.255"]
+            || [gpBroadcastSet containsObject:address];
+        if (gpWakePass == 0 && gpIsBroadcast) {
+            continue;
+        }
+        if (gpWakePass == 1 && !gpIsBroadcast) {
+            continue;
+        }
         if (address.length == 0) {
             continue;
         }
@@ -392,6 +411,7 @@ static const int dynamicPorts[numDynamicPorts] = {
         }
         close(wolSocket);
     }
+    } // audit-net V12 passes
     return sentAny; // Review-12 B-L5
 }
 
@@ -428,22 +448,14 @@ static const int dynamicPorts[numDynamicPorts] = {
 @end
 
 // ------------------------------------------------------------------
-// Local replacement for moonlight-common-c's SimpleStun.c
+// Local STUN implementation (the sole one: upstream
+// SimpleStun.c was removed from the vendored tree,
+// audit-net P9)
 // LiFindExternalAddressIP4.
 //
-// Why local: moonlight-common-c is a git submodule. A fix
-// inside it is not part of this repository's tree — CI checks
-// out submodules at the pinned gitlink, and the build
-// workflow's path filter does not even include
-// moonlight-common/** — so a submodule-only patch would
-// neither trigger nor be included in a build until someone
-// commits it to a fork and bumps the gitlink. Defining the
-// symbol here (a Limelight source, in both app targets)
-// means the static archive's SimpleStun.o — which defines
-// only this one symbol — is not pulled in, and this
-// implementation is what ships. If the submodule is ever
-// bumped past an upstream fix, delete this and let the
-// archive provide it again.
+// Why local: the vendored engine is in-tree now, and
+// this validated implementation is the only
+// LiFindExternalAddressIP4 definition that ships.
 //
 // What was wrong upstream: attributes were advanced by
 // 4 + length with NO 4-byte padding, so any attribute whose
@@ -696,10 +708,42 @@ int LiFindExternalAddressIP4(const char *stunServer,
     if (stunServer == NULL || wanAddr == NULL) {
         return -1;
     }
+    // Audit-net P6: cache the result for 10 minutes —
+    // every mDNS sighting used to disclose the phone's
+    // public IP/timing to STUN/DNS infrastructure.
+    static unsigned int gpCachedWanAddr = 0;
+    static double gpCachedAt = 0;
+    @synchronized ([WakeOnLanManager class]) {
+        if (gpCachedWanAddr != 0
+            && GPMonotonicSeconds() - gpCachedAt < 600) {
+            *wanAddr = gpCachedWanAddr;
+            return 0;
+        }
+    }
     struct addrinfo *stunAddrs = NULL;
     if (!GPResolveStunServer(stunServer, stunPort, &stunAddrs)) {
         Log(LOG_W, @"STUN: failed to resolve server");
         return -1;
+    }
+    // Audit-net P6: spoofed DNS must not aim STUN UDP at
+    // a LAN/loopback/special address. Only public server
+    // addresses are used; if none remain, fail.
+    {
+        BOOL anyPublic = NO;
+        for (struct addrinfo *cur = stunAddrs; cur != NULL; cur = cur->ai_next) {
+            if (cur->ai_family == AF_INET && cur->ai_addr != NULL) {
+                uint32_t h = ntohl(((struct sockaddr_in*)cur->ai_addr)->sin_addr.s_addr);
+                if ([Utils gpIsUsableIPv4HostOrder:h external:YES]) {
+                    anyPublic = YES;
+                    break;
+                }
+            }
+        }
+        if (!anyPublic) {
+            Log(LOG_W, @"STUN: server resolved only to non-public addresses; refusing");
+            freeaddrinfo(stunAddrs);
+            return -1;
+        }
     }
     int sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (sock < 0) {
@@ -732,6 +776,12 @@ int LiFindExternalAddressIP4(const char *stunServer,
         if (elapsed >= nextRetransmit) {
             for (struct addrinfo *current = stunAddrs;
                  current != NULL; current = current->ai_next) {
+                if (current->ai_family != AF_INET || current->ai_addr == NULL
+                    || ![Utils gpIsUsableIPv4HostOrder:
+                            ntohl(((struct sockaddr_in*)current->ai_addr)->sin_addr.s_addr)
+                                              external:YES]) {
+                    continue; // audit-net P6
+                }
                 sendto(sock, request, sizeof(request), 0,
                        current->ai_addr, (socklen_t)current->ai_addrlen);
             }
@@ -774,7 +824,10 @@ int LiFindExternalAddressIP4(const char *stunServer,
                 struct sockaddr_in *server4 =
                     (struct sockaddr_in *)current->ai_addr;
                 if (sender4->sin_addr.s_addr == server4->sin_addr.s_addr
-                    && sender4->sin_port == server4->sin_port) {
+                    && sender4->sin_port == server4->sin_port
+                    && [Utils gpIsUsableIPv4HostOrder:
+                            ntohl(sender4->sin_addr.s_addr)
+                                              external:YES]) {
                     senderKnown = YES;
                     break;
                 }
@@ -792,6 +845,11 @@ int LiFindExternalAddressIP4(const char *stunServer,
     }
     if (result != 0) {
         Log(LOG_W, @"STUN: no usable response from server");
+    } else {
+        @synchronized ([WakeOnLanManager class]) {
+            gpCachedWanAddr = *wanAddr;
+            gpCachedAt = GPMonotonicSeconds();
+        }
     }
     close(sock);
     freeaddrinfo(stunAddrs);

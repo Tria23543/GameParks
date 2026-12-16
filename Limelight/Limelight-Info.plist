@@ -41,17 +41,23 @@
 	<true/>
 	<key>LSSupportsGameMode</key>
 	<true/>
-	<!-- B-13: ATS narrowed from NSAllowsArbitraryLoads. Cleartext
-	     HTTP is only for the gaming host on the local network
-	     (pairing/serverinfo/box art); everything else must be
-	     HTTPS. Already-paired hosts use cert-pinned HTTPS, so
-	     they are unaffected even off-LAN; first pairing or
-	     unpairing a host reached at a public (non-LAN) address
-	     over HTTP will now be blocked by ATS. -->
+	<!-- Audit-net V6: NSAllowsArbitraryLoads is retained
+	     deliberately and narrowly in effect: Sunshine/
+	     Apollo discovery and pairing are cleartext HTTP
+	     to a user-specified PC at an arbitrary LAN/WAN/
+	     cloud IP or hostname, and ATS cannot wildcard
+	     IP/host exceptions (NSAllowsLocalNetworking
+	     alone would break cloud PCs). Every fixed
+	     external link in the app is HTTPS; host traffic
+	     is pinned-HTTPS after pairing. See SECURITY.md.
+	     (Merge: B-13 local-only narrowing not kept — it
+	     breaks first pairing to cloud PCs at public IPs.) -->
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsArbitraryLoads</key>
-		<false/>
+		<true/>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
 		<key>NSAllowsLocalNetworking</key>
 		<true/>
 	</dict>

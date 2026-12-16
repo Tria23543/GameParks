@@ -14,6 +14,11 @@
 + (NSData*) readP12FromFile;
 + (NSData*) getSignatureFromCert:(NSData*)cert;
 + (NSData*) pemToDer:(NSData*)pemCertBytes;
+// Audit-net V8: a server cert offered at pairing must
+// carry a strong key (RSA >= 2048, EC >= P-256, or
+// Ed25519) and a sane validity window (30-day clock-skew
+// tolerance). Weak/expired certs are refused, not pinned.
++ (BOOL) gpServerCertIsAcceptable:(NSData*)pemCertBytes;
 
 - (NSData*) createAESKeyFromSaltSHA1:(NSData*)saltedPIN;
 - (NSData*) createAESKeyFromSaltSHA256:(NSData*)saltedPIN;

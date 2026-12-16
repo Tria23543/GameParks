@@ -307,6 +307,20 @@ import GameController
         }
         dynamicStack.addArrangedSubview(controllerRow)
 
+        // Audit-net V8/V4: trust state is visible — pinned
+        // cert fingerprint, or unverified sighting.
+        let trustRow = GPRow(showsChevron: false)
+        trustRow.isInfoOnly = true
+        trustRow.titleLabel.text = "Pairing certificate"
+        if let fingerprint = host.gpCertFingerprint {
+            trustRow.subtitle = "Pinned at pairing · \(fingerprint)"
+            trustRow.valueLabel.text = "Pinned"
+        } else {
+            trustRow.subtitle = "Not paired yet — details from discovery are unverified until you pair"
+            trustRow.valueLabel.text = "Unverified"
+        }
+        dynamicStack.addArrangedSubview(trustRow)
+
         let apps = GPAppPrefs.visibleApps(for: host) // Round-30
         let gamesRow = GPRow()
         // B-40: this row links to the Library — retitle it so the
@@ -438,6 +452,25 @@ import GameController
 
     @objc private func wakeTapped() {
         guard resolveMembership() else { return } // Review-16 M1
+        // Audit-net V12: waking via an unpaired/unverified
+        // record uses an unauthenticated MAC/address.
+        if host.pairState != .paired || host.serverCert == nil || host.serverCert!.isEmpty {
+            let alert = UIAlertController(
+                title: "Wake an unpaired PC?",
+                message: "This PC isn't paired, so its wake address came from unverified discovery and could point at a different device. Pair first if you can. Wake anyway?",
+                preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+            alert.addAction(UIAlertAction(title: "Wake anyway", style: .default) { [weak self] _ in
+                self?.gpWakeNow()
+            })
+            gpPresentOnce(alert)
+            return
+        }
+        gpWakeNow()
+    }
+
+    private func gpWakeNow() {
+        guard resolveMembership() else { return }
         // Review-11 B-L5: success only when a packet was sent.
         if GPSessionController.shared().wakeHost(host) {
             presentAlert(title: "Wake-up sent",
@@ -549,9 +582,13 @@ import GameController
             style: kind == .shutdown ? .destructive : .default) { [weak self] _ in
             guard let self = self, self.resolveMembership(),
                   !self.powerLaunchInFlight else { return }
-            // Re-resolve the power entry on the live host.
+            // Audit-net P3: re-resolve by identity, not kind
+            // alone — the confirmed entry itself (same ID
+            // and name) must still be the power entry.
             guard let live = GPPowerApps.powerApps(for: self.host)
-                    .first(where: { $0.kind == kind })?.app else {
+                    .first(where: { $0.kind == kind
+                        && $0.app.id == app.id
+                        && $0.app.name == app.name })?.app else {
                 self.presentAlert(title: "Power entry gone",
                                   message: "That power entry is no longer in Sunshine's app list on the PC.")
                 return
@@ -588,7 +625,7 @@ import GameController
     @objc private func removeTapped() {
         guard resolveMembership() else { return } // Review-16 M1
         let alert = UIAlertController(title: "Remove this PC?",
-                                      message: "\(host.gpDisplayName(fallback: "This PC")) will be forgotten on this phone, including its pairing. You can add it again any time.",
+                                      message: "\(host.gpDisplayName(fallback: "This PC")) will be forgotten on this phone, including its pairing. GameParks will also try to unpair on the PC; if the PC is off or unreachable, remove this phone in Sunshine's paired devices too. You can add it again any time.",
                                       preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
         alert.addAction(UIAlertAction(title: "Remove", style: .destructive) { [weak self] _ in

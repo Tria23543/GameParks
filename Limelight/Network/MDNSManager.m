@@ -341,7 +341,7 @@ static NSString* NV_SERVICE_TYPE = @"_nvstream._tcp";
         }
         
         for (NSData* addrData in addresses) {
-            Log(LOG_I, @"Resolved address: %@ -> %@", [service hostName], [MDNSManager sockAddrToString: addrData]);
+            Log(LOG_D, @"Resolved mDNS address"); // audit-net V15
         }
         
         TemporaryHost* host = [[TemporaryHost alloc] init];
@@ -397,7 +397,7 @@ static NSString* NV_SERVICE_TYPE = @"_nvstream._tcp";
         host.gpLocalAddressCandidates = candidates.count > 0 ? [candidates copy] : nil;
         host.localAddress = candidates.firstObject;
         if (host.localAddress != nil) {
-            Log(LOG_I, @"Local address chosen: %@ -> %@ (%lu candidates)",
+            Log(LOG_D, @"Local address chosen: %@ -> %@ (%lu candidates)",
                 [service hostName], host.localAddress,
                 (unsigned long)candidates.count);
         }
@@ -409,7 +409,11 @@ static NSString* NV_SERVICE_TYPE = @"_nvstream._tcp";
         // still triggered (repeated) STUN requests.
         // Don't send a STUN request if we're connected to a VPN. We'll likely get the VPN
         // gateway's external address rather than the external address of the LAN.
-        if (hasUsableIpv4 && ![Utils isActiveNetworkVPN]) {
+        // Audit-net P6: STUN is user-disableable (Settings).
+        BOOL gpStunEnabled =
+            [[NSUserDefaults standardUserDefaults] objectForKey:@"GPStunEnabled"] == nil
+            || [[NSUserDefaults standardUserDefaults] boolForKey:@"GPStunEnabled"];
+        if (hasUsableIpv4 && gpStunEnabled && ![Utils isActiveNetworkVPN]) {
             // Since we discovered this host over IPv4 mDNS, we know we're on the same network
             // as the PC and we can use our current WAN address as a likely candidate
             // for our PC's external address.
@@ -436,7 +440,7 @@ static NSString* NV_SERVICE_TYPE = @"_nvstream._tcp";
                     addressAndPortToAddressPortString:
                         [NSString stringWithUTF8String:addrStr]
                                                  port:[Utils addressPortStringToPort:host.localAddress]];
-                Log(LOG_I, @"External IPv4 address (STUN): %@ -> %@", [service hostName], host.externalAddress);
+                Log(LOG_D, @"External IPv4 address (STUN): %@ -> %@", [service hostName], host.externalAddress);
             }
             else {
                 Log(LOG_E, @"STUN failed to get WAN address: %d", err);
@@ -444,7 +448,7 @@ static NSString* NV_SERVICE_TYPE = @"_nvstream._tcp";
         }
 
         host.ipv6Address = [MDNSManager getBestIpv6Address:addresses];
-        Log(LOG_I, @"IPv6 address chosen: %@ -> %@", [service hostName], host.ipv6Address);
+        Log(LOG_D, @"IPv6 address chosen: %@ -> %@", [service hostName], host.ipv6Address);
         
         host.activeAddress = host.localAddress;
         // Review-14 B-F13: clean/cap the mDNS host name.
@@ -460,6 +464,7 @@ static NSString* NV_SERVICE_TYPE = @"_nvstream._tcp";
                     NSMakeRange(0, 128)]];
         }
         host.name = cleanName.length > 0 ? cleanName : @"PC";
+        host.gpUnverifiedDiscovery = YES; // audit-net V4: mDNS sighting
         if (![self gpScanActive]) {
             return; // Review-9 B-L3: stopped while resolving
         }
@@ -506,14 +511,14 @@ static NSString* NV_SERVICE_TYPE = @"_nvstream._tcp";
         }
     }
     if (isNewService) {
-        Log(LOG_I, @"Found new host: %@", aNetService.name);
+        Log(LOG_D, @"Found new host: %@", aNetService.name);
         [aNetService setDelegate:self];
         [aNetService resolveWithTimeout:5];
     }
 }
 
 - (void)netServiceBrowser:(NSNetServiceBrowser *)aNetServiceBrowser didRemoveService:(NSNetService *)aNetService moreComing:(BOOL)moreComing {
-    Log(LOG_I, @"Removing service: %@", aNetService);
+    Log(LOG_D, @"Removing service: %@", aNetService);
     @synchronized (self) {
         [services removeObject:aNetService];
         [retryPending removeObject:aNetService]; // Review-15 B5
@@ -582,7 +587,7 @@ static NSString* NV_SERVICE_TYPE = @"_nvstream._tcp";
             return;
         }
     }
-    Log(LOG_I, @"Retrying mDNS resolution for %@", service);
+    Log(LOG_D, @"Retrying mDNS resolution for %@", service);
     
     if (service.hostName == nil) {
         [service setDelegate:self];

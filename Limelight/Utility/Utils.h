@@ -23,6 +23,8 @@ typedef NS_ENUM(int, State) {
 FOUNDATION_EXPORT NSString *const deviceName;
 
 + (NSData*) randomBytes:(NSInteger)length;
+// Audit-net P10: constant-time equality for pairing hashes/pins.
++ (BOOL) gpConstantTimeEqualData:(NSData*)a toData:(NSData*)b;
 + (NSString*) bytesToHex:(NSData*)data;
 + (NSData*) hexToBytes:(NSString*) hex;
 + (void) addHelpOptionToDialog:(UIAlertController*)dialog;

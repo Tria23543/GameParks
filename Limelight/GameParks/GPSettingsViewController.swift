@@ -2039,6 +2039,27 @@ final class GPSettingsViewController: GPBaseViewController,
         copyDiagRow.addTarget(self, action: #selector(copyDiagnosticsTapped), for: .touchUpInside)
         dynamicStack.addArrangedSubview(copyDiagRow)
 
+        // Audit-net V10/P6: network discovery controls.
+        dynamicStack.addArrangedSubview(gpSectionHeader("Network discovery"))
+        let autoScanRow = GPSwitchRow()
+        autoScanRow.titleLabel.text = "Automatic network scan"
+        autoScanRow.subtitle = "Search this Wi-Fi for PCs when GameParks opens or returns. Off = only when you tap Search again"
+        autoScanRow.isOn = UserDefaults.standard.object(forKey: "GPAutoScanEnabled") == nil
+            || UserDefaults.standard.bool(forKey: "GPAutoScanEnabled")
+        autoScanRow.onToggle = { isOn in
+            UserDefaults.standard.set(isOn, forKey: "GPAutoScanEnabled")
+        }
+        dynamicStack.addArrangedSubview(autoScanRow)
+        let stunRow = GPSwitchRow()
+        stunRow.titleLabel.text = "Find public address (STUN)"
+        stunRow.subtitle = "Ask a STUN server for this network's public address so a paired PC can be reached away from home. Off keeps that lookup from happening"
+        stunRow.isOn = UserDefaults.standard.object(forKey: "GPStunEnabled") == nil
+            || UserDefaults.standard.bool(forKey: "GPStunEnabled")
+        stunRow.onToggle = { isOn in
+            UserDefaults.standard.set(isOn, forKey: "GPStunEnabled")
+        }
+        dynamicStack.addArrangedSubview(stunRow)
+
         // Hosts
         dynamicStack.addArrangedSubview(gpSectionHeader("Hosts"))
         // v2.60: the same switcher sheet Home's computer
