@@ -293,7 +293,7 @@ struct GPSessionRecord {
     /// this sample and is skipped, never averaged in as 0.
     /// Samples with no confirmed session running are dropped,
     /// so a late timer tick after End Stream records nothing.
-    @objc func recordStreamSample(rttMs: Double, fps: Double) {
+    @objc(recordStreamSampleRttMs:fps:) func recordStreamSample(rttMs: Double, fps: Double) {
         guard hasActiveSession else { return }
         if rttMs.isFinite, rttMs >= 0, rttMs <= 10_000 {
             sampleRttTotal += rttMs
