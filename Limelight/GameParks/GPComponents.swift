@@ -398,6 +398,23 @@ class GPBaseViewController: UIViewController, UIScrollViewDelegate {
         installScaffold()
     }
 
+    /// UI-01: a text-size change while the app is running
+    /// rebuilds the dynamic content, so controls whose fonts
+    /// are baked in at build time (segmented titles, the
+    /// attributed computer chip, search placeholder) pick up
+    /// the new category instead of staying stale until some
+    /// unrelated refresh. Labels/buttons also scale live via
+    /// adjustsFontForContentSizeCategory; this covers the rest.
+    /// Goes through the scroll-safe path, like every other
+    /// notification-driven rebuild.
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        guard isViewLoaded,
+              previousTraitCollection?.preferredContentSizeCategory
+                != traitCollection.preferredContentSizeCategory else { return }
+        requestContentRebuild()
+    }
+
     /// Pins the scroll view to the safe area and the stack inside it
     /// with the design's 20pt side padding.
     func installScaffold() {
@@ -1164,6 +1181,40 @@ class GPGuardedControl: UIControl {
 /// is a plain control inside a GPScrollView: a scroll gesture is
 /// withheld from it, or cancelled inside it, before it can act.
 class GPGuardedSegmentedControl: UISegmentedControl {
+    /// UI-01: segment titles cannot wrap, so their Dynamic
+    /// Type growth is capped (more segments, lower cap)
+    /// instead of truncating every title at AX sizes. The
+    /// cap is set by gpSegmented from the item count; every
+    /// other label on the screen scales without a cap.
+    var gpMaxTitlePointSize: CGFloat = 20
+
+    func gpApplyDynamicTypeTitles() {
+        setTitleTextAttributes(
+            [.foregroundColor: GPColor.textPrimary,
+             .font: capped(GPFont.body(13, weight: .semibold))],
+            for: .normal)
+        setTitleTextAttributes(
+            [.foregroundColor: GPColor.onAccent,
+             .font: capped(GPFont.body(13, weight: .bold))],
+            for: .selected)
+        invalidateIntrinsicContentSize()
+    }
+
+    private func capped(_ font: UIFont) -> UIFont {
+        font.pointSize > gpMaxTitlePointSize
+            ? font.withSize(gpMaxTitlePointSize) : font
+    }
+
+    /// Segmented controls have no adjustsFontForContentSize-
+    /// Category label to rescale, so re-apply the (capped)
+    /// title fonts when the text size changes under us.
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        if previousTraitCollection?.preferredContentSizeCategory
+            != traitCollection.preferredContentSizeCategory {
+            gpApplyDynamicTypeTitles()
+        }
+    }
 }
 
 /// The same reasoning for steppers: their value changes are
@@ -1198,6 +1249,64 @@ class GPGuardedButton: UIButton {
             }
         }
     }
+
+    /// UI-01: capsule buttons (hero Play pill, computer chip,
+    /// filter chips) keep fully rounded ends when Dynamic
+    /// Type grows their height past the design height.
+    var gpCapsuleCornerRadius = false
+
+    private var gpLastLayoutWidth: CGFloat = 0
+
+    /// UI-01: every GameParks button scales with Dynamic Type
+    /// and wraps its title instead of clipping inside a fixed
+    /// height. Configured on window entry so no call site can
+    /// forget it (UIButton(type:) bypasses init(frame:)).
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        titleLabel?.adjustsFontForContentSizeCategory = true
+        titleLabel?.numberOfLines = 0
+        titleLabel?.lineBreakMode = .byWordWrapping
+        invalidateIntrinsicContentSize()
+    }
+
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        if previousTraitCollection?.preferredContentSizeCategory
+            != traitCollection.preferredContentSizeCategory {
+            invalidateIntrinsicContentSize()
+        }
+    }
+
+    /// UIButton's intrinsic height only ever budgets one title
+    /// line, so a title that wraps at AX sizes (or in a narrow
+    /// row) clipped vertically. Budget the wrapped title at
+    /// the width layout actually gave us, plus the insets.
+    override var intrinsicContentSize: CGSize {
+        var size = super.intrinsicContentSize
+        guard let titleLabel = titleLabel, bounds.width > 0 else { return size }
+        let available = bounds.width
+            - contentEdgeInsets.left - contentEdgeInsets.right
+        guard available > 0 else { return size }
+        let fitted = titleLabel.sizeThatFits(
+            CGSize(width: available, height: .greatestFiniteMagnitude))
+        size.height = max(size.height, fitted.height
+            + contentEdgeInsets.top + contentEdgeInsets.bottom)
+        return size
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if gpCapsuleCornerRadius, bounds.height > 0 {
+            layer.cornerRadius = bounds.height / 2
+        }
+        // A new width can change how many lines the title
+        // wraps to; re-budget the height for it. Terminates:
+        // the height change alone does not move the width.
+        if bounds.width > 0, abs(bounds.width - gpLastLayoutWidth) > 0.5 {
+            gpLastLayoutWidth = bounds.width
+            invalidateIntrinsicContentSize()
+        }
+    }
 }
 
 // MARK: - Buttons
@@ -1209,8 +1318,12 @@ func gpPrimaryButton(_ title: String) -> UIButton {
     button.titleLabel?.font = GPFont.display(16, weight: .bold)
     button.backgroundColor = GPColor.accent
     button.layer.cornerRadius = 14
+    // UI-01: 52 is the design height, not a ceiling — the
+    // insets give the (wrapping, scaling) title room to grow
+    // the button at large text sizes instead of clipping.
+    button.contentEdgeInsets = UIEdgeInsets(top: 12, left: 16, bottom: 12, right: 16)
     button.translatesAutoresizingMaskIntoConstraints = false
-    button.heightAnchor.constraint(equalToConstant: 52).isActive = true
+    button.heightAnchor.constraint(greaterThanOrEqualToConstant: 52).isActive = true
     return button
 }
 
@@ -1221,8 +1334,10 @@ func gpSecondaryButton(_ title: String) -> UIButton {
     button.titleLabel?.font = GPFont.body(15, weight: .semibold)
     button.backgroundColor = GPColor.panelRaised
     button.layer.cornerRadius = 14
+    // UI-01: as gpPrimaryButton — 48 minimum, grows with text.
+    button.contentEdgeInsets = UIEdgeInsets(top: 10, left: 16, bottom: 10, right: 16)
     button.translatesAutoresizingMaskIntoConstraints = false
-    button.heightAnchor.constraint(equalToConstant: 48).isActive = true
+    button.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
     return button
 }
 
@@ -1403,7 +1518,9 @@ final class GPRow: GPGuardedControl {
 /// A row with a switch. The whole row is the control; the switch is
 /// display-only, so a tap anywhere flips it.
 final class GPSwitchRow: GPGuardedControl {
-    let titleLabel = gpLabel(nil, font: GPFont.body(16, weight: .semibold), color: GPColor.textPrimary, lines: 1)
+    // UI-01: title wraps and the row grows at AX sizes
+    // (height is already >= 56) instead of truncating.
+    let titleLabel = gpLabel(nil, font: GPFont.body(16, weight: .semibold), color: GPColor.textPrimary, lines: 0)
     let subtitleLabel = gpLabel(nil, font: GPFont.body(13), color: GPColor.textSecondary, lines: 2)
     let toggle = UISwitch()
     var onToggle: ((Bool) -> Void)?
@@ -1490,9 +1607,10 @@ func gpSectionHeader(_ title: String, subtitle: String? = nil) -> UIView {
     let stack = UIStackView()
     stack.axis = .vertical
     stack.spacing = 2
-    stack.addArrangedSubview(gpLabel(title, font: GPFont.display(19, weight: .bold), color: GPColor.textPrimary, lines: 1))
+    // UI-01: headers wrap at AX sizes instead of truncating.
+    stack.addArrangedSubview(gpLabel(title, font: GPFont.display(19, weight: .bold), color: GPColor.textPrimary, lines: 0))
     if let subtitle = subtitle {
-        stack.addArrangedSubview(gpLabel(subtitle, font: GPFont.body(13), color: GPColor.textSecondary, lines: 1))
+        stack.addArrangedSubview(gpLabel(subtitle, font: GPFont.body(13), color: GPColor.textSecondary, lines: 0))
     }
     return stack
 }
@@ -1673,6 +1791,7 @@ final class GPChipButton: GPGuardedButton {
         setTitle(title, for: .normal)
         titleLabel?.font = GPFont.body(13, weight: .semibold)
         layer.cornerRadius = 22
+        gpCapsuleCornerRadius = true // UI-01: stays a capsule as it grows
         contentEdgeInsets = UIEdgeInsets(top: 14, left: 14, bottom: 14, right: 14)
         refreshStyle()
     }

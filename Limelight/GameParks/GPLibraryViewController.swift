@@ -50,9 +50,13 @@ final class GPLibraryViewController: GPBaseViewController {
         searchContainer.layer.cornerRadius = 14
         searchField.attributedPlaceholder = NSAttributedString(
             string: "Search your games",
-            attributes: [.foregroundColor: GPColor.textFaint])
+            attributes: [.foregroundColor: GPColor.textFaint,
+                         .font: GPFont.body(15)])
         searchField.textColor = GPColor.textPrimary
         searchField.font = GPFont.body(15)
+        // UI-01: search text scales with Dynamic Type; the
+        // container is inset-pinned to the field, so it grows.
+        searchField.adjustsFontForContentSizeCategory = true
         searchField.autocorrectionType = .no
         searchField.autocapitalizationType = .none
         searchField.returnKeyType = .search
@@ -98,6 +102,20 @@ final class GPLibraryViewController: GPBaseViewController {
         super.viewWillAppear(animated)
         // A-31: appearance goes through the scroll-safe path.
         requestContentRebuild()
+    }
+
+    /// UI-01: the placeholder's baked-in font does not rescale
+    /// with the field's own font, so refresh both on a text-
+    /// size change (super rebuilds the dynamic list).
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        guard previousTraitCollection?.preferredContentSizeCategory
+                != traitCollection.preferredContentSizeCategory else { return }
+        searchField.font = GPFont.body(15)
+        searchField.attributedPlaceholder = NSAttributedString(
+            string: "Search your games",
+            attributes: [.foregroundColor: GPColor.textFaint,
+                         .font: GPFont.body(15)])
     }
 
     @objc private func stateChanged() {

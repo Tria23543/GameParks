@@ -250,11 +250,18 @@ final class GPHomeViewController: GPBaseViewController {
         chip.setAttributedTitle(title, for: .normal)
         chip.backgroundColor = GPColor.panelRaised
         chip.layer.cornerRadius = 18
+        // UI-01: capsule ends + wrapping title; a long PC name
+        // at AX sizes wraps inside the row (compression below)
+        // and the chip grows taller instead of truncating.
+        chip.gpCapsuleCornerRadius = true
+        chip.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         chip.contentEdgeInsets = UIEdgeInsets(top: 9, left: 14, bottom: 9, right: 14)
         chip.accessibilityLabel = "Current computer: \(host.gpDisplayName()), \(gpHostStatusText(host))"
         chip.accessibilityHint = "Double tap to switch computer"
         chip.addTarget(self, action: #selector(computerChipTapped), for: .touchUpInside)
-        let row = UIStackView(arrangedSubviews: [chip, UIView()])
+        let spacer = UIView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let row = UIStackView(arrangedSubviews: [chip, spacer])
         row.axis = .horizontal
         row.alignment = .center
         return row
@@ -314,7 +321,11 @@ final class GPHomeViewController: GPBaseViewController {
         playPill.backgroundColor = GPColor.accent
         playPill.layer.cornerRadius = 17
         playPill.clipsToBounds = true
-        playPill.heightAnchor.constraint(equalToConstant: 34).isActive = true
+        // UI-01: 34 is the design height, not a ceiling — the
+        // pill grows with its scaling title and stays a capsule.
+        playPill.gpCapsuleCornerRadius = true
+        playPill.contentEdgeInsets = UIEdgeInsets(top: 7, left: 0, bottom: 7, right: 0)
+        playPill.heightAnchor.constraint(greaterThanOrEqualToConstant: 34).isActive = true
         playPill.addTarget(self, action: #selector(heroPlayTapped), for: .touchUpInside)
         // Round-31: the card is a single VoiceOver element,
         // which hid the Play pill entirely — its title was
