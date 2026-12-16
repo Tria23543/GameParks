@@ -359,22 +359,47 @@ void ArCleanup(void)
 void ArDecodeAndPlaySample(char* sampleData, int sampleLength)
 {
     int decodeLen;
-    
+
+    // Audit H1: drop the sample if audio was never set up (or
+    // has been torn down) instead of decoding into a null
+    // buffer / dividing by a zero frame size below.
+    if (sampleData == NULL || sampleLength <= 0
+        || opusDecoder == NULL || audioBuffer == NULL
+        || audioDevice == 0 || audioFrameSize <= 0
+        || audioConfig.samplesPerFrame <= 0
+        || audioConfig.channelCount <= 0) {
+        return;
+    }
+
     // Don't queue if there's already more than 30 ms of audio data waiting
     // in Moonlight's audio queue.
     if (LiGetPendingAudioDuration() > 30) {
         return;
     }
-    
+
     decodeLen = opus_multistream_decode(opusDecoder, (unsigned char *)sampleData, sampleLength,
                                         (short*)audioBuffer, audioConfig.samplesPerFrame, 0);
     if (decodeLen > 0) {
         // Provide backpressure on the queue to ensure too many frames don't build up
-        // in SDL's audio queue.
+        // in SDL's audio queue. Audit H1: bounded — if the
+        // queue stops draining (interruption, route change,
+        // device paused by the system) this thread is joined
+        // by stopAudioStream, so an unbounded wait would hang
+        // LiStopConnection under initLock and no later stream
+        // could ever start. Drop this sample after ~50 ms;
+        // the next one retries against the same bound.
+        int gpWaitMs = 0;
         while (SDL_GetQueuedAudioSize(audioDevice) / audioFrameSize > 10) {
+            if (gpWaitMs >= 50) {
+                return;
+            }
             SDL_Delay(1);
+            gpWaitMs++;
         }
-        
+        if (audioDevice == 0) {
+            return;
+        }
+
         if (SDL_QueueAudio(audioDevice,
                            audioBuffer,
                            sizeof(short) * decodeLen * audioConfig.channelCount) < 0) {

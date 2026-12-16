@@ -3249,6 +3249,31 @@ launchGeneration:(NSNumber *)launchGeneration
         return;
     }
     NSUInteger gpGeneration = _gpLaunchGeneration;
+    // Audit H2: assert a background task at End Stream time
+    // so locking/backgrounding the phone inside the 1 s
+    // delay (or mid-quit HTTP) cannot suspend the app before
+    // the quit is sent and leave the host session running.
+    // Ended exactly once — on supersede, on no host/app
+    // match, in the quit completion, or by the expiration
+    // handler if iOS runs out of patience first.
+    NSObject *gpBgLock = [[NSObject alloc] init];
+    __block UIBackgroundTaskIdentifier gpBgTask = UIBackgroundTaskInvalid;
+    void (^gpEndBgTask)(void) = ^{
+        UIBackgroundTaskIdentifier task;
+        @synchronized (gpBgLock) {
+            task = gpBgTask;
+            gpBgTask = UIBackgroundTaskInvalid;
+        }
+        if (task != UIBackgroundTaskInvalid) {
+            [[UIApplication sharedApplication] endBackgroundTask:task];
+        }
+    };
+    gpBgTask = [[UIApplication sharedApplication]
+        beginBackgroundTaskWithName:@"End stream quit"
+                  expirationHandler:^{
+                      Log(LOG_W, @"GameParks: end-stream quit background time expired");
+                      gpEndBgTask();
+                  }];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
                    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         // A new stream starting within the beat means the user
@@ -3256,16 +3281,21 @@ launchGeneration:(NSNumber *)launchGeneration
         // generation covers a launch still in Connecting, before
         // noteStreamStarted sets _streamActive (Review-3 B4).
         if (self->_streamActive || self->_gpLaunchGeneration != gpGeneration) {
+            gpEndBgTask();
             return;
         }
-        [self gpEndSessionForConfigNow:config generation:gpGeneration];
+        [self gpEndSessionForConfigNow:config
+                            generation:gpGeneration
+                     endBackgroundTask:gpEndBgTask];
     });
 }
 
 /// Resolve the config's host/app (the restart lookup's rules) and
 /// send the quit. Runs on a background queue; quitApp: does its
 /// own HTTP there and calls back on the main queue.
-- (void)gpEndSessionForConfigNow:(StreamConfiguration *)config generation:(NSUInteger)generation {
+- (void)gpEndSessionForConfigNow:(StreamConfiguration *)config
+                      generation:(NSUInteger)generation
+               endBackgroundTask:(void (^)(void))endBackgroundTask {
     for (TemporaryHost *host in self.hosts) {
         if (host.serverCert == nil || ![host.serverCert isEqual:config.serverCert]) {
             continue;
@@ -3292,12 +3322,28 @@ launchGeneration:(NSNumber *)launchGeneration
                                dispatch_get_main_queue(), ^{
                     [self->_discMan repollHostIfNotPaused:hostToRepoll];
                 });
+                // Audit H2: the quit has completed (or been
+                // superseded inside quitApp:); release the
+                // background task asserted at End Stream.
+                // The repoll above is discovery, not quit
+                // protection, so it does not hold the task.
+                if (endBackgroundTask != nil) {
+                    endBackgroundTask();
+                }
             }];
             return;
         }
         // The cert matched but the app is not in this host's list:
         // no other host can be the right one.
+        if (endBackgroundTask != nil) {
+            endBackgroundTask();
+        }
         return;
+    }
+    // No host matched the config's certificate: no quit
+    // will be sent, so release the background task.
+    if (endBackgroundTask != nil) {
+        endBackgroundTask();
     }
 }
 

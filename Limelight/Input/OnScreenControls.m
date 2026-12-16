@@ -2420,9 +2420,26 @@ static float L3_Y;
         if (!isfinite(fx) || !isfinite(fy)) continue;
         fx = MIN(MAX(fx, -0.6f), 0.6f);
         fy = MIN(MAX(fy, -0.6f), 0.6f);
-        [self gpShiftPositionGroup:group
-                                dx:fx * _controlArea.size.width
-                                dy:fy * _controlArea.size.height];
+        float dx = fx * _controlArea.size.width;
+        float dy = fy * _controlArea.size.height;
+        // Audit IN-02: the fraction clamp alone can still land
+        // a centre off-screen when the saved bucket is
+        // reapplied at a different size/orientation (or on
+        // iPad, where the control area is the bottom half),
+        // leaving the cluster unreachable. Clamp the applied
+        // centre on-screen with the same 28 pt rule the drag
+        // editor uses (gpMovePositionGroup:byDelta:).
+        CGPoint centre = [self gpPositionGroupCenter:group];
+        CGSize bounds = _view.bounds.size;
+        if (bounds.width > 56) {
+            dx = MIN(MAX(dx, 28.0f - centre.x),
+                     bounds.width - 28.0f - centre.x);
+        }
+        if (bounds.height > 56) {
+            dy = MIN(MAX(dy, 28.0f - centre.y),
+                     bounds.height - 28.0f - centre.y);
+        }
+        [self gpShiftPositionGroup:group dx:dx dy:dy];
     }
 }
 
