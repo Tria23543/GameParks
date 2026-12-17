@@ -2192,18 +2192,16 @@ static BOOL gpPreStreamPopGestureEnabled = YES;
         VideoDecoderRenderer *renderer = self->_streamView.videoRenderer;
         if (renderer != nil) {
             // Review-3 B8: clamp to the known GPDisplayMode range.
-            // v2.67: same one-time 21:9 -> Fit migration
-            // as GPSettingsStore.displayAspectMode (this
+            // v2.68: same one-time 21:9 restore as
+            // GPSettingsStore.displayAspectMode (this
             // direct key read bypasses the Swift getter).
             NSUserDefaults *gpAspectDefaults =
                 [NSUserDefaults standardUserDefaults];
-            if (![gpAspectDefaults boolForKey:@"GPAspectFitMigrationV267"]) {
+            if (![gpAspectDefaults boolForKey:@"GPAspectRestoreV268"]) {
                 [gpAspectDefaults setBool:YES
-                                   forKey:@"GPAspectFitMigrationV267"];
-                if ([gpAspectDefaults integerForKey:@"GPDisplayAspectMode"] == 5) {
-                    [gpAspectDefaults setInteger:0
-                                          forKey:@"GPDisplayAspectMode"];
-                }
+                                   forKey:@"GPAspectRestoreV268"];
+                [gpAspectDefaults setInteger:5
+                                      forKey:@"GPDisplayAspectMode"];
             }
             NSInteger gpAspect = [gpAspectDefaults integerForKey:@"GPDisplayAspectMode"];
             renderer.gpDisplayMode = (GPDisplayMode)MIN(MAX(gpAspect, 0), 5);

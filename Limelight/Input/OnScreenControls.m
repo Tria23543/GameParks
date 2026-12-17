@@ -22,9 +22,6 @@
 - (void)gpApplySizeTransforms;
 - (NSArray<CALayer*>*)gpAllControlLayers;
 - (BOOL)gpFrosted;
-- (BOOL)gpLayer:(CALayer*)layer containsPoint:(CGPoint)point;
-- (CGPoint)gpVisualCenterOfLayer:(CALayer*)layer;
-- (void)gpClampGroupsToControlArea;
 - (void)gpApplyPositionOffsets; // v2.60 position editor
 - (void)gpTouchTrigger:(UITouch*)touch side:(int)side value:(int)value; // Audit IN-14
 - (void)gpClearTouchTrigger:(UITouch*)touch;
@@ -383,7 +380,6 @@ static float L3_Y;
     stick.borderWidth = 0.0f;
     stick.transform = CATransform3DIdentity;
     [self gpApplyOpacity]; // v2.59: twin follows restored artwork
-    [self gpApplySizeTransforms]; // v2.62: restore size scale (opacity no longer does)
 }
 
 // Review-13 A6: bump both pulse generations so any pending
@@ -415,39 +411,6 @@ static float L3_Y;
     if (_visible) {
         [self updateControls];
     }
-}
-
-// v2.67: geometric hit-test, opacity/size-proof. The old
-// presentationLayer hitTest: path went dead after an
-// opacity or size change on device (buttons drawn, taps
-// ignored) — presentation copies, twin sublayers and
-// layer opacity must never decide whether a drawn button
-// is tappable. Test the point against the artwork's real
-// visual rect instead: model position + the transform's
-// translation component, bounds scaled by the transform's
-// scale component. Matches the drawn artwork at every
-// opacity (20-100) and size (70-130), PS5/Xbox, Full/Simple.
-- (CGPoint) gpVisualCenterOfLayer:(CALayer*)layer {
-    return CGPointMake(layer.position.x + layer.transform.m41,
-                       layer.position.y + layer.transform.m42);
-}
-
-- (BOOL) gpLayer:(CALayer*)layer containsPoint:(CGPoint)point {
-    if (layer == nil || layer.superlayer == nil
-        || layer.bounds.size.width <= 0
-        || layer.bounds.size.height <= 0) {
-        return NO;
-    }
-    float scaleX = hypotf(layer.transform.m11, layer.transform.m12);
-    float scaleY = hypotf(layer.transform.m21, layer.transform.m22);
-    if (!(scaleX > 0) || !(scaleY > 0)) {
-        scaleX = scaleY = 1.0f;
-    }
-    CGPoint centre = [self gpVisualCenterOfLayer:layer];
-    float halfW = (float)layer.bounds.size.width * scaleX / 2.0f;
-    float halfH = (float)layer.bounds.size.height * scaleY / 2.0f;
-    return fabsf((float)point.x - (float)centre.x) <= halfW
-        && fabsf((float)point.y - (float)centre.y) <= halfH;
 }
 
 // GameParks v2.59: controller opacity. The frosted artwork is
@@ -550,14 +513,12 @@ static float L3_Y;
         _r2Button.opacity = base * (rightTrigger ? 0.55f : 1.0f);
         [CATransaction commit];
     }
-    // v2.62 guard: opacity NEVER touches geometry. It used to
-    // re-apply the size transforms on every slider tick, and
-    // those read the already-transformed layer frames, so each
-    // tick drifted the clusters further from their rings and
-    // hit-testing/dead-zones no longer matched the artwork —
-    // screen and buttons stopped working after an opacity
-    // change. Size is applied only by setControlsSizePercent:,
-    // updateControls and the position editor.
+    // v2.69: v2.61 exact — opacity re-applies the size
+    // transforms (the v2.62-v2.67 separation + geometric
+    // hit-test + size-redraw path left buttons dead on
+    // device after adjustment; simulation could not prove
+    // that path, so the shipped-working mechanism returns).
+    [self gpApplySizeTransforms];
 }
 
 - (void) setControlsOpacityPercent:(CGFloat)percent {
@@ -588,69 +549,6 @@ static float L3_Y;
     return scale;
 }
 
-// Audit R-05: the intra-cluster offset a layer spreads by
-// when the size scale grows the cluster. Derived from the
-// fixed layout geometry, NEVER from current positions:
-// BACK and START are separate position-editor groups, so
-// position-derived spread treated an editor move of one
-// pill as cluster geometry and drifted it (and the guide)
-// further on every size change. ABXY/D-pad centres cancel
-// their group offset, but geometry is exact there too and
-// stays right for hidden/stale layers.
-- (CGPoint) gpClusterSpreadOffsetForLayer:(CALayer*)layer {
-    BOOL frosted = [self gpFrosted];
-    float w = layer.bounds.size.width;
-    float h = layer.bounds.size.height;
-    // ABXY diamond (swap exchanges the frames, so the
-    // offset follows the frame the layer actually sits in).
-    CALayer* aSlot = _swapABXY ? _bButton : _aButton;
-    CALayer* bSlot = _swapABXY ? _aButton : _bButton;
-    CALayer* xSlot = _swapABXY ? _yButton : _xButton;
-    CALayer* ySlot = _swapABXY ? _xButton : _yButton;
-    if (layer == aSlot) {
-        return frosted ? CGPointMake(0, 38)
-            : CGPointMake(0, BUTTON_DIST + h / 2);
-    }
-    if (layer == bSlot) {
-        return frosted ? CGPointMake(38, 0)
-            : CGPointMake(BUTTON_DIST + w / 2, 0);
-    }
-    if (layer == xSlot) {
-        return frosted ? CGPointMake(-38, 0)
-            : CGPointMake(-(BUTTON_DIST + w / 2), 0);
-    }
-    if (layer == ySlot) {
-        return frosted ? CGPointMake(0, -38)
-            : CGPointMake(0, -(BUTTON_DIST + h / 2));
-    }
-    if (layer == _upButton) {
-        return frosted ? CGPointMake(0, -38)
-            : CGPointMake(0, -(D_PAD_DIST + h / 2));
-    }
-    if (layer == _downButton) {
-        return frosted ? CGPointMake(0, 38)
-            : CGPointMake(0, D_PAD_DIST + h / 2);
-    }
-    if (layer == _leftButton) {
-        return frosted ? CGPointMake(-38, 0)
-            : CGPointMake(-(D_PAD_DIST + w / 2), 0);
-    }
-    if (layer == _rightButton) {
-        return frosted ? CGPointMake(38, 0)
-            : CGPointMake(D_PAD_DIST + w / 2, 0);
-    }
-    if (frosted && (layer == _selectButton || layer == _startButton
-                    || layer == _frostGuide)) {
-        // setupXboxControls: BACK at 42% width, START at
-        // 58%, guide at the midpoint 4pt above their line.
-        float half = _controlArea.size.width * 0.08f;
-        if (layer == _selectButton) return CGPointMake(-half, 0);
-        if (layer == _startButton) return CGPointMake(half, 0);
-        return CGPointMake(0, -4);
-    }
-    return CGPointZero;
-}
-
 - (void) gpApplySizeTransforms {
     float scale = [self gpEffectiveSizeScale];
     if (_gpStickOuterBase <= 0) {
@@ -670,10 +568,23 @@ static float L3_Y;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     for (CALayer* layer in [self gpAllControlLayers]) {
-        CGPoint spread = [self gpClusterSpreadOffsetForLayer:layer];
-        float dx = spread.x * (scale - 1.0f);
-        float dy = spread.y * (scale - 1.0f);
+        float dx = 0, dy = 0;
         float layerScale = scale;
+        if (layer == _aButton || layer == _bButton
+            || layer == _xButton || layer == _yButton) {
+            dx = (CGRectGetMidX(layer.frame) - BUTTON_CENTER_X) * (scale - 1.0f);
+            dy = (CGRectGetMidY(layer.frame) - BUTTON_CENTER_Y) * (scale - 1.0f);
+        } else if (layer == _upButton || layer == _downButton
+                   || layer == _leftButton || layer == _rightButton) {
+            dx = (CGRectGetMidX(layer.frame) - D_PAD_CENTER_X) * (scale - 1.0f);
+            dy = (CGRectGetMidY(layer.frame) - D_PAD_CENTER_Y) * (scale - 1.0f);
+        } else if ([self gpFrosted]
+                   && (layer == _selectButton || layer == _startButton
+                       || layer == _frostGuide)) {
+            float midX = (SELECT_X + START_X) / 2;
+            dx = (CGRectGetMidX(layer.frame) - midX) * (scale - 1.0f);
+            dy = (CGRectGetMidY(layer.frame) - SELECT_Y) * (scale - 1.0f);
+        }
         // LS/RS pulse sink composes with size, never replaces it.
         if (layer == _leftStick && (_gpPulseVisualFlags & LS_CLK_FLAG)) {
             layerScale = scale * 0.92f;
@@ -689,17 +600,7 @@ static float L3_Y;
 
 - (void) setControlsSizePercent:(CGFloat)percent {
     _gpSizePercent = MIN(MAX((float)percent, 70.0f), 130.0f);
-    // v2.67: full redraw when visible so centres reset,
-    // saved offsets re-apply and the control-area clamp
-    // re-runs at the new scale — a transform-only change
-    // left LB/LT clipped at >100% and hit targets stale.
-    // The stream menu suspends input while it is open, so
-    // the redraw's held-input reset cannot drop a press.
-    if (_visible) {
-        [self updateControls];
-    } else {
-        [self gpApplySizeTransforms];
-    }
+    [self gpApplyOpacity]; // applies opacity + size together
 }
 
 // GameParks v2.19: the Xbox arrangement, reorganised to the
@@ -1006,13 +907,6 @@ static float L3_Y;
     // controls. gpApplyOpacity at the end recomputes the
     // size transforms from the shifted geometry.
     [self gpApplyPositionOffsets];
-    [self gpClampGroupsToControlArea]; // v2.67: LB/LT/RB/RT never clip
-    // Audit R-15: size transforms BEFORE the resume
-    // hit-test below, so a still-down finger is tested
-    // against the scaled artwork it sees, not the
-    // unscaled frames. (Re-applied at the end as before;
-    // idempotent now that spread is geometry-derived.)
-    [self gpApplySizeTransforms];
     if (gpLatchUiPresent && (l3Set || r3Set)) {
         _l3Button.borderWidth = l3Set ? 2.0f : 0.0f;
         _r3Button.borderWidth = r3Set ? 2.0f : 0.0f;
@@ -1033,9 +927,9 @@ static float L3_Y;
         for (UITouch *gpTouch in gpStillDown) {
             CGPoint gpLoc = [gpTouch locationInView:_view];
             BOOL gpOnLatch = (_l3Button.superlayer != nil
-                    && [self gpLayer:_l3Button containsPoint:gpLoc])
+                    && [_l3Button.presentationLayer hitTest:gpLoc])
                 || (_r3Button.superlayer != nil
-                    && [self gpLayer:_r3Button containsPoint:gpLoc]);
+                    && [_r3Button.presentationLayer hitTest:gpLoc]);
             if (!gpOnLatch) {
                 [gpResume addObject:gpTouch];
                 [_deadTouches removeObject:gpTouch];
@@ -1067,10 +961,8 @@ static float L3_Y;
     }
     // v2.59: redraws reset some layers' opacity/contents;
     // re-apply the chosen opacity (and twin artwork) last.
-    // v2.62: size transforms re-apply here explicitly now
-    // that opacity no longer does it as a side effect.
+    // gpApplyOpacity also re-applies the size transforms.
     [self gpApplyOpacity];
-    [self gpApplySizeTransforms];
     if (gpHadInput || _gpClearedSendOwed) {
         _gpClearedSendOwed = NO; // Review-19 A1
         [_controllerSupport updateFinished:_controller];
@@ -1684,9 +1576,8 @@ static float L3_Y;
     CALayer* best = nil;
     float bestDist = FLT_MAX;
     for (CALayer* layer in layers) {
-        CGPoint gpCentre = [self gpVisualCenterOfLayer:layer];
-        float d = hypotf(point.x - gpCentre.x,
-                         point.y - gpCentre.y);
+        float d = hypotf(point.x - CGRectGetMidX(layer.frame),
+                         point.y - CGRectGetMidY(layer.frame));
         if (d < bestDist) {
             bestDist = d;
             best = layer;
@@ -1736,16 +1627,16 @@ static float L3_Y;
         return 0;
     }
     if (_aButton.superlayer != nil
-        && [self gpLayer:_aButton containsPoint:loc]) {
+        && [_aButton.presentationLayer hitTest:loc]) {
         return A_FLAG;
     } else if (_bButton.superlayer != nil
-               && [self gpLayer:_bButton containsPoint:loc]) {
+               && [_bButton.presentationLayer hitTest:loc]) {
         return B_FLAG;
     } else if (_xButton.superlayer != nil
-               && [self gpLayer:_xButton containsPoint:loc]) {
+               && [_xButton.presentationLayer hitTest:loc]) {
         return X_FLAG;
     } else if (_yButton.superlayer != nil
-               && [self gpLayer:_yButton containsPoint:loc]) {
+               && [_yButton.presentationLayer hitTest:loc]) {
         return Y_FLAG;
     }
     return 0;
@@ -1828,7 +1719,7 @@ static float L3_Y;
     // no slot: flag rides this touch, lift clears it via
     // the dead-touch path below.
     if (_frostGuide.superlayer != nil
-        && [self gpLayer:_frostGuide containsPoint:loc]) {
+        && [_frostGuide.presentationLayer hitTest:loc]) {
         [self gpTouchFlag:touch flag:SPECIAL_FLAG];
         if (![_deadTouches containsObject:touch]) {
             [_deadTouches addObject:touch];
@@ -2005,19 +1896,19 @@ static float L3_Y;
                 buttonTouch = true;
                 continue;
             }
-            if (dpadLayer == _upButton || (![self gpFrosted] && [self gpLayer:_upButton containsPoint:touchLocation])) {
+            if (dpadLayer == _upButton || (![self gpFrosted] && [_upButton.presentationLayer hitTest:touchLocation])) {
                 [self gpSetPressed:_upButton pressed:YES];
                 [self gpTouchFlag:touch flag:UP_FLAG];
                 updated = true;
-            } else if (dpadLayer == _downButton || (![self gpFrosted] && [self gpLayer:_downButton containsPoint:touchLocation])) {
+            } else if (dpadLayer == _downButton || (![self gpFrosted] && [_downButton.presentationLayer hitTest:touchLocation])) {
                 [self gpSetPressed:_downButton pressed:YES];
                 [self gpTouchFlag:touch flag:DOWN_FLAG];
                 updated = true;
-            } else if (dpadLayer == _leftButton || (![self gpFrosted] && [self gpLayer:_leftButton containsPoint:touchLocation])) {
+            } else if (dpadLayer == _leftButton || (![self gpFrosted] && [_leftButton.presentationLayer hitTest:touchLocation])) {
                 [self gpSetPressed:_leftButton pressed:YES];
                 [self gpTouchFlag:touch flag:LEFT_FLAG];
                 updated = true;
-            } else if (dpadLayer == _rightButton || (![self gpFrosted] && [self gpLayer:_rightButton containsPoint:touchLocation])) {
+            } else if (dpadLayer == _rightButton || (![self gpFrosted] && [_rightButton.presentationLayer hitTest:touchLocation])) {
                 [self gpSetPressed:_rightButton pressed:YES];
                 [self gpTouchFlag:touch flag:RIGHT_FLAG];
                 updated = true;
@@ -2049,7 +1940,7 @@ static float L3_Y;
                 : touch == _selectTouch ? BACK_FLAG
                 : touch == _l1Touch ? LB_FLAG : RB_FLAG;
             BOOL on = layer.superlayer != nil
-                && [self gpLayer:layer containsPoint:touchLocation];
+                && [layer.presentationLayer hitTest:touchLocation];
             [self gpTouchFlag:touch flag:on ? flag : 0];
             [self gpSetPressed:layer pressed:on];
             updated = true;
@@ -2057,7 +1948,7 @@ static float L3_Y;
         } else if (touch == _l2Touch || touch == _r2Touch) {
             CALayer* layer = touch == _l2Touch ? _l2Button : _r2Button;
             BOOL on = layer.superlayer != nil
-                && [self gpLayer:layer containsPoint:touchLocation];
+                && [layer.presentationLayer hitTest:touchLocation];
             if (on) {
                 [self gpTouchTrigger:touch
                                 side:touch == _l2Touch ? 0 : 1
@@ -2118,79 +2009,79 @@ static float L3_Y;
         
         if ([self gpFrosted] && [self gpHandleFrostedClusterTouch:touch location:touchLocation]) {
             touchUpdated = true;
-        } else if (_aButton.superlayer != nil && [self gpLayer:_aButton containsPoint:touchLocation]) {
+        } else if (_aButton.superlayer != nil && [_aButton.presentationLayer hitTest:touchLocation]) {
             [self gpTouchFlag:touch flag:A_FLAG];
             [self gpSetPressed:_aButton pressed:YES];
             [self gpClaimAbxySlot:&_aTouch touch:touch];
             touchUpdated = true;
-        } else if (_bButton.superlayer != nil && [self gpLayer:_bButton containsPoint:touchLocation]) {
+        } else if (_bButton.superlayer != nil && [_bButton.presentationLayer hitTest:touchLocation]) {
             [self gpTouchFlag:touch flag:B_FLAG];
             [self gpSetPressed:_bButton pressed:YES];
             [self gpClaimAbxySlot:&_bTouch touch:touch];
             touchUpdated = true;
-        } else if (_xButton.superlayer != nil && [self gpLayer:_xButton containsPoint:touchLocation]) {
+        } else if (_xButton.superlayer != nil && [_xButton.presentationLayer hitTest:touchLocation]) {
             [self gpTouchFlag:touch flag:X_FLAG];
             [self gpSetPressed:_xButton pressed:YES];
             [self gpClaimAbxySlot:&_xTouch touch:touch];
             touchUpdated = true;
-        } else if (_yButton.superlayer != nil && [self gpLayer:_yButton containsPoint:touchLocation]) {
+        } else if (_yButton.superlayer != nil && [_yButton.presentationLayer hitTest:touchLocation]) {
             [self gpTouchFlag:touch flag:Y_FLAG];
             [self gpSetPressed:_yButton pressed:YES];
             [self gpClaimAbxySlot:&_yTouch touch:touch];
             touchUpdated = true;
-        } else if (_upButton.superlayer != nil && [self gpLayer:_upButton containsPoint:touchLocation]) {
+        } else if (_upButton.superlayer != nil && [_upButton.presentationLayer hitTest:touchLocation]) {
             [self gpTouchFlag:touch flag:UP_FLAG];
             [self gpSetPressed:_upButton pressed:YES];
             [self gpClaimDpadSlot:touch];
             touchUpdated = true;
-        } else if (_downButton.superlayer != nil && [self gpLayer:_downButton containsPoint:touchLocation]) {
+        } else if (_downButton.superlayer != nil && [_downButton.presentationLayer hitTest:touchLocation]) {
             [self gpTouchFlag:touch flag:DOWN_FLAG];
             [self gpSetPressed:_downButton pressed:YES];
             [self gpClaimDpadSlot:touch];
             touchUpdated = true;
-        } else if (_leftButton.superlayer != nil && [self gpLayer:_leftButton containsPoint:touchLocation]) {
+        } else if (_leftButton.superlayer != nil && [_leftButton.presentationLayer hitTest:touchLocation]) {
             [self gpTouchFlag:touch flag:LEFT_FLAG];
             [self gpSetPressed:_leftButton pressed:YES];
             [self gpClaimDpadSlot:touch];
             touchUpdated = true;
-        } else if (_rightButton.superlayer != nil && [self gpLayer:_rightButton containsPoint:touchLocation]) {
+        } else if (_rightButton.superlayer != nil && [_rightButton.presentationLayer hitTest:touchLocation]) {
             [self gpTouchFlag:touch flag:RIGHT_FLAG];
             [self gpSetPressed:_rightButton pressed:YES];
             [self gpClaimDpadSlot:touch];
             touchUpdated = true;
-        } else if (_startButton.superlayer != nil && [self gpLayer:_startButton containsPoint:touchLocation]) {
+        } else if (_startButton.superlayer != nil && [_startButton.presentationLayer hitTest:touchLocation]) {
             [self gpTouchFlag:touch flag:PLAY_FLAG];
             [self gpSetPressed:_startButton pressed:YES];
             [self gpClaimSlot:&_startTouch touch:touch];
             touchUpdated = true;
-        } else if (_selectButton.superlayer != nil && [self gpLayer:_selectButton containsPoint:touchLocation]) {
+        } else if (_selectButton.superlayer != nil && [_selectButton.presentationLayer hitTest:touchLocation]) {
             [self gpTouchFlag:touch flag:BACK_FLAG];
             [self gpSetPressed:_selectButton pressed:YES];
             [self gpClaimSlot:&_selectTouch touch:touch];
             touchUpdated = true;
-        } else if (_l1Button.superlayer != nil && [self gpLayer:_l1Button containsPoint:touchLocation]) {
+        } else if (_l1Button.superlayer != nil && [_l1Button.presentationLayer hitTest:touchLocation]) {
             [self gpTouchFlag:touch flag:LB_FLAG];
             [self gpSetPressed:_l1Button pressed:YES];
             [self gpClaimSlot:&_l1Touch touch:touch];
             touchUpdated = true;
-        } else if (_r1Button.superlayer != nil && [self gpLayer:_r1Button containsPoint:touchLocation]) {
+        } else if (_r1Button.superlayer != nil && [_r1Button.presentationLayer hitTest:touchLocation]) {
             [self gpTouchFlag:touch flag:RB_FLAG];
             [self gpSetPressed:_r1Button pressed:YES];
             [self gpClaimSlot:&_r1Touch touch:touch];
             touchUpdated = true;
-        } else if (_l2Button.superlayer != nil && [self gpLayer:_l2Button containsPoint:touchLocation]) {
+        } else if (_l2Button.superlayer != nil && [_l2Button.presentationLayer hitTest:touchLocation]) {
             [self gpTouchTrigger:touch side:0
                            value:[self gpAnalogTriggerValueForTouch:touch layer:_l2Button]];
             [self gpSetPressed:_l2Button pressed:YES];
             [self gpClaimSlot:&_l2Touch touch:touch];
             touchUpdated = true;
-        } else if (_r2Button.superlayer != nil && [self gpLayer:_r2Button containsPoint:touchLocation]) {
+        } else if (_r2Button.superlayer != nil && [_r2Button.presentationLayer hitTest:touchLocation]) {
             [self gpTouchTrigger:touch side:1
                            value:[self gpAnalogTriggerValueForTouch:touch layer:_r2Button]];
             [self gpSetPressed:_r2Button pressed:YES];
             [self gpClaimSlot:&_r2Touch touch:touch];
             touchUpdated = true;
-        } else if (_l3Button.superlayer != nil && [self gpLayer:_l3Button containsPoint:touchLocation]) {
+        } else if (_l3Button.superlayer != nil && [_l3Button.presentationLayer hitTest:touchLocation]) {
             // Audit IN-07: hold mode (GPStickClickMode=1) makes
             // L3/R3 momentary press-and-hold; default keeps
             // the shipped tap-to-latch.
@@ -2204,7 +2095,7 @@ static float L3_Y;
             }
             [self gpClaimSlot:&_l3Touch touch:touch];
             touchUpdated = true;
-        } else if (_r3Button.superlayer != nil && [self gpLayer:_r3Button containsPoint:touchLocation]) {
+        } else if (_r3Button.superlayer != nil && [_r3Button.presentationLayer hitTest:touchLocation]) {
             if ([[NSUserDefaults standardUserDefaults] integerForKey:@"GPStickClickMode"] == 1) {
                 [self gpTouchFlag:touch flag:RS_CLK_FLAG];
                 _r3Button.borderWidth = 2.0f;
@@ -2215,7 +2106,7 @@ static float L3_Y;
             }
             [self gpClaimSlot:&_r3Touch touch:touch];
             touchUpdated = true;
-        } else if (_leftStick.superlayer != nil && ([self gpLayer:_leftStick containsPoint:touchLocation] ||
+        } else if (_leftStick.superlayer != nil && ([_leftStick.presentationLayer hitTest:touchLocation] ||
                    hypotf(touchLocation.x - LS_CENTER_X, touchLocation.y - LS_CENTER_Y) < STICK_OUTER_SIZE / 2)) {
             // Audit IN-05: outer ring grabbable in every layout
             _lsTapStartPoint = touchLocation;
@@ -2254,7 +2145,7 @@ static float L3_Y;
             // computation as the moved path) so grabbing the stick
             // ring registers without waiting for a move.
             [self handleTouchMovedEvent:[NSSet setWithObject:touch]];
-        } else if (_rightStick.superlayer != nil && ([self gpLayer:_rightStick containsPoint:touchLocation] ||
+        } else if (_rightStick.superlayer != nil && ([_rightStick.presentationLayer hitTest:touchLocation] ||
                    hypotf(touchLocation.x - RS_CENTER_X, touchLocation.y - RS_CENTER_Y) < STICK_OUTER_SIZE / 2)) {
             _rsTapStartPoint = touchLocation;
             _rsTapStartDate = [NSDate date];
@@ -2827,53 +2718,6 @@ static float L3_Y;
     }
 }
 
-// v2.67: keep every visible group's whole artwork inside
-// the control area, defaults included. The IN-02 clamp
-// only ran for saved position offsets, so the default
-// LB/LT centres (7% width) left the wide 118pt frosted
-// pills clipped at the left edge (RB/RT mirrored), worse
-// at size >100%. Shift centre globals + layers together
-// (gpShiftPositionGroup), so hit-testing follows artwork.
-// Skipped while editing positions: the editor owns drags
-// and its own on-screen clamp.
-- (void) gpClampGroupsToControlArea {
-    if (_gpEditingPositions
-        || _controlArea.size.width <= 0
-        || _controlArea.size.height <= 0) {
-        return;
-    }
-    float margin = 2.0f;
-    float minX = (float)_controlArea.origin.x + margin;
-    float maxX = (float)(_controlArea.origin.x
-        + _controlArea.size.width) - margin;
-    float minY = (float)_controlArea.origin.y + margin;
-    float maxY = (float)(_controlArea.origin.y
-        + _controlArea.size.height) - margin;
-    for (NSString* group in @[@"abxy", @"dpad", @"ls", @"rs",
-                              @"lb", @"lt", @"rb", @"rt",
-                              @"back", @"start", @"l3", @"r3"]) {
-        if (![self gpPositionGroupVisible:group]) continue;
-        CGPoint centre = [self gpPositionGroupCenter:group];
-        CGSize half = [self gpPositionGroupHalfExtent:group];
-        float dx = 0, dy = 0;
-        if (half.width * 2 < maxX - minX) {
-            if (centre.x - half.width < minX) {
-                dx = minX - ((float)centre.x - (float)half.width);
-            } else if (centre.x + half.width > maxX) {
-                dx = maxX - ((float)centre.x + (float)half.width);
-            }
-        }
-        if (half.height * 2 < maxY - minY) {
-            if (centre.y - half.height < minY) {
-                dy = minY - ((float)centre.y - (float)half.height);
-            } else if (centre.y + half.height > maxY) {
-                dy = maxY - ((float)centre.y + (float)half.height);
-            }
-        }
-        [self gpShiftPositionGroup:group dx:dx dy:dy];
-    }
-}
-
 + (instancetype) gpPreviewControlsWithView:(UIView*)view swapABXY:(BOOL)swapABXY {
     // Settings-side preview: no ControllerSupport, so nothing
     // here can claim the input gate or send to a host; every
@@ -3071,7 +2915,7 @@ static float L3_Y;
     for (NSString* group in order) {
         for (CALayer* layer in [self gpLayersForPositionGroup:group]) {
             if (layer.superlayer != nil
-                && [self gpLayer:layer containsPoint:point]) {
+                && [layer.presentationLayer hitTest:point]) {
                 return group;
             }
         }

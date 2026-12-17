@@ -310,23 +310,23 @@ enum GPSettingsStore {
     static var displayAspectMode: Int {
         // Review-3 B8: clamp on read to the known mode range.
         get {
-            // v2.67 one-time migration: audit host profiles
-            // silently applied a stored 21:9 aspect, leaving
-            // black side bars she never chose. Reset that
-            // stored 21:9 to Fit once; the flag (also set by
-            // any explicit choice below) means a later
-            // deliberate 21:9 is never overridden.
+            // v2.68 one-time restore: the v2.67 migration
+            // reset her selected 21:9 to Fit, and Fit of a
+            // 16:9 stream on this 932x430 screen is exactly
+            // the black side bars (764pt wide, 84pt bars;
+            // 21:9 is full-width 932x399). Restore 21:9
+            // once; the flag (also set by any explicit
+            // choice below) means a later deliberate Fit
+            // is never overridden.
             let defaults = UserDefaults.standard
-            if !defaults.bool(forKey: "GPAspectFitMigrationV267") {
-                defaults.set(true, forKey: "GPAspectFitMigrationV267")
-                if defaults.integer(forKey: "GPDisplayAspectMode") == 5 {
-                    defaults.set(0, forKey: "GPDisplayAspectMode")
-                }
+            if !defaults.bool(forKey: "GPAspectRestoreV268") {
+                defaults.set(true, forKey: "GPAspectRestoreV268")
+                defaults.set(5, forKey: "GPDisplayAspectMode")
             }
             return min(max(defaults.integer(forKey: "GPDisplayAspectMode"), 0), 5)
         }
         set {
-            UserDefaults.standard.set(true, forKey: "GPAspectFitMigrationV267")
+            UserDefaults.standard.set(true, forKey: "GPAspectRestoreV268")
             UserDefaults.standard.set(min(max(newValue, 0), 5), forKey: "GPDisplayAspectMode")
         }
     }
