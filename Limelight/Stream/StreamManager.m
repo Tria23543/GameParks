@@ -617,10 +617,10 @@
     if (stats.totalReceivedBytes > 0) {
         double mbps = (double)stats.totalReceivedBytes * 8.0
             / (double)interval / 1000000.0;
-        [items addObject:[NSString stringWithFormat:@"%.1f Mb/s", mbps]];
+        [items addObject:[NSString stringWithFormat:@"Bitrate: %.1f Mb/s", mbps]];
     }
     else {
-        [items addObject:@"— Mb/s"];
+        [items addObject:@"Bitrate: —"];
     }
 
     // Dec / Ren — average decode-submit and render-queue

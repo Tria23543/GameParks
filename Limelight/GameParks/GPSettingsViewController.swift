@@ -309,8 +309,26 @@ enum GPSettingsStore {
     /// connects, and the in-stream menu writes it here.
     static var displayAspectMode: Int {
         // Review-3 B8: clamp on read to the known mode range.
-        get { min(max(UserDefaults.standard.integer(forKey: "GPDisplayAspectMode"), 0), 5) }
-        set { UserDefaults.standard.set(min(max(newValue, 0), 5), forKey: "GPDisplayAspectMode") }
+        get {
+            // v2.67 one-time migration: audit host profiles
+            // silently applied a stored 21:9 aspect, leaving
+            // black side bars she never chose. Reset that
+            // stored 21:9 to Fit once; the flag (also set by
+            // any explicit choice below) means a later
+            // deliberate 21:9 is never overridden.
+            let defaults = UserDefaults.standard
+            if !defaults.bool(forKey: "GPAspectFitMigrationV267") {
+                defaults.set(true, forKey: "GPAspectFitMigrationV267")
+                if defaults.integer(forKey: "GPDisplayAspectMode") == 5 {
+                    defaults.set(0, forKey: "GPDisplayAspectMode")
+                }
+            }
+            return min(max(defaults.integer(forKey: "GPDisplayAspectMode"), 0), 5)
+        }
+        set {
+            UserDefaults.standard.set(true, forKey: "GPAspectFitMigrationV267")
+            UserDefaults.standard.set(min(max(newValue, 0), 5), forKey: "GPDisplayAspectMode")
+        }
     }
 
     /// v2.18: the on-screen controller layout — 0 = PS5 (the
