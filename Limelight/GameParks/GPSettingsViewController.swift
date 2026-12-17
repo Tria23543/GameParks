@@ -2082,12 +2082,6 @@ final class GPSettingsViewController: GPBaseViewController,
         addRow.addTarget(self, action: #selector(addHostTapped), for: .touchUpInside)
         dynamicStack.addArrangedSubview(addRow)
 
-        let cloudRow = GPRow() // UI-21: tappable = chevron
-        cloudRow.titleLabel.text = "Cloud PC"
-        cloudRow.subtitle = "Not set up yet — joins as a second host when one is ready"
-        cloudRow.addTarget(self, action: #selector(cloudTapped), for: .touchUpInside)
-        dynamicStack.addArrangedSubview(cloudRow)
-
         // B-17: licence notices travel in the bundle (Licenses/)
         // and are readable here.
         dynamicStack.addArrangedSubview(gpSectionHeader("About"))
@@ -2190,11 +2184,6 @@ final class GPSettingsViewController: GPBaseViewController,
 
     @objc private func licencesTapped() {
         gpPushOnce(GPLicencesViewController())
-    }
-
-    @objc private func cloudTapped() {
-        presentAlert(title: "Cloud PC",
-                     message: "When a cloud PC is ready, it joins here as a second host — same app, same library, same settings. There's nothing to set up yet.")
     }
 }
 
