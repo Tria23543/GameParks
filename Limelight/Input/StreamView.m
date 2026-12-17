@@ -326,6 +326,7 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
         return;
     }
     _gpInputSuspendedApplied = suspended;
+    Log(LOG_I, @"GPInput: suspended=%d modal=%d explicit=%d", suspended, _gpModalSuspended, _gpExplicitSuspended);
     if (![GPInputGate gpIsOwner:_gpControllerSupport]) {
         return;
     }
@@ -412,6 +413,23 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
     BOOL modal = [self gpModalPresented];
     if (modal != _gpModalSuspended) {
         _gpModalSuspended = modal;
+        [self gpApplyInputSuspended];
+    }
+    // v2.71 fail-safe: no modal on screen means no panel
+    // suspension may linger. The explicit flag was only
+    // cleared by the presenter's dismissal hooks; any
+    // dismissal path that bypassed them (panel self-
+    // dismiss, backdrop tap) left _gpExplicitSuspended
+    // set forever and every controller touch was
+    // consumed whole after closing the menu — exactly
+    // the "dead after adjusting opacity/size" report,
+    // since adjusting is why the panel was opened.
+    // The 0.25s modal timer + every touchesBegan run
+    // this, so resume is now guaranteed within a frame
+    // of the panel actually being gone.
+    if (!modal && _gpExplicitSuspended) {
+        Log(LOG_I, @"GPInput: clearing lingering explicit suspension (no modal presented)");
+        _gpExplicitSuspended = NO;
         [self gpApplyInputSuspended];
     }
 }
@@ -544,6 +562,15 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
     }
     if (_gpConsumedTouches == nil) {
         _gpConsumedTouches = [NSMutableSet set];
+    }
+    // v2.71: purge consumed touches that already lifted
+    // (their ended event went to the panel/keyboard), so
+    // the set can never grow stale entries.
+    for (UITouch *gpStale in [_gpConsumedTouches copy]) {
+        if (gpStale.phase == UITouchPhaseEnded
+            || gpStale.phase == UITouchPhaseCancelled) {
+            [_gpConsumedTouches removeObject:gpStale];
+        }
     }
     if ([_gpConsumedTouches containsObject:swipeTouch]) {
         return;
@@ -1915,6 +1942,12 @@ static BOOL gpSendModifierKeys(char modifier, int action, NSUInteger gpGateGener
 
     if (_gpConsumedTouches == nil) {
         _gpConsumedTouches = [NSMutableSet set];
+    }
+    for (UITouch *gpStale in [_gpConsumedTouches copy]) {
+        if (gpStale.phase == UITouchPhaseEnded
+            || gpStale.phase == UITouchPhaseCancelled) {
+            [_gpConsumedTouches removeObject:gpStale];
+        }
     }
     // Review-30: modal-suspended touches are consumed whole
     // (indirect releases/shadow were handled above); palm

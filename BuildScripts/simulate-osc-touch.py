@@ -314,3 +314,32 @@ if __name__ == '__main__':
             print(f"  size {size}% {n} rect x {r[0]:.1f}..{r[2]:.1f} inside screen+content")
     assert not fails261 and not fails267
     print("\nAll simulation assertions passed.")
+
+# --- v2.71: position-based transforms + suspension fail-safe ---
+# dx from layer.position (untransformed centre): applying
+# size/opacity N times at same value is idempotent.
+for scale in (0.7, 1.0, 1.3):
+    pos = (755.386, 265.9); centre = (755.386, 227.9)
+    dx = dy = 0.0
+    for _ in range(40):
+        dx = (pos[0] - centre[0]) * (scale - 1)
+        dy = (pos[1] - centre[1]) * (scale - 1)
+    assert abs((pos[1] + dy) - (265.9 + 38 * (scale - 1))) < 1e-9
+print("v2.71 position-based dx idempotent over 40 ticks: PASS")
+# Suspension: explicit set on panel open; dismissal bypassing
+# release hooks leaves explicit=1, modal=0. Old check only
+# toggled modal -> suspended forever (dead controller).
+# v2.71 check clears explicit when no modal presented.
+def check(modal, explicit, modal_flag, failsafe):
+    if modal != modal_flag:
+        modal_flag = modal
+    if failsafe and not modal and explicit:
+        explicit = False
+    return modal_flag or explicit, explicit, modal_flag
+susp, exp, mf = check(False, True, False, failsafe=False)
+assert susp is True  # old: dead after panel close
+susp, exp, mf = check(False, True, False, failsafe=True)
+assert susp is False  # v2.71: resumes
+susp, exp, mf = check(True, True, False, failsafe=True)
+assert susp is True  # panel open: still suspended
+print("v2.71 suspension fail-safe (old dead / new resume / open suspended): PASS")
