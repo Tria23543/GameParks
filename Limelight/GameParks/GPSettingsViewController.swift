@@ -310,23 +310,30 @@ enum GPSettingsStore {
     static var displayAspectMode: Int {
         // Review-3 B8: clamp on read to the known mode range.
         get {
-            // v2.68 one-time restore: the v2.67 migration
-            // reset her selected 21:9 to Fit, and Fit of a
-            // 16:9 stream on this 932x430 screen is exactly
-            // the black side bars (764pt wide, 84pt bars;
-            // 21:9 is full-width 932x399). Restore 21:9
-            // once; the flag (also set by any explicit
-            // choice below) means a later deliberate Fit
-            // is never overridden.
+            // Fit (0) is the default: an absent key reads
+            // as 0, as it always did before v2.69.
+            // v2.70 one-time correction: v2.69 wrongly
+            // forced 21:9 once (GPAspectRestoreV268).
+            // Undo only that: if the v2.69 restore ran
+            // and left 21:9 stored, reset to Fit once.
+            // A 21:9 stored without that flag (chosen in
+            // an earlier version) is left alone, and any
+            // explicit choice from now on sets
+            // GPAspectExplicitChoiceV270 and is preserved.
             let defaults = UserDefaults.standard
-            if !defaults.bool(forKey: "GPAspectRestoreV268") {
-                defaults.set(true, forKey: "GPAspectRestoreV268")
-                defaults.set(5, forKey: "GPDisplayAspectMode")
+            if !defaults.bool(forKey: "GPAspectFitCorrectionV270") {
+                defaults.set(true, forKey: "GPAspectFitCorrectionV270")
+                if defaults.bool(forKey: "GPAspectRestoreV268")
+                    && !defaults.bool(forKey: "GPAspectExplicitChoiceV270")
+                    && defaults.integer(forKey: "GPDisplayAspectMode") == 5 {
+                    defaults.set(0, forKey: "GPDisplayAspectMode")
+                }
             }
             return min(max(defaults.integer(forKey: "GPDisplayAspectMode"), 0), 5)
         }
         set {
-            UserDefaults.standard.set(true, forKey: "GPAspectRestoreV268")
+            UserDefaults.standard.set(true, forKey: "GPAspectFitCorrectionV270")
+            UserDefaults.standard.set(true, forKey: "GPAspectExplicitChoiceV270")
             UserDefaults.standard.set(min(max(newValue, 0), 5), forKey: "GPDisplayAspectMode")
         }
     }
