@@ -214,12 +214,11 @@ final class GPHomeViewController: GPBaseViewController {
             dynamicStack.addArrangedSubview(rail(for: host, apps: favourites, seeAllFilter: "favourites"))
         }
 
-        // Continue playing: the most recently played game that's
-        // still in the list.
-        // Round-30: Desktop is not a game — it never belongs
-        // in Continue Playing.
+        // Continue playing: the most recently used entry that's
+        // still in the list, Desktop included — Glenda streams
+        // Desktop many times a day, and excluding it left a
+        // stale game here while Desktop was the actual latest.
         let lastPlayed = apps
-            .filter { !GPCatalog.isDesktop($0) }
             .map { (app: $0, date: GPStats.shared.lastPlayed(forAppKey: GPCatalog.appKey(host: host, app: $0))) }
             .filter { $0.date != nil }
             .sorted { ($0.date ?? .distantPast) > ($1.date ?? .distantPast) }
