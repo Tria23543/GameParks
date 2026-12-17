@@ -11,6 +11,7 @@
 #import "Utils.h"
 #import "HttpResponse.h"
 #import "AppAssetRetriever.h"
+#import <UIKit/UIKit.h> // v2.68: suspension drain is foreground-only
 
 @implementation AppAssetManager {
     NSOperationQueue* _opQueue;
@@ -51,6 +52,14 @@
     // creation means nobody wants that work restarted.
     NSUInteger _globalStopEpoch;
     NSMutableDictionary<NSString*, NSNumber*>* _stopEpochsByHost;
+    // v2.68: retrieval suspension (launch/stream). Guarded
+    // by @synchronized(self) — retrieve callers are main-
+    // queue in practice, but the re-queue completion and
+    // legacy callers must not race the flag either way.
+    // Hosts asked to retrieve while suspended are kept by
+    // UUID and drained once on unsuspend (foreground only).
+    BOOL _retrievalSuspended;
+    NSMutableDictionary<NSString*, TemporaryHost*>* _suspendedHosts;
 }
 
 static const int MAX_REQUEST_COUNT = 4;
@@ -371,6 +380,7 @@ static const int MAX_REQUEST_COUNT = 4;
     _artEpochsByHost = [NSMutableDictionary dictionary];
     _signatureLock = [[NSObject alloc] init];
     _stopEpochsByHost = [NSMutableDictionary dictionary]; // Review-11 B-L7
+    _suspendedHosts = [NSMutableDictionary dictionary]; // v2.68
 
     return self;
 }
@@ -478,7 +488,52 @@ static NSString * const GPBoxArtSignatureDefaultsKey = @"GPBoxArtListSignaturesV
     }
 }
 
+// v2.68: see the header. Setting NO drains the hosts
+// remembered while suspended, but only in the foreground:
+// a stream ending into the background must not start bulk
+// downloads there — the deferred hosts stay remembered and
+// the session calls this again on foregrounding. Calling
+// with NO while already unsuspended still drains, which is
+// what makes that foreground retry work.
+- (void) setRetrievalSuspended:(BOOL)suspended {
+    NSArray<TemporaryHost*>* deferred = nil;
+    @synchronized (self) {
+        _retrievalSuspended = suspended;
+        if (!suspended && _suspendedHosts.count > 0
+            && [UIApplication sharedApplication].applicationState
+                == UIApplicationStateActive) {
+            deferred = [_suspendedHosts allValues];
+            [_suspendedHosts removeAllObjects];
+        }
+    }
+    for (TemporaryHost* host in deferred ?: @[]) {
+        // A host removed while suspended must not be
+        // resurrected by the drain (same gate as the
+        // stale-write re-queue).
+        id<AppAssetCallback> callback = _callback;
+        if ([callback respondsToSelector:@selector(appAssetManagerShouldRequeueForHost:)]
+            && ![callback appAssetManagerShouldRequeueForHost:host]) {
+            continue;
+        }
+        [self retrieveAssetsFromHost:host];
+    }
+}
+
 - (void) retrieveAssetsFromHost:(TemporaryHost*)host {
+    // v2.68: suspended for a launch/stream — queue nothing,
+    // remember the host for the unsuspend drain. Checked
+    // before the signature pass below, whose file deletions
+    // and signature persistence must also wait: a signature
+    // persisted now with its refetch deferred would bless
+    // missing art until the age check.
+    @synchronized (self) {
+        if (_retrievalSuspended) {
+            if (host.uuid.length > 0) {
+                _suspendedHosts[host.uuid] = host;
+            }
+            return;
+        }
+    }
     // GP v2.7 (C-10): a host with a nil/empty UUID would collide
     // with every other such host in every cover namespace — the
     // signature entry, the no-art and in-flight keys, and the

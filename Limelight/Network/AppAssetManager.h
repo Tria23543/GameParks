@@ -39,6 +39,15 @@
 
 - (id) initWithCallback:(id<AppAssetCallback>)callback;
 - (void) retrieveAssetsFromHost:(TemporaryHost*)host;
+// v2.68: stream/launch stand-down. While suspended,
+// retrieveAssetsFromHost: queues nothing and remembers the
+// host instead; clearing the suspension (app active) runs
+// one retrieval pass per remembered host. This is the
+// central gate every caller shares — session fetch paths,
+// the stale-write re-queue, legacy screens — so box-art
+// bulk downloads cannot re-queue under a launch or stream
+// through a path that forgot to check.
+- (void) setRetrievalSuspended:(BOOL)suspended;
 - (void) stopRetrieving;
 // GP v2.7 (C-02): scoped variant of stopRetrieving — cancels only
 // the given host's in-flight retrievers, leaving other hosts'

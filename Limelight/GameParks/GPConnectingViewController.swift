@@ -267,6 +267,13 @@ final class GPConnectingViewController: GPBaseViewController {
             pendingLaunchVC = nil // Review-15 B3
             runGeneration += 1
             clearWait()
+            // v2.68: leaving without launching (cancel,
+            // failure Back, pairing sheet) ends the launch
+            // network stand-down and runs its deferred
+            // refresh. During the stream push itself
+            // `launched` is not set yet, but the session
+            // no-ops this while the stream is active.
+            GPSessionController.shared().noteLaunchEnded()
         }
     }
 
@@ -632,6 +639,12 @@ final class GPConnectingViewController: GPBaseViewController {
     // MARK: - The sequence
 
     private func runSequence() {
+        // v2.68: every run (first appear, Try again, return
+        // from the pairing sheet) re-arms the launch network
+        // stand-down — viewDidLoad's noteLaunchBegan covers
+        // only the first, and noteLaunchEnded cleared it
+        // when the pairing sheet covered this screen.
+        GPSessionController.shared().noteLaunchBegan()
         runGeneration += 1
         cancelled = false
         failed = false // a fresh run ends the last run's terminal failure

@@ -190,6 +190,18 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
 
     BOOL _started;
     BOOL _streamActive;
+    // v2.68: launch stand-down (Connecting shown, stream not
+    // yet started). Set by noteLaunchBegan, cleared by
+    // noteStreamStarted (the stream latch takes over),
+    // noteLaunchEnded (cancel/failure/pairing sheet) and
+    // noteStreamEnded. While either latch is on, app-list
+    // fetches, missing-art retrieval, diagnostics and the
+    // subnet sweep defer/no-op instead of competing with
+    // the launch/stream for Wi-Fi; deferred hosts drain on
+    // stream end / launch abandon / foregrounding.
+    BOOL _launchActive;
+    NSMutableDictionary<NSString *, TemporaryHost *> *_deferredFetchHosts;
+    NSMutableDictionary<NSString *, TemporaryHost *> *_deferredAssetHosts;
     // Review-4 B-M1: discovery mutates the SAME host instances
     // the screens render, so updateAllHosts:' signature gate
     // (comparing those instances against themselves) can never
@@ -227,6 +239,8 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
         _fetchCompletions = [NSMutableDictionary dictionary];
         _scanCompletions = [NSMutableArray array];
         _hostGenerations = [NSMutableDictionary dictionary];
+        _deferredFetchHosts = [NSMutableDictionary dictionary]; // v2.68
+        _deferredAssetHosts = [NSMutableDictionary dictionary]; // v2.68
     }
     return self;
 }
@@ -970,10 +984,85 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
     }
 }
 
+/// v2.68: the central launch/stream network gate. YES while
+/// Connecting is up or a stream is live — background work
+/// (app-list fetch, box-art retrieval, diagnostics, subnet
+/// sweep) must not compete with either for Wi-Fi. Main-queue
+/// confined like the latches it reads; the diagnostics loop
+/// reads it from its probe queue, where a stale read only
+/// delays the abort by one attempt.
+- (BOOL)gpNetworkStandDownActive {
+    return _streamActive || _launchActive;
+}
+
+/// v2.68: remember a host whose app-list fetch was deferred
+/// by the gate, keyed by stable host key so repeats coalesce.
+- (void)gpDeferFetchForHost:(TemporaryHost *)host {
+    if (host != nil) {
+        _deferredFetchHosts[[self hostKeyForHost:host]] = host;
+    }
+}
+
+/// v2.68: as above for a missing-art retrieval that needs no
+/// fresh app list (foreground sweep, stale-write re-queue).
+- (void)gpDeferAssetRefreshForHost:(TemporaryHost *)host {
+    if (host != nil) {
+        _deferredAssetHosts[[self hostKeyForHost:host]] = host;
+    }
+}
+
+/// v2.68: run everything the gate deferred. Only when the
+/// stand-down is fully over, no pairing owns the network,
+/// and the app is active — otherwise the hosts stay
+/// remembered for the next drain point (stream end, launch
+/// abandon, foregrounding, pairing exit). A deferred fetch
+/// covers its host's asset refresh too (both its cached and
+/// fresh paths retrieve), so asset-only hosts are the rest.
+/// Hosts removed while deferred are dropped, never revived.
+- (void)gpDrainDeferredRefreshes {
+    if ([self gpNetworkStandDownActive] || _pairingInProgress
+        || [UIApplication sharedApplication].applicationState
+            != UIApplicationStateActive) {
+        return;
+    }
+    if (_deferredFetchHosts.count == 0
+        && _deferredAssetHosts.count == 0) {
+        return;
+    }
+    NSDictionary<NSString *, TemporaryHost *> *fetchHosts =
+        [_deferredFetchHosts copy];
+    NSDictionary<NSString *, TemporaryHost *> *assetHosts =
+        [_deferredAssetHosts copy];
+    [_deferredFetchHosts removeAllObjects];
+    [_deferredAssetHosts removeAllObjects];
+    for (NSString *key in fetchHosts) {
+        TemporaryHost *known = [self knownHostForHost:fetchHosts[key]];
+        if (known != nil) {
+            [self fetchAppListForHost:known];
+        }
+    }
+    for (NSString *key in assetHosts) {
+        if (fetchHosts[key] != nil) {
+            continue; // the fetch above retrieves its art too
+        }
+        TemporaryHost *known = [self knownHostForHost:assetHosts[key]];
+        if (known != nil) {
+            [self retrieveMissingAssetsForHost:known];
+        }
+    }
+}
+
 /// GP v2.5 (A-63): fetch box art for any app of this host that lacks
 /// a file, stopping any queued retrieval first (A-56).
 - (void)retrieveMissingAssetsForHost:(TemporaryHost *)host {
     if (host == nil || _assetManager == nil) {
+        return;
+    }
+    // v2.68: deferred while launching/streaming (the asset
+    // manager's own suspension is the backstop for callers
+    // that reach it directly).
+    if ([self gpNetworkStandDownActive]) {
+        [self gpDeferAssetRefreshForHost:host];
         return;
     }
     for (TemporaryApp *app in host.appList) {
@@ -1217,6 +1306,16 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
         // cancelled/failed earlier cycle left missing.
         [self retrieveMissingAssetsForHost:_selectedHost];
     }
+    // v2.68: refresh work deferred by a launch/stream that
+    // ended into the background (or under pairing) runs now.
+    // Both drains no-op while a launch is still up (the
+    // Connecting screen foregrounding) — the gate inside
+    // each decides. Unsuspend first so the session drain's
+    // retrievals are not re-deferred by the manager.
+    if (!_launchActive) {
+        [_assetManager setRetrievalSuspended:NO];
+    }
+    [self gpDrainDeferredRefreshes];
 }
 
 - (void)appWillResignActive {
@@ -1404,7 +1503,10 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
     // the probe is forced past the StateUnknown wait — a
     // refresh used to end having probed and fetched
     // nothing when the state was still unknown.
-    if (_pairingInProgress || _streamActive) {
+    // v2.68: _launchActive too — a refresh must not restart
+    // the sweep/fetch under Connecting (unreachable from the
+    // covered screens, but the gate is central, not per-UI).
+    if (_pairingInProgress || _streamActive || _launchActive) {
         if (completion != nil) {
             dispatch_async(dispatch_get_main_queue(), completion);
         }
@@ -1447,6 +1549,19 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
 
 - (void)scanLocalNetworkForce:(BOOL)force
                    completion:(void (^)(void))completion {
+    // v2.68: internal stand-down guard. Callers mostly check
+    // already, but the sweep itself must never start under a
+    // launch/stream — a sweep begun just before Connecting
+    // used to run its full burst through the stream (only
+    // the stream push cancelled it). No deferral: the next
+    // foreground/stream-end scan is the retry, on the same
+    // 20 s cadence as before.
+    if ([self gpNetworkStandDownActive]) {
+        if (completion != nil) {
+            dispatch_async(dispatch_get_main_queue(), completion);
+        }
+        return;
+    }
     if (_discMan == nil || _scanner == nil) {
         if (completion != nil) {
             dispatch_async(dispatch_get_main_queue(), completion);
@@ -2211,6 +2326,15 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
         return;
     }
     [_discMan startDiscovery];
+    // v2.68: a stream that ended under a pairing attempt
+    // left its deferred refresh remembered; pairing owning
+    // the network is over, so drain it now (the drain's own
+    // guards still apply). Unsuspend first for the same
+    // reason as foregrounding — unless a launch is up.
+    if (!_launchActive) {
+        [_assetManager setRetrievalSuspended:NO];
+    }
+    [self gpDrainDeferredRefreshes];
 }
 
 /// Stale pairing-start exit (superseded during identity
@@ -2521,6 +2645,21 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
 
 - (void)fetchAppListForHost:(TemporaryHost *)host
                  completion:(void (^)(void))completion {
+    // v2.68: central launch/stream gate. Every activation
+    // path, pairing exit, corrupt-cover trigger and screen
+    // retry funnels through here, and both arms below queue
+    // bulk box-art downloads — during Connecting/stream the
+    // fetch defers whole (remembered for the drain) instead
+    // of saturating Wi-Fi. The completion still fires, so
+    // activation/refresh chains waiting on it never hang;
+    // the cached list keeps rendering meanwhile.
+    if (host != nil && [self gpNetworkStandDownActive]) {
+        [self gpDeferFetchForHost:host];
+        if (completion != nil) {
+            dispatch_async(dispatch_get_main_queue(), completion);
+        }
+        return;
+    }
     if (host == nil || host.serverCert.length == 0) {
         // Review-13 B-M1: applist is pinned HTTPS. Round-32:
         // still complete — a refresh chain must not hang.
@@ -2576,6 +2715,15 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
                 return;
             }
             [self postAppListChanged:host];
+            // v2.68: this block was queued before the gate
+            // closed (fetch started, then Connecting/stream):
+            // posting the cached list is harmless, but the
+            // bulk retrieval must not re-queue now — defer
+            // the refresh to the drain instead.
+            if ([self gpNetworkStandDownActive]) {
+                [self gpDeferFetchForHost:host];
+                return;
+            }
             // GP v2.5 (A-63/A-56): serving the cached list also
             // recovers missing box art; stop queued retrievers first.
             // GP v2.7 (C-02): scoped stop — only this host's batch.
@@ -2685,7 +2833,16 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
             // running retrievers only to re-fetch them. B-01's
             // in-flight dedup makes the overlap safe: apps already
             // being retrieved are skipped, the rest queue now.
-            [self->_assetManager retrieveAssetsFromHost:host];
+            // v2.68: unless the launch/stream gate closed while
+            // the fetch was in flight — the fresh list above
+            // still lands, but its bulk cover download (the
+            // first-post-update full re-download) defers to
+            // the drain instead of saturating the stream.
+            if ([self gpNetworkStandDownActive]) {
+                [self gpDeferFetchForHost:host];
+            } else {
+                [self->_assetManager retrieveAssetsFromHost:host];
+            }
         });
     });
 }
@@ -2728,6 +2885,13 @@ NSString * const GPHostInfoErrorMessageKey = @"message";
 /// Review-11 B-L7: the stale-write re-queue gate — only a
 /// host still in the known list, with the app active.
 - (BOOL)appAssetManagerShouldRequeueForHost:(TemporaryHost *)host {
+    // v2.68: no re-queue under a launch/stream — remember
+    // the host so the drain recovers the missing cover
+    // after, instead of dropping the retry entirely.
+    if ([self gpNetworkStandDownActive]) {
+        [self gpDeferAssetRefreshForHost:host];
+        return NO;
+    }
     if ([UIApplication sharedApplication].applicationState != UIApplicationStateActive) {
         return NO;
     }
@@ -3807,6 +3971,38 @@ launchGeneration:(NSNumber *)launchGeneration
 
 - (void)noteLaunchBegan {
     _gpLaunchGeneration += 1;
+    // v2.68: Connecting is up — stand background network
+    // work down NOW, not at the stream push. The subnet
+    // sweep is cancelled outright (one-shot; the next
+    // foreground/stream-end scan retries on the usual
+    // cadence, and cancel clears the throttle stamp), and
+    // box-art retrieval suspends + stops so a bulk cover
+    // download cannot run through Connecting or tail into
+    // the stream. Steady discovery deliberately keeps
+    // running until noteStreamStarted: Connecting's online
+    // wait can still need it to relocate a PC whose address
+    // moved, and stopping it here would need a restore on
+    // every cancel/failure path. Activation's own
+    // server-info probes (the wait's engine) are untouched;
+    // only its app-list/box-art tail defers via the gate.
+    _launchActive = YES;
+    [self cancelScanSynchronously];
+    [_assetManager setRetrievalSuspended:YES];
+    [_assetManager stopRetrieving];
+}
+
+/// v2.68: Connecting went away without launching. Clears
+/// the launch latch and runs what the gate deferred. While
+/// a stream is active this is the stream push's own
+/// disappear — the stream-end path owns the drain, so
+/// no-op. Idempotent when no launch was up.
+- (void)noteLaunchEnded {
+    if (_streamActive || !_launchActive) {
+        return;
+    }
+    _launchActive = NO;
+    [_assetManager setRetrievalSuspended:NO];
+    [self gpDrainDeferredRefreshes];
 }
 
 - (void)noteStreamStarted {
@@ -3815,10 +4011,15 @@ launchGeneration:(NSNumber *)launchGeneration
     NSAssert([NSThread isMainThread], @"GPSessionController is main-confined");
     _gpLaunchGeneration += 1;
     _streamActive = YES;
+    _launchActive = NO; // v2.68: stream latch supersedes launch
     [_discMan stopDiscovery];
     [self cancelScanSynchronously];
     // Audit M8: box-art retrieval/decode stand down and
     // the decoded cache sheds for the stream.
+    // v2.68: suspension too (already on from Connecting in
+    // the normal path; this covers launches that reach the
+    // stream without it, e.g. restart-to-apply).
+    [_assetManager setRetrievalSuspended:YES];
     [_assetManager stopRetrieving];
     [GPGroupCBridge suspendBoxArtForStream];
 }
@@ -3832,6 +4033,13 @@ launchGeneration:(NSNumber *)launchGeneration
         return;
     }
     _streamActive = NO;
+    _launchActive = NO; // v2.68: push-failure rollback path too
+    // v2.68: retrieval may resume. Cleared before the
+    // pairing/background exits below so the suspension can
+    // never stick; the manager's drain itself is
+    // foreground-only, and the session drain at the end of
+    // this method (or foregrounding) runs the rest.
+    [_assetManager setRetrievalSuspended:NO];
     // Audit D-22: transient active-stream keys die with
     // the stream — a stale per-game layout/opacity/touch
     // must never leak into the next stream or the
@@ -3865,6 +4073,11 @@ launchGeneration:(NSNumber *)launchGeneration
         // after streaming so the current-game state is correct.
         [self activateHost:_selectedHost userInitiated:NO skipFastPath:YES];
     }
+    // v2.68: everything the launch/stream gate deferred
+    // (app-list fetches, missing covers) runs now — after
+    // the activation above so a deferred fetch for the
+    // selected host coalesces with its chain.
+    [self gpDrainDeferredRefreshes];
 }
 
 #pragma mark - Ping
@@ -3921,6 +4134,17 @@ launchGeneration:(NSNumber *)launchGeneration
         });
         return;
     }
+    // v2.68: diagnostics are repeated probe traffic — they
+    // never run under a launch/stream (the screen is covered
+    // then anyway; this also stops a test started just
+    // before a launch from probing through it, via the
+    // in-loop check below).
+    if ([self gpNetworkStandDownActive]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            completion(nil, @"The connection test can't run while a game is launching or streaming. Leave the stream, then run the test again.");
+        });
+        return;
+    }
     // Snapshot identity/pairing facts up front: the host
     // object may be replaced or repopulated while the
     // probe runs, and the answers must be judged against
@@ -3942,7 +4166,15 @@ launchGeneration:(NSNumber *)launchGeneration
         BOOL refusedPairing = NO;
         NSString *lastStatusMessage = nil;
         const NSInteger maxAttempts = 8;
+        BOOL stoppedForStream = NO; // v2.68
         for (NSInteger i = 0; i < maxAttempts; i++) {
+            // v2.68: a launch/stream began mid-test — stop
+            // probing; partial samples are discarded below
+            // rather than reported as a full test.
+            if ([self gpNetworkStandDownActive]) {
+                stoppedForStream = YES;
+                break;
+            }
             if (i > 0) {
                 [NSThread sleepForTimeInterval:0.1];
             }
@@ -3992,7 +4224,9 @@ launchGeneration:(NSNumber *)launchGeneration
 
         NSDictionary<NSString *, NSNumber *> *results = nil;
         NSString *errorMessage = nil;
-        if (samplesMs.count == 0) {
+        if (stoppedForStream) {
+            errorMessage = @"The connection test stopped because a game started launching or streaming. Leave the stream, then run the test again.";
+        } else if (samplesMs.count == 0) {
             if (identityMismatch) {
                 errorMessage = @"That address now answers as a different PC. Remove this PC and add it again at its current address.";
             } else if (protectedHost && refusedPairing) {
@@ -4040,7 +4274,11 @@ launchGeneration:(NSNumber *)launchGeneration
             // error bars, labelled as such on screen; when
             // the transfer part is too small to measure,
             // the key is absent and the screen shows —.
-            if (protectedHost) {
+            // v2.68: the app-list speed probe is the largest
+            // transfer here — skip it if the gate closed
+            // during the sample loop; the sample results
+            // still stand, the speed key is simply absent.
+            if (protectedHost && ![self gpNetworkStandDownActive]) {
                 NSURLRequest *appListRequest = [hMan newAppListRequest];
                 if (appListRequest != nil) {
                     HttpResponse *appListResp = [[HttpResponse alloc] init];

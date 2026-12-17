@@ -926,12 +926,20 @@ enum GPCatalog {
         guard fileGone, host.state == .online,
               !(host.serverCert?.isEmpty ?? true) else { return }
         let now = Date()
-        if let last = boxArtCorruptRefetchAt[key],
-           now.timeIntervalSince(last)
-               < boxArtCorruptRefetchCooldown {
-            return
+        // v2.68: while box art is suspended for a stream,
+        // the trigger below still queues — the session's
+        // fetch gate defers it to stream end — but it must
+        // not burn the refetch cooldown, or a deferred
+        // trigger that somehow never drains would strand
+        // the cover for the full hour.
+        if !boxArtStreamSuspended {
+            if let last = boxArtCorruptRefetchAt[key],
+               now.timeIntervalSince(last)
+                   < boxArtCorruptRefetchCooldown {
+                return
+            }
+            boxArtCorruptRefetchAt[key] = now
         }
-        boxArtCorruptRefetchAt[key] = now
         pruneBoxArtTombstones()
         boxArtCorruptPendingHosts[ObjectIdentifier(host)] = host
         guard !boxArtCorruptTriggerScheduled else { return }

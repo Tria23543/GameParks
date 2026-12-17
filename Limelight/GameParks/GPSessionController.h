@@ -216,7 +216,18 @@ typedef NS_ENUM(NSInteger, GPClipboardResult) {
 
 /// Review-3 B4: a launch began (Connecting screen shown). Cancels
 /// any delayed end-session quit still pending from the last stream.
+/// v2.68: also stands background network work down for the
+/// launch — the subnet sweep is cancelled, box-art retrieval
+/// suspends, and app-list/asset/diagnostic work defers until
+/// the stream ends (or the launch is abandoned, below), so
+/// bulk cover downloads and sweep bursts cannot saturate
+/// Wi-Fi under Connecting or the stream that follows.
 - (void)noteLaunchBegan;
+/// v2.68: the Connecting screen went away without launching
+/// (cancel, failure Back, pairing sheet). Clears the launch
+/// stand-down and runs the deferred refresh. No-op while a
+/// stream is active (the stream-end path owns the drain).
+- (void)noteLaunchEnded;
 
 /// Last measured server-info round trip for the host, in ms
 /// (-1 when unknown). A relative indicator, like upstream's timing.
